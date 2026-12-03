@@ -1245,10 +1245,15 @@ impl Machine {
     /// live runtime's trace oldValue: 64-byte alternating blocks —
     /// $00xx-$003F = $00, $0040-$007F = $FF, $0080-$00BF = $00, $00C0-$00FF =
     /// $FF, ... i.e. `(addr & 0x40) ? 0xFF : 0x00`. This is the oldValue/read
-    /// source for the trace, so it must be byte-exact. ROM regions are
-    /// overwritten by the ROM loads afterward.
+    /// source for the trace, so it must be byte-exact. `boot_from_dir` keeps this
+    /// fill under BASIC / the KERNAL (the ROMs live in `basic_rom` / `kernal_rom`).
     pub fn fill_power_on_ram(&mut self) {
-        for addr in 0..0x10000usize {
+        self.fill_power_on_ram_range(0, 0xFFFF);
+    }
+
+    /// The power-on DRAM fill for `lo..=hi` only (same pattern as `fill_power_on_ram`).
+    fn fill_power_on_ram_range(&mut self, lo: usize, hi: usize) {
+        for addr in lo..=hi {
             self.ram[addr] = if addr & 0x40 != 0 { 0xFF } else { 0x00 };
         }
     }
@@ -3665,7 +3670,7 @@ impl Machine {
     ///   kernal-901227-03.bin, basic-901226-01.bin, chargen-901225-01.bin
     ///   dos1541-325302-01+901229-05.bin (or 1541.bin alias) — drive ROM
     pub fn boot_from_dir(&mut self, rom_dir: &Path) -> Result<(), RomError> {
-        // Power-on DRAM fill FIRST, then ROM loads overwrite their windows.
+        // Power-on DRAM fill FIRST; the flat-RAM copies of the ROM loads are undone below.
         self.fill_power_on_ram();
         // Spec 863 — the model's ROM files. The runnable rows all name the ROM set's
         // (C64 NTSC boots the same 901227-03 KERNAL as PAL: the KERNAL's own raster test
@@ -3674,6 +3679,10 @@ impl Machine {
         self.load_kernal(&rom_dir.join(&m.kernal))?;
         self.load_basic(&rom_dir.join(&m.basic))?;
         self.load_chargen(&rom_dir.join(&m.chargen))?;
+        // The RAM under BASIC / the KERNAL keeps the power-on fill (real C64, VICE); the
+        // ROMs live in basic_rom / kernal_rom and the FullBus reads them through the PLA.
+        self.fill_power_on_ram_range(0xA000, 0xBFFF);
+        self.fill_power_on_ram_range(0xE000, 0xFFFF);
         // Full machine assembled: ROMs are also in the separate arrays now, and
         // the FullBus is available via run_for_full*.
         self.full_assembled = true;
