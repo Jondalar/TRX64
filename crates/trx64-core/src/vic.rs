@@ -2968,7 +2968,9 @@ impl VicII {
     /// Above divider 1 on the Ultimate (Spec 868) a CPU can write a colour register more
     /// than once per PHI2 cycle, which the single latch cannot hold: the per-pixel slots
     /// then carry the cycle's values and the draw resolves through them, as it does for the
-    /// latch at divider 1. VICE has no such machine; `cregs` follows through the same latch.
+    /// latch at divider 1. VICE has no such machine. The latch still holds only the cycle's
+    /// last store; `draw_colors8` brings every register the slots cover to its final value in
+    /// `cregs` when it clears them.
     #[inline]
     fn color_reg_store(&mut self, addr: u8, v4: u8) {
         if self.turbo_div > 1 && self.speed_profile == SpeedProfile::U64 {
