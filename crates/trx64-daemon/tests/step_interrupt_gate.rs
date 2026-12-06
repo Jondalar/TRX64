@@ -273,3 +273,21 @@ fn return_from_the_handler_pops_the_flow_frame() {
     let fl = rig.flow();
     assert!(fl.contains("no interrupt/trap frame active"), "RTI popped the frame: {fl}");
 }
+
+/// `r a=/x=/y=/sp=/p=` must reach the core the full machine executes: after one step of a
+/// NOP the CPU still holds the edited values. Before, only `cpu6510` was written, and the
+/// step's `sync_snapshot_sc` copied `c64_core` back over it.
+#[test]
+fn register_edits_survive_a_full_machine_step() {
+    let Some(mut rig) = Rig::new(0xdc00) else { return };
+    rig.wr(0xc400, &[0xea, 0xea, 0xea]);
+    rig.cmd("r a=12 x=34 y=56 sp=f0 p=c5");
+    rig.cmd("r pc=c400");
+    rig.cmd("z");
+    let out = rig.cmd("r");
+    let line = out.lines().find(|l| l.starts_with(".;")).unwrap_or_else(|| panic!("no register line in {out:?}"));
+    let f: Vec<&str> = line[2..].split_whitespace().collect();
+    assert_eq!(f[0], "c401", "stepped the NOP: {line}");
+    assert_eq!(&f[1..5], ["12", "34", "56", "f0"], "A X Y SP kept across the step: {line}");
+    assert_eq!(f[5], "NV-bdIzC", "P kept across the step: {line}");
+}
