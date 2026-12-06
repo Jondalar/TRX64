@@ -335,3 +335,13 @@ Deterministic, and testable without hardware — the picture is a function of th
   come from.
 - Whether `vic/line_trace` (859) should show the per-pixel values when armed. It reports
   what the VIC did per cycle, and under turbo that is now eight things rather than one.
+
+## Fixed after the merge
+
+- 2026-12-06: several colour registers stored in ONE PHI2 cycle drew right in that cycle and old
+  from the next one on: `draw_colors8` cleared the slots and only the one pending latch
+  (`last_color_reg`, the last store) reached `cregs`. It now takes every masked register's final
+  slot into `cregs` before clearing. Divider 1 never sets the mask and is unchanged. Found by the
+  UltimateNewComer session (sprite colours `$D026-$D02C` at 48 MHz); tests
+  `every_register_stored_in_one_turbo_cycle_reaches_cregs` and
+  `a_multi_store_turbo_cycle_paints_like_one_mhz` in `vic_draw.rs`.
