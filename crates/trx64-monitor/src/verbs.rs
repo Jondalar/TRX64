@@ -1150,25 +1150,27 @@ fn exec_owned(
                             continue;
                         }
                     };
-                    let c = &mut host.machine().cpu6510;
+                    // Every register goes to BOTH cores: `cpu6510` is what the register
+                    // view reads, `c64_core` is what the full machine executes and what
+                    // `sync_snapshot_sc` copies back over `cpu6510` after a run.
+                    let m = host.machine();
                     match reg.as_str() {
-                        "a" | "ac" => { c.reg_a = v as u8; done.push(format!("a=${:02x}", v as u8)); }
-                        "x" | "xr" => { c.reg_x = v as u8; done.push(format!("x=${:02x}", v as u8)); }
-                        "y" | "yr" => { c.reg_y = v as u8; done.push(format!("y=${:02x}", v as u8)); }
-                        "sp" => { c.reg_sp = v as u8; done.push(format!("sp=${:02x}", v as u8)); }
+                        "a" | "ac" => { m.cpu6510.reg_a = v as u8; m.c64_core.reg_a = v as u8; done.push(format!("a=${:02x}", v as u8)); }
+                        "x" | "xr" => { m.cpu6510.reg_x = v as u8; m.c64_core.reg_x = v as u8; done.push(format!("x=${:02x}", v as u8)); }
+                        "y" | "yr" => { m.cpu6510.reg_y = v as u8; m.c64_core.reg_y = v as u8; done.push(format!("y=${:02x}", v as u8)); }
+                        "sp" => { m.cpu6510.reg_sp = v as u8; m.c64_core.reg_sp = v as u8; done.push(format!("sp=${:02x}", v as u8)); }
                         "pc" => {
-                            c.reg_pc = v as u16;
-                            // Also drive the live full-machine core's PC, so a subsequent
-                            // `g`/`step` resumes from here on the full-machine path (the TS
-                            // `r pc=` sets the one CPU; TRX64 has two cores kept in sync).
-                            host.machine().c64_core.reg_pc = v as u16;
+                            m.cpu6510.reg_pc = v as u16;
+                            m.c64_core.reg_pc = v as u16;
                             mon.state.disasm_cursor = Some(v as u16);
                             done.push(format!("pc=${:04x}", v as u16));
                         }
                         "p" | "fl" | "flags" => {
+                            let c = &mut m.cpu6510;
                             c.reg_p = (v as u8) & !0xa2;
                             c.flag_n = (v as u8) & 0x80;
                             c.flag_z = if (v as u8) & 0x02 != 0 { 0 } else { 1 };
+                            m.c64_core.set_status_composite(v as u8);
                             done.push(format!("fl=${:02x}", v as u8));
                         }
                         _ => done.push(format!("unknown reg '{reg}'")),

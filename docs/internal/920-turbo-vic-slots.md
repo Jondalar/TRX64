@@ -38,8 +38,9 @@ The loss does not depend on where the code sits: it is CPU time, not late writes
   inside the picture area (0.24 % and about 0.5 % of its pixels differ, palette-mapped, 1x); without
   it the 63-cycle variant differs in 50 % of them. That fixes the position to within a few pixels
   per row, not to a cycle. The border colour is not part of that agreement: TRX64 draws it light
-  blue where the device draws black (`$D020` reads back 0 in TRX64); not investigated here, and
-  not caused by this change.
+  blue where the device draws black (`$D020` reads back 0 in TRX64); not caused by this change.
+  That is the signature of the Spec 868 multi-store bug fixed on 2026-12-06 (`regs` right, `cregs`
+  stale after several colour stores in one PHI2 cycle); not re-measured against the device.
 - A sprite whose DMA is off: the model charges nothing; only displayed sprites were measured.
 - The first-generation U64: out of scope (its table is not the one `turbo_short_cycles` produces).
 - Firmware 1.1.0: a photo of the same demo from that firmware shows notches without shear, which the

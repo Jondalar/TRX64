@@ -535,9 +535,17 @@ fn draw_colors8(v: &mut VicII) {
     v.dbuf_offset += 8;
 
     // Spec 868 — the slots are scratch for ONE PHI2 cycle: the pixels they described
-    // have just been laid down. `cregs` already holds the last value the CPU wrote, so
-    // everything that reads the register outside this path — a monitor `io`, a snapshot,
-    // the next cycle's first pixel — sees what it saw before.
+    // have just been laid down. The pending latch carries only the LAST store of the
+    // cycle into `cregs`, so every other register written this cycle is brought to its
+    // final value (slot 7) here, before the slots go; otherwise the next cycle would
+    // paint its old colour. `cregs` is indexed by the $D0xx offset, slot r = offset - 0x20.
+    // Divider 1 never sets the mask, so the loop does not run there.
+    let mut mask = v.subcycle_colour.mask;
+    while mask != 0 {
+        let r = mask.trailing_zeros() as usize;
+        v.cregs[0x20 + r] = v.subcycle_colour.slots[r][7];
+        mask &= mask - 1;
+    }
     v.subcycle_colour.mask = 0;
 
     update_cregs(v);
@@ -703,6 +711,86 @@ mod tests {
                 }
                 assert_eq!(v.subcycle_colour.mask, 0, "cleared with the cycle");
             }
+        }
+    }
+
+    /// Several colour registers stored inside ONE turbo PHI2 cycle: after the draw `cregs`
+    /// must hold what the registers hold, for every one of them, not only the last store.
+    #[test]
+    fn every_register_stored_in_one_turbo_cycle_reaches_cregs() {
+        for latency in [false, true] {
+            let mut v = VicII::new();
+            v.speed_profile = SpeedProfile::U64;
+            v.turbo_div = 64;
+            v.color_latency = latency;
+            v.dbuf_line = 0;
+            v.dbuf_offset = 0;
+            // $D026-$D02C get 1..7, then $D025 the last store, as the game's loop does.
+            for (n, reg) in (0x26u8..=0x2c).enumerate() {
+                v.turbo_phase = n as u32;
+                v.write_reg(reg, n as u8 + 1);
+            }
+            v.turbo_phase = 7;
+            v.write_reg(0x25, 0x0b);
+            draw_colors8(&mut v);
+            draw_colors8(&mut v);
+            for reg in 0x25u8..=0x2c {
+                assert_eq!(
+                    v.cregs[reg as usize],
+                    v.regs[reg as usize] & 0x0f,
+                    "cregs[${:02X}] after the cycle (latency {latency})",
+                    reg
+                );
+            }
+        }
+    }
+
+    /// The picture: the same multi-store at turbo paints the cycles after it exactly as the
+    /// same values arriving at 1 MHz do.
+    #[test]
+    fn a_multi_store_turbo_cycle_paints_like_one_mhz() {
+        let tokens = |v: &mut VicII| {
+            // every pixel names one of $D025-$D02C
+            for i in 0..FB_W.min(64) {
+                v.render_buffer[i % 8] = 0x25 + (i % 8) as u8;
+                v.pixel_buffer[i % 8] = 0x25 + (i % 8) as u8;
+            }
+        };
+        for latency in [false, true] {
+            let mut rows: Vec<Vec<u8>> = Vec::new();
+            for turbo in [true, false] {
+                let mut v = VicII::new();
+                v.speed_profile = SpeedProfile::U64;
+                v.turbo_div = if turbo { 64 } else { 1 };
+                v.color_latency = latency;
+                v.dbuf_line = 0;
+                v.dbuf_offset = 0;
+                tokens(&mut v);
+                // Old colours first, drawn in: the picture starts from known values.
+                for reg in 0x25u8..=0x2c {
+                    v.poke_reg(reg, 0x0f);
+                }
+                draw_colors8(&mut v);
+                for (n, reg) in (0x26u8..=0x2c).enumerate() {
+                    if turbo {
+                        v.turbo_phase = n as u32;
+                        v.write_reg(reg, n as u8 + 1);
+                    } else {
+                        v.poke_reg(reg, n as u8 + 1);
+                    }
+                }
+                if turbo {
+                    v.turbo_phase = 7;
+                    v.write_reg(0x25, 0x0b);
+                } else {
+                    v.poke_reg(0x25, 0x0b);
+                }
+                draw_colors8(&mut v); // the store cycle
+                draw_colors8(&mut v); // flush the latch / pipeline
+                draw_colors8(&mut v); // the region compared
+                rows.push((24..32).map(|i| v.dbuf[i]).collect());
+            }
+            assert_eq!(rows[0], rows[1], "turbo vs 1 MHz picture (latency {latency})");
         }
     }
 
