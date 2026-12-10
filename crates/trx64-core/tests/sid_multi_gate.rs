@@ -386,3 +386,55 @@ fn without_a_host_the_core_still_answers() {
 
     assert_eq!(n.read_full(0x0400), from_core, "declining is the same as not being there");
 }
+
+// ── The extra chips keep time ─────────────────────────────────────────────────
+
+/// Voice 0 of the chip at `$DE00`: attack 4, sustain $F, release 3, triangle, gate on.
+fn gate_on_extra(m: &mut Machine) {
+    m.set_sid_map(vec![SidMapping::window(0xde00, 1, false)]);
+    m.write_full(0xde05, 0x40); // attack 4, decay 0
+    m.write_full(0xde06, 0xf3); // sustain $F, release 3
+    m.write_full(0xde01, 0x20); // some frequency
+    m.write_full(0xde04, 0x11); // triangle, gate on
+}
+
+fn gate_off_extra(m: &mut Machine) {
+    m.write_full(0xde04, 0x10);
+}
+
+/// The normal path: instructions executing (`self.sid.tick(instruction_cycles, ..)`).
+#[test]
+fn an_extra_chips_envelope_moves_while_the_cpu_runs() {
+    let mut m = Machine::new();
+    gate_on_extra(&mut m);
+    m.poke(0xc000, &[0x4c, 0x00, 0xc0]); // JMP $C000
+    m.c64_core.reg_pc = 0xc000;
+    assert_eq!(m.sid_envelope(1, 0), Some(0));
+
+    m.run_for_full_capped(20_000, u64::MAX, &mut NullSink, |_, _, _, _, _, _, _| {});
+    let up = m.sid_envelope(1, 0).unwrap();
+    assert!(up > 0, "attack raised the extra chip's envelope, got {up}");
+
+    gate_off_extra(&mut m);
+    m.run_for_full_capped(60_000, u64::MAX, &mut NullSink, |_, _, _, _, _, _, _| {});
+    let down = m.sid_envelope(1, 0).unwrap();
+    assert!(down < up, "release lowered it: {up} -> {down}");
+}
+
+/// The held path: the 6510 held (`Hold::Cpu`), the chips still run (`run_held`).
+#[test]
+fn an_extra_chips_envelope_moves_while_the_cpu_is_held() {
+    use trx64_core::expansion::Hold;
+    let mut m = Machine::new();
+    gate_on_extra(&mut m);
+    m.set_hold(Some(Hold::Cpu));
+
+    m.run_for_full_capped(20_000, u64::MAX, &mut NullSink, |_, _, _, _, _, _, _| {});
+    let up = m.sid_envelope(1, 0).unwrap();
+    assert!(up > 0, "attack raised the extra chip's envelope under a hold, got {up}");
+
+    gate_off_extra(&mut m);
+    m.run_for_full_capped(60_000, u64::MAX, &mut NullSink, |_, _, _, _, _, _, _| {});
+    let down = m.sid_envelope(1, 0).unwrap();
+    assert!(down < up, "release lowered it: {up} -> {down}");
+}

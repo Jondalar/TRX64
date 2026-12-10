@@ -2396,6 +2396,10 @@ impl Machine {
         let clk = self.c64_core.clk;
         if chips {
             self.sid.tick(clk.wrapping_sub(start), &self.sid_regs);
+            let held = clk.wrapping_sub(start);
+            for c in self.sid_extra.iter_mut() {
+                c.engine.tick(held, &c.regs);
+            }
             self.catch_up_drives(clk);
         } else {
             self.drive_c64_ref = clk;
@@ -4231,6 +4235,9 @@ impl Machine {
             // matching TS integrated-session.ts:946 `sid.tick(totalCycles)`.
             let instruction_cycles = self.c64_core.clk.wrapping_sub(c64_clk_before);
             self.sid.tick(instruction_cycles, &self.sid_regs);
+            for c in self.sid_extra.iter_mut() {
+                c.engine.tick(instruction_cycles, &c.regs);
+            }
 
             // Drive catches up to the NEW C64 clock AFTER the instruction (= TS
             // afterCycleSync / catchUpDrive to the post-instruction clk). A $DD00

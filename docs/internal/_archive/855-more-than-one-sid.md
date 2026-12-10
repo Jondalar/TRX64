@@ -313,3 +313,12 @@ readback through monitor peeks of `$DE00-$DFFF` (855 §4).
 (UE2 reads the group's first receiver); four real instances per UltiSID or mirroring;
 `ahead_of_expansion` for `$DE`/`$DF`; the left/right labels of the mixer bytes (irrelevant in
 mono). None of them blocks anything built.
+
+## Fixed after the archive (2026-12-10)
+
+Chips 1+ were written and read but never clocked: only chip 0's model was ticked, so their
+oscillators and envelopes stood still — `$D41B`/`$D41C` stale on a host without the D5 door,
+and `Machine::sid_envelope(chip ≥ 1, _)` frozen (UE2's keyboard-lighting SID mode, reported by
+the UE2 session). Both tick sites — per instruction, and `run_held` under `Hold::Cpu` — now
+tick every extra chip with the same cycle count. Tests: `sid_multi_gate.rs`
+`an_extra_chips_envelope_moves_while_the_cpu_runs` / `…_while_the_cpu_is_held`.
