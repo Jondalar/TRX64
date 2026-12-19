@@ -46,12 +46,11 @@ pub struct Flash040Type {
     pub erase_sector_timeout_cycles: u64,
     pub erase_sector_cycles: u64,
     pub erase_chip_cycles: u64,
-    /// Non-uniform sectors (bottom-boot parts): `boot_sector_count` sectors of
-    /// `boot_sector_size` bytes at the start of the array, then uniform
-    /// `sector_size` sectors. 0 = a uniform part (every type but the MX29LV640EB).
-    /// The boot sectors must fill whole `sector_size` sectors exactly.
-    pub boot_sector_size: u32,
-    pub boot_sector_count: u32,
+    /// Non-uniform sectors (bottom-boot parts): the size in bytes of each boot sector
+    /// from the start of the array, then uniform `sector_size` sectors. Empty = a
+    /// uniform part. The sizes need not be equal, but together they must fill whole
+    /// `sector_size` sectors exactly.
+    pub boot_sectors: &'static [u32],
     /// PHI2 cycles a byte program stays busy (reads return DQ7 complement + DQ6
     /// toggle meanwhile). 0 = the program completes at once, as the AMD rows model it.
     pub program_cycles: u64,
@@ -74,8 +73,7 @@ pub const FLASH040_NORMAL: Flash040Type = Flash040Type {
     erase_sector_timeout_cycles: 80,
     erase_sector_cycles: 2_000_000,
     erase_chip_cycles: 14_000_000,
-    boot_sector_size: 0,
-    boot_sector_count: 0,
+    boot_sectors: &[],
     program_cycles: 0,
 };
 
@@ -96,8 +94,7 @@ pub const FLASH040B: Flash040Type = Flash040Type {
     erase_sector_timeout_cycles: 50,
     erase_sector_cycles: 1_000_000,
     erase_chip_cycles: 8_000_000,
-    boot_sector_size: 0,
-    boot_sector_count: 0,
+    boot_sectors: &[],
     program_cycles: 0,
 };
 
@@ -128,8 +125,7 @@ pub const FLASH040B_XL: Flash040Type = Flash040Type {
     erase_sector_timeout_cycles: 50,
     erase_sector_cycles: 1_000_000,
     erase_chip_cycles: 8_000_000,
-    boot_sector_size: 0,
-    boot_sector_count: 0,
+    boot_sectors: &[],
     program_cycles: 0,
 };
 
@@ -154,8 +150,7 @@ pub const FLASH_MX29F016: Flash040Type = Flash040Type {
     erase_sector_timeout_cycles: 50,
     erase_sector_cycles: 1_000_000,
     erase_chip_cycles: 8_000_000,
-    boot_sector_size: 0,
-    boot_sector_count: 0,
+    boot_sectors: &[],
     program_cycles: 0,
 };
 
@@ -177,14 +172,15 @@ pub const FLASH040_160: Flash040Type = Flash040Type {
     erase_sector_timeout_cycles: 50,
     erase_sector_cycles: 1_000_000,
     erase_chip_cycles: 8_000_000,
-    boot_sector_size: 0,
-    boot_sector_count: 0,
+    boot_sectors: &[],
     program_cycles: 0,
 };
 
 /// ts:574-580 — MX29F800CB (FLASH800_TYPE_CB) — MegaByter. The same AMD command
 /// state machine as flash040core (identical states + `old & byte` program), just
 /// a different device row. 1MB, mfg 0xc2 / dev 0x58, magic 0xaaa/0x555 mask 0xfff.
+/// Sectors: the Macronix MX29F800CB "Bottom Boot Sector Address Table" (byte mode) has
+/// SA0 16K, SA1 8K, SA2 8K, SA3 32K, then SA4-SA18 of 64K.
 pub const FLASH800_CB: Flash040Type = Flash040Type {
     manufacturer_id: 0xc2,
     device_id: 0x58,
@@ -201,8 +197,7 @@ pub const FLASH800_CB: Flash040Type = Flash040Type {
     erase_sector_timeout_cycles: 40,
     erase_sector_cycles: 700_000,
     erase_chip_cycles: 8_000_000,
-    boot_sector_size: 0,
-    boot_sector_count: 0,
+    boot_sectors: &[0x4000, 0x2000, 0x2000, 0x8000],
     program_cycles: 0,
 };
 
@@ -241,8 +236,7 @@ pub const FLASH_MX29LV640EB: Flash040Type = Flash040Type {
     erase_sector_timeout_cycles: 50,
     erase_sector_cycles: 500_000,
     erase_chip_cycles: 45_000_000,
-    boot_sector_size: 0x2000,
-    boot_sector_count: 8,
+    boot_sectors: &[0x2000; 8],
     program_cycles: 9,
 };
 
@@ -390,13 +384,16 @@ impl Flash040 {
         (addr & self.t.magic2_mask) == self.t.magic2_addr
     }
     fn sector_num(&self, addr: u32) -> u32 {
-        let boot_bytes = self.t.boot_sector_size * self.t.boot_sector_count;
-        if addr < boot_bytes {
-            return addr / self.t.boot_sector_size;
+        let mut end = 0;
+        for (i, size) in self.t.boot_sectors.iter().enumerate() {
+            end += size;
+            if addr < end {
+                return i as u32;
+            }
         }
         // Uniform sectors follow the boot sectors, which fill whole uniform sectors.
-        self.t.boot_sector_count + ((addr & self.t.sector_mask) >> self.t.sector_shift)
-            - (boot_bytes >> self.t.sector_shift)
+        self.t.boot_sectors.len() as u32 + ((addr & self.t.sector_mask) >> self.t.sector_shift)
+            - (end >> self.t.sector_shift)
     }
 
     /// ts:627-658 / vice:213-259 — erase_alarm_handler applied LAZILY for every
@@ -644,14 +641,14 @@ impl Flash040 {
     }
     /// ts:788-793 / vice:152-162 — erase one sector to 0xFF.
     fn erase_sector(&mut self, sector: u32) {
-        let (start, size) = if sector < self.t.boot_sector_count {
-            ((sector * self.t.boot_sector_size) as usize, self.t.boot_sector_size as usize)
-        } else {
-            let first = self.t.boot_sector_size * self.t.boot_sector_count;
-            (
-                (first + (sector - self.t.boot_sector_count) * self.t.sector_size) as usize,
+        let boot = self.t.boot_sectors;
+        let n = sector as usize;
+        let (start, size) = match boot.get(n) {
+            Some(&size) => (boot[..n].iter().sum::<u32>() as usize, size as usize),
+            None => (
+                (boot.iter().sum::<u32>() + (sector - boot.len() as u32) * self.t.sector_size) as usize,
                 self.t.sector_size as usize,
-            )
+            ),
         };
         let end = (start + size).min(self.data.len());
         if start < self.data.len() {
