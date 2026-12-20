@@ -60,6 +60,7 @@ One line per feature, as of 0.14.8. Details: [`README.md`](../README.md), monito
 - `runtime/swap_disk_and_continue`: eject, settle, insert, type the confirm key, compare screens.
 - Host folder as an IEC device at unit 8-11 (`device/folder_attach`): LOAD, SAVE, directory, subdirectories, scratch, rename, read-only option.
 - The folder device refuses `M-W`/`M-E`/`M-R`, block commands, `U1`/`U2`; Ultimate or VICE bus timing.
+- SD2IEC at unit 8-11 (`device/folder_attach` with `profile: "sd2iec"`): the standard serial protocol as sd2iec's `iec.c` (2013 mirror) does it, waits without timeout included. `path` is a folder whose `.d64`/`.d81` files open with `CD:name` and close with `CD:←`, or one image; images are read-only. `open_us` (10000) and `sector_us` (1000) are the card's times, assumed, not measured. No JiffyDOS or other fast loader: a JiffyDOS probe is answered as the device does, then reported as a `device/folder_event`.
 
 ## Input
 

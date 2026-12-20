@@ -48,7 +48,9 @@ pub mod fdc_controller;
 pub mod fdd;
 pub mod ef3;
 pub mod flash040;
+pub mod cbm_image;
 pub mod folder_device;
+pub mod sd2iec;
 pub mod full;
 pub mod full_sc;
 pub mod gcr;
@@ -3343,6 +3345,25 @@ impl Machine {
         source: std::sync::Arc<dyn crate::folder_device::FolderSource>,
         opts: crate::folder_device::FolderOpts,
     ) -> Result<(), String> {
+        let dev = crate::folder_device::FolderDevice::new(unit, source, &opts, self.model.timing.cpu_hz);
+        self.attach_folder_device(dev)
+    }
+
+    /// Put an SD2IEC at `unit` (8-11): the folder device's DOS behind sd2iec's own side of
+    /// the serial bus. `source` is a [`crate::cbm_image::CardSource`] where images are to
+    /// be entered. Refused, listed and detached as a folder device.
+    pub fn attach_sd2iec(
+        &mut self,
+        unit: u8,
+        source: std::sync::Arc<dyn crate::folder_device::FolderSource>,
+        opts: crate::sd2iec::Sd2iecOpts,
+    ) -> Result<(), String> {
+        let dev = crate::folder_device::FolderDevice::new_sd2iec(unit, source, &opts, self.model.timing.cpu_hz);
+        self.attach_folder_device(dev)
+    }
+
+    fn attach_folder_device(&mut self, dev: crate::folder_device::FolderDevice) -> Result<(), String> {
+        let unit = dev.unit;
         if !(8..=11).contains(&unit) {
             return Err(format!("a folder device stands at unit 8-11, not {unit}"));
         }
@@ -3362,7 +3383,6 @@ impl Machine {
         if let Some(who) = self.unit_occupant(unit) {
             return Err(format!("a folder device cannot answer to unit {unit}: {who}"));
         }
-        let dev = crate::folder_device::FolderDevice::new(unit, source, &opts, self.model.timing.cpu_hz);
         self.attach_iec_device(unit, Box::new(dev))
     }
 

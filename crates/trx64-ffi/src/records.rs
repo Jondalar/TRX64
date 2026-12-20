@@ -454,7 +454,7 @@ pub struct FolderInfo {
     /// The file `LOAD"*"` loads, a path below the folder; `None` = the first PRG.
     #[serde(default)]
     pub boot: Option<String>,
-    /// Timing profile: "ultimate" | "vice".
+    /// Timing profile: "ultimate" | "vice", or "sd2iec".
     pub profile: String,
 }
 

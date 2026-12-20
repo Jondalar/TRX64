@@ -1977,7 +1977,7 @@ fn is_folder(s: &crate::iec_device::SlottedDevice) -> bool {
 /// channels there: the host is whatever it is now. A host's device (Spec 874) is never
 /// removed for a folder: a restored folder whose unit such a device holds is refused.
 fn restore_folders(m: &mut Machine, node: Option<&serde_json::Value>) -> Result<(), String> {
-    use crate::folder_device::{FolderDevice, FolderSource, HostFolder};
+    use crate::folder_device::{FolderDevice, FolderSource};
     let restored: Vec<FolderDevice> = match node {
         Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| format!("restore folders: {e}"))?,
         _ => Vec::new(),
@@ -1995,11 +1995,9 @@ fn restore_folders(m: &mut Machine, node: Option<&serde_json::Value>) -> Result<
         .collect();
     let cpu_hz = m.timing().cpu_hz;
     for mut f in restored {
-        let src: std::sync::Arc<dyn FolderSource> = match live.iter().find(|l| l.unit == f.unit && l.root == f.root).and_then(|l| l.source().cloned()) {
+        let src: std::sync::Arc<dyn FolderSource> = match live.iter().find(|l| l.unit == f.unit && l.root == f.root && l.sd2iec.is_some() == f.sd2iec.is_some()).and_then(|l| l.source().cloned()) {
             Some(s) => s,
-            None => std::sync::Arc::new(
-                HostFolder::new(&f.root).map_err(|e| format!("restore folders: unit {}: {}: {e}", f.unit, f.root.display()))?,
-            ),
+            None => f.open_source().map_err(|e| format!("restore folders: unit {}: {}: {e}", f.unit, f.root.display()))?,
         };
         f.reattach(src);
         f.cpu_hz = cpu_hz;

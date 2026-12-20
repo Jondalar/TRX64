@@ -125,7 +125,7 @@ saves and reads the directory from it.
 
 | Method | Signature | Purpose |
 |--------|-----------|---------|
-| `attachFolder` | `(unit: UInt8, path: String, readOnly: Bool, boot: String?, profile: String?) throws -> FolderInfo` | Put a folder device at `unit` (8-11) serving the host directory `path`. `readOnly` answers every write with 26 WRITE PROTECT ON; `boot` names the file `LOAD"*"` loads (a path below the folder; `nil` = the first PRG); `profile` is the bus timing, `"ultimate"` (default) or `"vice"`. Refused at a unit a powered drive or another folder device answers to. (WS: `device/folder_attach`.) |
+| `attachFolder` | `(unit: UInt8, path: String, readOnly: Bool, boot: String?, profile: String?) throws -> FolderInfo` | Put a folder device at `unit` (8-11) serving the host directory `path`. `readOnly` answers every write with 26 WRITE PROTECT ON; `boot` names the file `LOAD"*"` loads (a path below the folder; `nil` = the first PRG); `profile` is the bus timing, `"ultimate"` (default) or `"vice"`; `"sd2iec"` makes it an SD2IEC, whose `path` may also be a `.d64`/`.d81` image. Refused at a unit a powered drive or another folder device answers to. (WS: `device/folder_attach`.) |
 | `detachFolder` | `(unit: UInt8) throws` | Take the folder device at `unit` off the bus (open write channels are finished on the host first). (WS: `device/folder_detach`.) |
 | `folders` | `() throws -> [FolderInfo]` | The folder devices on the bus, in unit order. (WS: `device/folders`.) |
 
