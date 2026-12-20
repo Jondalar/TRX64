@@ -591,7 +591,7 @@ fn run_loop(term: &mut Term, engine: &Engine, to_main: &Sender<UiToMain>) -> io:
 /// VM (`/`) verbs — the machine namespace, INCLUDING the aliases `exec_line` accepts
 /// (umount/undump/joy/exit), so Tab offers every spelling.
 const VM_VERBS: &[&str] = &[
-    "power", "reset", "run", "pause", "step", "mount", "eject", "umount", "load", "warp",
+    "power", "reset", "run", "pause", "step", "mount", "eject", "umount", "folder", "load", "warp",
     "joystick", "joy", "window", "dump", "snapshot", "restore", "undump", "loadsnapshot", "ringdump", "ringload", "settings",
     "help", "quit", "exit",
 ];

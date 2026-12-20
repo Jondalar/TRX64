@@ -378,6 +378,7 @@ pub fn monitor_help_text() -> String {
         "    io [1|addr]      I/O area per device: register hex (peek) + state details (VICE io)",
         "    iec              the serial bus: ATN/CLK/DATA, their level, and WHICH side is pulling each one low, plus both ends as their CPUs see them ($DD00 and the 1541's $1800). A released line is high and any device may pull it low, so \"who is low\" is per-device, not a bus-wide state. Answers the only question an IEC stall ever asks.",
         "    folder [unit]    a folder device on the bus: its protocol state, open channels and last status",
+        "    folder attach <unit> <path> [ultimate|vice|sd2iec] [ro] [boot=<file>] [open_us=<N>] [sector_us=<N>] · folder detach <unit>  put a folder (or, with sd2iec, a card of .d64/.d81 images) on the bus at unit 8-11, or take it off. A powered drive at that unit refuses: `drivepower <unit> off` first",
         "    pot [<1|2> <x> <y> | <1|2> off]  the POT lines ($D419/$D41A): the selection CIA1 drives, each port's value or open, what a read answers now, cycles to the next sample, reads. With a port: set its x/y bytes (final, $FF = open) or clear it",
         "    bitmap <a> [w h] [hires|charset|sprite]  render a RAM range to a PNG (scrub gfx)",
         "    bank [lens]      show/set the sticky default lens for m/d",

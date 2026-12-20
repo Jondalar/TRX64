@@ -6764,6 +6764,14 @@ fn monitor_forward(req: &Request, command: &str, state: &SharedState) -> Option<
             }
             ("session/drive_power", p, format!("DRIVE {unit} POWER"))
         }
+        // `folder attach|detach …` is the folder device / SD2IEC on the bus. Bare `folder` and
+        // `folder <unit>` are the monitor's own view and fall through to it.
+        "folder" if matches!(rest.first().map(|t| t.to_ascii_lowercase()).as_deref(), Some("attach" | "detach")) => {
+            match folder_forward(command) {
+                Ok(f) => f,
+                Err(usage) => return Some(monitor_text(req, &usage)),
+            }
+        }
         "recent" => ("media/recent", json!({}), "RECENT MEDIA".to_string()),
         "tracering" => {
             let parse = |s: &str| -> Option<u64> {
@@ -6817,6 +6825,77 @@ fn monitor_forward(req: &Request, command: &str, state: &SharedState) -> Option<
         });
     }
     Some(monitor_text(req, &out))
+}
+
+const FOLDER_USAGE: &str = "folder attach <unit> <path> [ultimate|vice|sd2iec] [ro] [boot=<file>] [open_us=<N>] [sector_us=<N>]\n\
+folder detach <unit>\n\
+unit is 8-11 (`9`, `#9` or `drive9`). A powered drive at that unit refuses the attach: `drivepower <unit> off` first. \
+The path may be quoted; a relative one resolves against the monitor's working directory (`pwd` / `cd`). \
+Profile `ultimate` (default) or `vice`: a plain folder of files. `sd2iec`: the path is a folder with .d64/.d81 files in it \
+(open one with `CD:`) or one image; images are read-only. `open_us` / `sector_us` (microseconds) are `sd2iec` only. \
+Bare `folder [unit]` shows the folder devices on the bus.";
+
+/// Split a monitor line into tokens at whitespace; a `\"…\"` or `'…'` run (also inside a token,
+/// as in `boot="a b.prg"`) keeps its spaces and loses its quotes.
+fn split_quoted(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut open = false; // a token has started (an empty `""` is still a token)
+    let mut quote: Option<char> = None;
+    for c in line.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, '"' | '\'') => { quote = Some(c); open = true; }
+            (None, c) if c.is_whitespace() => {
+                if open { out.push(std::mem::take(&mut cur)); open = false; }
+            }
+            (None, c) => { cur.push(c); open = true; }
+        }
+    }
+    if open { out.push(cur); }
+    out
+}
+
+/// `folder attach|detach …` → (RPC, params, headline), or the usage text.
+fn folder_forward(command: &str) -> Result<(&'static str, Value, String), String> {
+    let toks = split_quoted(command);
+    let unit_of = |t: Option<&String>| -> Result<u64, String> {
+        let t = t.ok_or_else(|| FOLDER_USAGE.to_string())?;
+        let l = t.to_ascii_lowercase();
+        let n = l.strip_prefix('#').or_else(|| l.strip_prefix("drive")).unwrap_or(&l);
+        n.parse::<u64>().map_err(|_| format!("folder: `{t}` is not a unit.\n{FOLDER_USAGE}"))
+    };
+    let sub = toks.get(1).map(|t| t.to_ascii_lowercase()).unwrap_or_default();
+    if sub == "detach" {
+        if toks.len() != 3 { return Err(FOLDER_USAGE.to_string()); }
+        let unit = unit_of(toks.get(2))?;
+        return Ok(("device/folder_detach", json!({ "unit": unit }), format!("FOLDER DETACH {unit}")));
+    }
+    let unit = unit_of(toks.get(2))?;
+    let path = toks.get(3).filter(|p| !p.is_empty()).ok_or_else(|| FOLDER_USAGE.to_string())?;
+    let mut p = json!({ "unit": unit, "path": path });
+    for t in &toks[4..] {
+        let l = t.to_ascii_lowercase();
+        match l.as_str() {
+            "ultimate" | "vice" | "sd2iec" => p["profile"] = json!(l),
+            "ro" | "read_only" | "readonly" => p["read_only"] = json!(true),
+            _ => {
+                let Some((k, v)) = t.split_once('=') else {
+                    return Err(format!("folder: unknown option `{t}`.\n{FOLDER_USAGE}"));
+                };
+                match k.to_ascii_lowercase().as_str() {
+                    "boot" => p["boot"] = json!(v),
+                    k @ ("open_us" | "sector_us") => match v.parse::<u64>() {
+                        Ok(n) => p[k] = json!(n),
+                        Err(_) => return Err(format!("folder: {k} is whole microseconds, not `{v}`.\n{FOLDER_USAGE}")),
+                    },
+                    _ => return Err(format!("folder: unknown option `{t}`.\n{FOLDER_USAGE}")),
+                }
+            }
+        }
+    }
+    Ok(("device/folder_attach", p, format!("FOLDER ATTACH {unit}")))
 }
 
 /// `monitor/exec` answers `{output}` or `{error}` — keep that shape for forwards too,
@@ -8128,7 +8207,9 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 boot: req.params.get("boot").and_then(|v| v.as_str()).map(String::from),
                 profile,
             };
-            let path = &match scratch::open_folder(path) {
+            // Relative to the cockpit `cd` cwd, as `media/open` and `session/load_prg` do.
+            let path = { let st = state.lock().unwrap(); resolve_fs_path_with_state(&st, path) };
+            let path = &match scratch::open_folder(&path) {
                 Ok(p) => p,
                 Err(e) => return Response::err(id, -32603, format!("device/folder_attach: {e}")),
             };
@@ -27246,6 +27327,75 @@ mod batch1_tests {
         let m = &st.lock().unwrap().session.machine;
         let name: Vec<u8> = (0x0807..0x080d).map(|a| m.read_full(a)).collect();
         assert_eq!(name, b"ONCARD");
+    }
+
+    /// `folder attach` / `folder detach` through `monitor/exec` — what `trx64cli` sends.
+    #[test]
+    fn the_folder_verb_attaches_and_detaches_from_the_monitor() {
+        let Some(st) = booted_state() else { return };
+        let d64 = temp_file("cli.d64", &named_d64(b"FROMCLI"));
+        let path = d64.to_str().unwrap();
+        let out = mon_exec(&st, &format!("folder attach 9 {path} sd2iec open_us=20000"));
+        assert!(out.starts_with("FOLDER ATTACH 9"), "{out}");
+        let f = call(&st, "device/folders", json!({}));
+        assert_eq!((f[0]["unit"].clone(), f[0]["profile"].clone()), (json!(9), json!("sd2iec")), "{f}");
+        assert_eq!(st.lock().unwrap().session.machine.folder(9).unwrap().sd2iec.as_ref().unwrap().times.open_us, 20_000);
+        type_and_run(&st, b"LOAD\"$\",9\r", 200);
+        {
+            let g = st.lock().unwrap();
+            let name: Vec<u8> = (0x0807..0x080e).map(|a| g.session.machine.read_full(a)).collect();
+            assert_eq!(name, b"FROMCLI");
+        }
+        // The bare verb is still the monitor's view, not the forward.
+        assert!(mon_exec(&st, "folder 9").contains("folder unit 9"));
+        assert!(mon_exec(&st, "folder").contains("folder unit 9"));
+        assert!(mon_exec(&st, "folder detach #9").starts_with("FOLDER DETACH 9"));
+        assert_eq!(call(&st, "device/folders", json!({})), json!([]));
+        assert_eq!(mon_exec(&st, "folder"), "no folder device on the bus");
+        // The RPC's own refusal reaches the user, named.
+        assert!(mon_exec(&st, "folder detach 9").contains("no folder device"));
+        let e = mon_exec(&st, &format!("folder attach 8 {path} sd2iec"));
+        assert!(e.starts_with("folder: ") && e.contains("device/folder_attach"), "{e}");
+    }
+
+    #[test]
+    fn the_folder_verb_takes_a_quoted_path_a_relative_path_and_its_options() {
+        let Some(st) = booted_state() else { return };
+        let d64 = temp_file("with space.d64", &named_d64(b"SPACED"));
+        let dir = d64.parent().unwrap().to_str().unwrap().to_string();
+        let out = mon_exec(&st, &format!("folder attach drive9 \"{}\" sd2iec ro", d64.display()));
+        assert!(out.starts_with("FOLDER ATTACH 9"), "{out}");
+        let f = call(&st, "device/folders", json!({}));
+        assert!(f[0]["path"].as_str().unwrap().ends_with("with space.d64"), "{f}");
+        assert_eq!(f[0]["read_only"], json!(true));
+        mon_exec(&st, "folder detach 9");
+        // A relative path resolves against the monitor's `cd`, the way `mount` does.
+        mon_exec(&st, &format!("cd \"{dir}\""));
+        let out = mon_exec(&st, "folder attach 9 'with space.d64' sd2iec");
+        assert!(out.starts_with("FOLDER ATTACH 9"), "{out}");
+        let f = call(&st, "device/folders", json!({}));
+        assert!(f[0]["path"].as_str().unwrap().ends_with("with space.d64") && f[0]["path"].as_str().unwrap().starts_with('/'), "{f}");
+        mon_exec(&st, "folder detach 9");
+        // Options: the profile, boot, a bad time.
+        let folder = TmpDir::new("folderverb");
+        let fp = folder.0.to_str().unwrap();
+        let out = mon_exec(&st, &format!("folder attach 10 {fp} vice boot=start.prg"));
+        assert!(out.starts_with("FOLDER ATTACH 10"), "{out}");
+        let f = call(&st, "device/folders", json!({}));
+        assert_eq!((f[0]["profile"].clone(), f[0]["boot"].clone()), (json!("vice"), json!("start.prg")), "{f}");
+        let e = mon_exec(&st, &format!("folder attach 11 {fp} sd2iec open_us=fast"));
+        assert!(e.contains("open_us"), "{e}");
+    }
+
+    #[test]
+    fn the_folder_verb_says_its_usage_on_bad_arguments() {
+        let st = make_state();
+        for cmd in ["folder attach", "folder attach 9", "folder detach", "folder attach x /tmp", "folder attach 9 /tmp bogus"] {
+            let out = mon_exec(&st, cmd);
+            assert!(out.contains("folder attach <unit> <path>") && out.contains("drivepower <unit> off") && out.contains("read-only"), "`{cmd}`: {out}");
+        }
+        assert_eq!(mon_exec(&st, "folder"), "no folder device on the bus");
+        assert_eq!(split_quoted(r#"folder attach 9 "a  b" boot="c d" '' x"#), ["folder", "attach", "9", "a  b", "boot=c d", "", "x"]);
     }
 
     #[test]

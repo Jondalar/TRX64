@@ -112,6 +112,7 @@ filesystem verbs sit behind `!`, like a coding tool's shell escape.
 | `/run <prg>` | load + autostart a `.prg` |
 | `/pause` · `/step` | freeze / single-step one instruction |
 | `/mount <path>` · `/eject [cart\|disk\|<unit>]` (`/umount`) | insert a `.d64`/`.g64`/`.d81` (disk swaps live), a `.crt` (cold-boots), a `.prg` or a `.c64re` — the type is read from the file's content / eject the cart, the disk at unit 8, or the disk at `<unit>`; bare: whatever is in, cart first |
+| `/folder attach <unit> <path> [ultimate\|vice\|sd2iec] [ro] [boot=<file>] [open_us=<N>] [sector_us=<N>]` · `/folder detach <unit>` | put a host folder (or, with `sd2iec`, an SD2IEC: a folder of `.d64`/`.d81` images or one image, read-only) on the bus at unit 8-11, or take it off; a powered drive at that unit refuses, so `/drivepower 8 off` first; a relative path resolves against `!cd`; bare `/folder [unit]` shows the folder devices |
 | `/load <prg>` | load a `.prg` into RAM (no run) |
 | `/warp on\|off` | 8× / real-time pacing (the model's frame rate) |
 | `/joystick off\|port1\|port2` | route WASD+Space to the joystick (off = type) |
