@@ -1,7 +1,9 @@
 # 891 — An SD2IEC on the bus
 
-**Status:** PARTLY BUILT (2026-12-20) — device, images, daemon, FFI (PR #29, Mike) and the CLI verb
-(`folder attach`); the C64RE MCP tool is still being built. JiffyDOS is built (D6); the other fast loaders stay out.
+**Status:** BUILT (2026-12-20) — device, D64/D81 images, JiffyDOS, and every door: daemon, FFI
+(TRX64 PR #29, Mike), the monitor / CLI verb `folder attach` (TRX64), and C64RE's MCP tool
+`runtime_folder_device` (C64RE 896101ab). Out by owner's decision: Epyx FastLoad and the other fast
+loaders. Not verified on a real SD2IEC.
 **Source:** TRX64 issue #5. A loader that speaks the standard serial protocol itself
 (`kernal_loader_iec.tas`, D42 Adventure System) loads from a D81 on a 1581 in TRX64 and VICE.
 On a real C64 with an SD2IEC it hangs: the raster split stops, so it is stuck in an
@@ -138,7 +140,7 @@ version is asked of the reporter before D1 is pinned.
   `CD:name` / `CD:←` on a card folder, or one image mounted at the root.
 - **Busy times (D4)** are two numbers, not a range: `open_us` 10 ms, `sector_us` 1 ms per 254
   bytes, both settable. Assumed, not measured.
-- **Doors:** `Machine::attach_sd2iec`; daemon `device/folder_attach` `profile: "sd2iec"` (+
+- **Doors:** C64RE `runtime_folder_device` (attach / detach / list); `Machine::attach_sd2iec`; daemon `device/folder_attach` `profile: "sd2iec"` (+
   `open_us`/`sector_us`); FFI `attachFolder` profile `"sd2iec"`; monitor / `trx64cli`
   `folder attach <unit> <path> sd2iec …` and `folder detach <unit>`; checkpoints, reset and the
   `iec`/`folder` views through the folder device.
@@ -160,9 +162,9 @@ version is asked of the reporter before D1 is pinned.
   the speed against the standard KERNAL, a checkpoint mid-load; the daemon's folder/SD2IEC tests
   including the `folder` verb.
 
-## Open
+## Left open — verification, not building
 
-- The C64RE MCP tool (C64RE session, in progress).
-- Epyx FastLoad and the other fast loaders (D6): TRX64 issue #5 point 3.
-- Card times measured on a real device.
-- A bus trace of a real SD2IEC to compare against.
+- Card times measured on a real device (`open_us` / `sector_us` are assumed).
+- A bus trace of a real SD2IEC to compare the wire times against, plain and JiffyDOS.
+- Epyx FastLoad and the other fast loaders stay out (owner, 2026-12-20: Epyx FastLoad is a
+  cartridge; TRX64 issue #5 point 3).

@@ -403,6 +403,18 @@ pointer, never the folder's contents. Ultimate timing and refusal codes by defau
 protocols, REL and partitions out of scope. Merged 2026-09-23.
 Spec: [873-a-folder-on-the-bus.md](873-a-folder-on-the-bus.md).
 
+## An SD2IEC on the bus — 891
+
+**Decision:** an SD2IEC is its own line module next to the folder device, not a timing profile:
+sd2iec's `iec.c` differs in behaviour (no timeouts on its waits, EOI under ATN, TALK aborted by
+DATA low, a fixed turnaround, the JiffyDOS probe). sd2iec is GPL-2.0-only, so its behaviour is
+re-implemented, never its code. D64/D81 images through `FolderSource`, read-only; card times are
+two settable numbers, assumed. JiffyDOS is built (receive, send, LOAD), read from the JiffyDOS
+KERNAL and 1541-II ROM and from sd2iec; a JiffyDOS 1541 on the true drive is the test oracle, and
+the commercial ROMs stay out of the repo (`TRX64_JIFFYDOS_DIR`). Other fast loaders out. The
+reporter's hang was their own bug, so the acceptance became the positive case. Built 2026-12-20
+(device: Mike, PR #29). Spec: [891-sd2iec-device.md](891-sd2iec-device.md).
+
 ## A device of the host's own on the bus — 874
 
 **Decision:** a public `IecDevice` trait: a host plugs its own line-level device into a bus slot
