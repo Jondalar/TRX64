@@ -1,7 +1,7 @@
 # 891 — An SD2IEC on the bus
 
 **Status:** PARTLY BUILT (2026-12-20) — device, images, daemon, FFI (PR #29, Mike) and the CLI verb
-(`folder attach`); the C64RE MCP tool is still being built. Fast loaders stay out (D6).
+(`folder attach`); the C64RE MCP tool is still being built. JiffyDOS is built (D6); the other fast loaders stay out.
 **Source:** TRX64 issue #5. A loader that speaks the standard serial protocol itself
 (`kernal_loader_iec.tas`, D42 Adventure System) loads from a D81 on a 1581 in TRX64 and VICE.
 On a real C64 with an SD2IEC it hangs: the raster split stops, so it is stuck in an
@@ -47,8 +47,11 @@ default. An acceptance test holds only if it shows the hang at the slow end of t
 - It reuses the image code of the 1541/1581 drives.
 - It is read-only first.
 
-**D6 — fast loaders are out** until someone needs one: JiffyDOS, Epyx FastLoad, Dreamload,
-ULoad M3 and Krill are each a protocol of their own.
+**D6 — JiffyDOS is in, the other fast loaders are out** until someone needs one. A C64 with a
+JiffyDOS KERNAL is common and hangs on the device without it (issue #5 point 3), and its
+protocol is fully written down in the JiffyDOS KERNAL and drive ROM and in sd2iec. Epyx
+FastLoad (a cartridge protocol), Dreamload, ULoad M3 and Krill are each a protocol of their
+own and stay out.
 
 ## Steps
 
@@ -139,14 +142,27 @@ version is asked of the reporter before D1 is pinned.
   `open_us`/`sector_us`); FFI `attachFolder` profile `"sd2iec"`; monitor / `trx64cli`
   `folder attach <unit> <path> sd2iec …` and `folder detach <unit>`; checkpoints, reset and the
   `iec`/`folder` views through the folder device.
-- **JiffyDOS:** the probe is answered as the device does, then it stays silent until the next ATN
-  and sends `device/folder_event`. With a JiffyDOS KERNAL it is not usable yet. Epyx FastLoad
-  (plugged in during the reporter's tests) is not spoken either.
-- **Tests:** `sd2iec_gate` (11), the daemon's folder/SD2IEC tests including the `folder` verb.
+- **JiffyDOS** (`sd2iec.rs`, header and constants carry the references): after the probe is
+  answered, the data bytes of that LISTEN/TALK go over JiffyDOS's byte protocol. The device
+  receives (SAVE, commands, names) and sends (directory, files on any channel, the error
+  channel) with EOI as JiffyDOS signals it, and does the JiffyDOS LOAD (TALK secondary $61:
+  block protocol, block ends, end of file, file not found). Probing is per LISTEN/TALK; a
+  standard KERNAL is not touched. Read from the JiffyDOS C64 KERNAL (host side: the times the
+  device must meet), the JiffyDOS 1541-II ROM (the drive's side on the wire) and sd2iec's
+  `iec.c` / `fastloader-ll.S` (`jiffy_receive`, `jiffy_send`, the 360 µs, the 50/100/120 µs
+  waits), all re-implemented. The probe now reports `device/folder_event` "JiffyDOS: probe
+  answered ..." instead of "not emulated". TALK $61 is a LOAD only when channel 0 holds an open
+  file; otherwise it is a plain channel 1. Epyx FastLoad (plugged in during the reporter's tests)
+  is not spoken.
+- **Tests:** `sd2iec_gate` (11); `sd2iec_jiffydos_gate` (8, needs the JiffyDOS ROMs from
+  `TRX64_JIFFYDOS_DIR`, else `[skip]`): an oracle (JiffyDOS KERNAL + JiffyDOS 1541-II loads
+  byte-exact), LOAD from D64 and D81 at the block edges, directory, missing file, SAVE, commands,
+  the speed against the standard KERNAL, a checkpoint mid-load; the daemon's folder/SD2IEC tests
+  including the `folder` verb.
 
 ## Open
 
 - The C64RE MCP tool (C64RE session, in progress).
-- Fast loaders (D6) — JiffyDOS, Epyx FastLoad and the rest: TRX64 issue #5 point 3.
+- Epyx FastLoad and the other fast loaders (D6): TRX64 issue #5 point 3.
 - Card times measured on a real device.
 - A bus trace of a real SD2IEC to compare against.
