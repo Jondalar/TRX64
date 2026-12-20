@@ -76,6 +76,7 @@ Nothing that worked stops working in a patch.
   1541s, on the real serial lines (`device/folder_attach`). The stock KERNAL loads, saves
   and lists through it; memory commands are refused, so a program that still uploads
   drivecode stops visibly. The folder is a hard disk: never in a snapshot, never rewound.
+  With `profile: "sd2iec"` it behaves on the wire like an SD2IEC, and opens D64/D81 images.
 - **Expansion port** — REU (1700/1764/1750, oversized to 16 MB), GeoRAM, and the Ultimate
   Command Interface. Devices, not cartridges: several at once, and a host can lend its own RAM.
 - **Machines** — `trx64-daemon --machine c64|u64|128`. `u64` is the Ultimate 64 / Elite II /

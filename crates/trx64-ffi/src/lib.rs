@@ -524,8 +524,9 @@ impl Runtime {
     /// Put a folder device on the bus at `unit` (8-11), serving the host directory
     /// `path`. `read_only` answers every write with 26; `boot` names the file
     /// `LOAD"*"` loads (a path below the folder); `profile` is the timing profile,
-    /// `"ultimate"` (default) or `"vice"`. Refused at a unit a drive or another folder
-    /// device answers to.
+    /// `"ultimate"` (default) or `"vice"`; `"sd2iec"` makes it an SD2IEC, whose `path` may
+    /// be a `.d64`/`.d81` image too. Refused at a unit a drive or another folder device
+    /// answers to.
     pub fn attach_folder(
         &self,
         unit: u8,

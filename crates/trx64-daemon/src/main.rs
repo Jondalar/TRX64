@@ -8096,6 +8096,9 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
         // names the file `LOAD"*"` loads (a host path below the folder); `profile` is
         // the timing profile, `ultimate` (default) or `vice`. Refused, by name, at a
         // unit a drive or another folder device answers to.
+        // `profile` `sd2iec` is an SD2IEC instead: its own line behaviour, `path` a folder
+        // whose .d64/.d81 files open with `CD:` or one such image, read-only. `open_us` and
+        // `sector_us` set how long its card takes to open a file and to read on.
         "device/folder_attach" => {
             let Some(unit) = req.params.get("unit").and_then(|v| v.as_u64()) else {
                 return Response::err(id, -32602, "device/folder_attach: missing `unit` (8-11)");
@@ -8103,11 +8106,21 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             let Some(path) = req.params.get("path").and_then(|v| v.as_str()) else {
                 return Response::err(id, -32602, "device/folder_attach: missing `path`");
             };
-            let profile = match req.params.get("profile").and_then(|v| v.as_str()) {
+            let profile = req.params.get("profile").and_then(|v| v.as_str());
+            let sd2iec = profile.is_some_and(|p| p.eq_ignore_ascii_case("sd2iec"));
+            let mut times = trx64_core::sd2iec::Sd2iecTimes::default();
+            for (name, time) in [("open_us", &mut times.open_us), ("sector_us", &mut times.sector_us)] {
+                let Some(v) = req.params.get(name) else { continue };
+                match v.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                    Some(v) if sd2iec => *time = v,
+                    _ => return Response::err(id, -32602, format!("device/folder_attach: {name}: microseconds, with profile `sd2iec` only")),
+                }
+            }
+            let profile = match profile.filter(|_| !sd2iec) {
                 None => trx64_core::folder_device::TimingProfile::default(),
                 Some(n) => match trx64_core::folder_device::TimingProfile::by_name(n) {
                     Some(p) => p,
-                    None => return Response::err(id, -32602, format!("device/folder_attach: profile {n:?}: `ultimate` or `vice`")),
+                    None => return Response::err(id, -32602, format!("device/folder_attach: profile {n:?}: `ultimate`, `vice` or `sd2iec`")),
                 },
             };
             let opts = trx64_core::folder_device::FolderOpts {
@@ -8119,7 +8132,13 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 Ok(p) => p,
                 Err(e) => return Response::err(id, -32603, format!("device/folder_attach: {e}")),
             };
-            let src = match trx64_core::folder_device::HostFolder::new(path) {
+            type Source = std::sync::Arc<dyn trx64_core::folder_device::FolderSource>;
+            let src = if sd2iec {
+                trx64_core::cbm_image::CardSource::new(path).map(|s| std::sync::Arc::new(s) as Source)
+            } else {
+                trx64_core::folder_device::HostFolder::new(path).map(|s| std::sync::Arc::new(s) as Source)
+            };
+            let src = match src {
                 Ok(s) => s,
                 Err(e) => return Response::err(id, -32602, format!("device/folder_attach: {path}: {e}")),
             };
@@ -8127,7 +8146,13 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             if unit > 255 {
                 return Response::err(id, -32602, format!("device/folder_attach: unit {unit}: a folder device stands at 8-11"));
             }
-            if let Err(e) = st.session.machine.attach_folder(unit as u8, std::sync::Arc::new(src), opts) {
+            let attached = if sd2iec {
+                let opts = trx64_core::sd2iec::Sd2iecOpts { read_only: opts.read_only, boot: opts.boot, times };
+                st.session.machine.attach_sd2iec(unit as u8, src, opts)
+            } else {
+                st.session.machine.attach_folder(unit as u8, src, opts)
+            };
+            if let Err(e) = attached {
                 return Response::err(id, -32602, format!("device/folder_attach: {e}"));
             }
             let f = st.session.machine.folder(unit as u8).expect("just attached");
@@ -8136,7 +8161,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 "path": f.root.to_string_lossy(),
                 "read_only": f.read_only(),
                 "boot": f.dos.boot.as_ref().map(|b| b.join("/")),
-                "profile": f.profile.name(),
+                "profile": f.profile_name(),
             }))
         }
 
@@ -14516,7 +14541,7 @@ fn folders_json(st: &State) -> Value {
                     "path": f.root.to_string_lossy(),
                     "read_only": f.read_only(),
                     "boot": f.dos.boot.as_ref().map(|b| b.join("/")),
-                    "profile": f.profile.name(),
+                    "profile": f.profile_name(),
                 })
             })
             .collect(),
@@ -27196,6 +27221,31 @@ mod batch1_tests {
         assert_eq!(state["folders"], json!([]));
         assert_eq!(mon_exec(&st, "folder"), "no folder device on the bus");
         assert!(call_err(&st, "device/folder_detach", json!({ "unit": 9 })).message.contains("no folder device"));
+    }
+
+    #[test]
+    fn an_sd2iec_attaches_with_an_image_on_the_wire() {
+        let Some(st) = booted_state() else { return };
+        let d64 = temp_file("sd2iec.d64", &named_d64(b"ONCARD"));
+        let path = d64.to_str().unwrap();
+        // An image is for the SD2IEC only, and so are its times.
+        assert!(call_err(&st, "device/folder_attach", json!({ "unit": 9, "path": path })).message.contains("not a folder"));
+        let dir = TmpDir::new("sd2iec");
+        let folder = dir.0.to_str().unwrap();
+        let e = call_err(&st, "device/folder_attach", json!({ "unit": 9, "path": folder, "open_us": 5 }));
+        assert!(e.message.contains("open_us"), "{}", e.message);
+        let e = call_err(&st, "device/folder_attach", json!({ "unit": 9, "path": folder, "profile": "sd2iec", "open_us": -1 }));
+        assert!(e.message.contains("open_us"), "{}", e.message);
+
+        let r = call(&st, "device/folder_attach", json!({ "unit": 9, "path": path, "profile": "sd2iec", "open_us": 20_000 }));
+        assert_eq!((r["profile"].clone(), r["read_only"].clone()), (json!("sd2iec"), json!(true)));
+        assert_eq!(call(&st, "device/folders", json!({}))[0]["profile"], json!("sd2iec"));
+        assert_eq!(st.lock().unwrap().session.machine.folder(9).unwrap().sd2iec.as_ref().unwrap().times.open_us, 20_000);
+        type_and_run(&st, b"LOAD\"$\",9\r", 200);
+        // The header line in BASIC memory: link, line 0, reverse, quote, the disk's name.
+        let m = &st.lock().unwrap().session.machine;
+        let name: Vec<u8> = (0x0807..0x080d).map(|a| m.read_full(a)).collect();
+        assert_eq!(name, b"ONCARD");
     }
 
     #[test]

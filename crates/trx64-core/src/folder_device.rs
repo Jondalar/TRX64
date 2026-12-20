@@ -55,6 +55,22 @@ pub trait FolderSource: Send + Sync {
     fn rmdir(&self, path: &[String]) -> io::Result<()>;
     /// Free space on the volume holding the folder, in bytes.
     fn free_bytes(&self) -> io::Result<u64>;
+    /// `dir` is a disk image opened as a directory: its own header, free blocks and
+    /// entries. `None` for a host directory, and always for a source without images.
+    fn image(&self, _dir: &[String]) -> Option<ImageDir> {
+        None
+    }
+}
+
+/// A disk image's directory as its DOS would show it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageDir {
+    /// The header's 16 name bytes and 5 ID bytes, shifted spaces as spaces.
+    pub name: Vec<u8>,
+    pub id: Vec<u8>,
+    pub free: u16,
+    /// In disk order.
+    pub entries: Vec<Entry>,
 }
 
 /// The plain host folder: `std::fs` under `root`.
@@ -74,7 +90,7 @@ impl HostFolder {
         Ok(HostFolder { root, canon })
     }
 
-    fn path(&self, p: &[String]) -> PathBuf {
+    pub(crate) fn path(&self, p: &[String]) -> PathBuf {
         let mut out = self.canon.clone();
         for c in p {
             out.push(c);
@@ -367,6 +383,10 @@ pub enum FileType {
     Usr,
     Rel,
     Dir,
+    /// In a disk image only: a DEL entry.
+    Del,
+    /// In a disk image only: a 1581 partition.
+    Cbm,
 }
 
 impl FileType {
@@ -377,13 +397,21 @@ impl FileType {
             FileType::Usr => b"USR",
             FileType::Rel => b"REL",
             FileType::Dir => b"DIR",
+            FileType::Del => b"DEL",
+            FileType::Cbm => b"CBM",
         }
     }
-    fn ext(self) -> &'static str {
+    /// Something OPEN can read.
+    fn is_file(self) -> bool {
+        !matches!(self, FileType::Dir | FileType::Del | FileType::Cbm)
+    }
+    pub(crate) fn ext(self) -> &'static str {
         match self {
             FileType::Seq => ".seq",
             FileType::Usr => ".usr",
             FileType::Rel => ".rel",
+            FileType::Del => ".del",
+            FileType::Cbm => ".cbm",
             _ => ".prg",
         }
     }
@@ -421,6 +449,8 @@ pub struct Entry {
     pub writable: bool,
     /// The host name carried a type extension (`.prg .seq .usr .rel`).
     pub typed: bool,
+    /// `false` for a file an image's DOS never closed (`*` in the listing).
+    pub closed: bool,
 }
 
 impl Entry {
@@ -433,6 +463,7 @@ impl Entry {
                 size: 0,
                 writable: h.writable,
                 typed: false,
+                closed: true,
             };
         }
         let lower = h.name.to_ascii_lowercase();
@@ -443,7 +474,7 @@ impl Entry {
             Some((e, t)) => (&h.name[..h.name.len() - e.len()], t, true),
             None => (&h.name[..], FileType::Prg, false),
         };
-        Entry { host: h.name.clone(), name: host_to_petscii(stem), ftype, size: h.size, writable: h.writable, typed }
+        Entry { host: h.name.clone(), name: host_to_petscii(stem), ftype, size: h.size, writable: h.writable, typed, closed: true }
     }
 
     /// Shown and matched on its first 16 characters.
@@ -489,6 +520,16 @@ impl Status {
 }
 
 const POWER_ON: &str = "TRX64 FOLDER DOS V1.0";
+/// The SD2IEC's: the name software looks for, and no claim to a firmware release.
+const POWER_ON_SD2IEC: &str = "SD2IEC TRX64 V1.0";
+
+fn folder_version() -> String {
+    POWER_ON.to_string()
+}
+
+fn is_folder_version(v: &str) -> bool {
+    v == POWER_ON
+}
 
 /// What the device refused, for the host to show (`unit 9 refused M-E $0500`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -516,6 +557,9 @@ pub struct Dos {
     /// The boot file for `LOAD"*"`, host path below the root, set at attach.
     pub boot: Option<Vec<String>>,
     pub read_only: bool,
+    /// The text of status 73.
+    #[serde(default = "folder_version", skip_serializing_if = "is_folder_version")]
+    pub version: String,
     #[serde(skip)]
     read_cache: Option<(u8, u64, Vec<u8>)>,
 }
@@ -525,10 +569,10 @@ fn st(code: u8, text: &str) -> Status {
 }
 
 impl Dos {
-    fn new(read_only: bool, boot: Option<Vec<String>>) -> Dos {
+    fn new(read_only: bool, boot: Option<Vec<String>>, version: &str) -> Dos {
         Dos {
             channels: vec![Channel::Closed; 16],
-            status: st(73, POWER_ON),
+            status: st(73, version),
             status_pos: 0,
             cwd: Vec::new(),
             naming: None,
@@ -538,6 +582,7 @@ impl Dos {
             cmd_overflow: false,
             boot,
             read_only,
+            version: version.to_string(),
             read_cache: None,
         }
     }
@@ -557,8 +602,30 @@ impl Dos {
         p
     }
 
-    /// The current directory, sorted by host name bytes (§8).
+    /// Nothing can be written where the DOS stands: attached read-only, or in an image.
+    fn protected(&self, src: &dyn FolderSource) -> bool {
+        self.read_only || src.image(&self.cwd).is_some()
+    }
+
+    /// Channel `ch` is open for writing.
+    pub(crate) fn is_writing(&self, ch: u8) -> bool {
+        matches!(self.channels[ch as usize], Channel::Write { .. })
+    }
+
+    /// Bytes read from or written to the file on `ch`; `None` when there is no file.
+    pub(crate) fn position(&self, ch: u8) -> Option<u64> {
+        match &self.channels[ch as usize] {
+            Channel::Read { pos, .. } => Some(*pos),
+            Channel::Write { pos, pending, .. } => Some(pos + pending.len() as u64),
+            _ => None,
+        }
+    }
+
+    /// The current directory, sorted by host name bytes (§8); an image's in disk order.
     fn listing(&self, src: &dyn FolderSource) -> io::Result<Vec<Entry>> {
+        if let Some(img) = src.image(&self.cwd) {
+            return Ok(img.entries);
+        }
         let mut hs = src.list(&self.cwd)?;
         hs.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
         Ok(hs.iter().map(Entry::from_host).collect())
@@ -582,7 +649,7 @@ impl Dos {
         self.cmd_buf.clear();
         self.cmd_overflow = false;
         self.read_cache = None;
-        self.set_status(st(73, POWER_ON));
+        self.set_status(st(73, &self.version));
     }
 
     // ── bus-side calls ──────────────────────────────────────────────────────────
@@ -595,7 +662,7 @@ impl Dos {
     }
 
     /// A byte from the C64 on channel `ch`. `Err` = refuse it (stop listening).
-    fn write(&mut self, src: &dyn FolderSource, ch: u8, b: u8) -> Result<(), ()> {
+    pub(crate) fn write(&mut self, src: &dyn FolderSource, ch: u8, b: u8) -> Result<(), ()> {
         if self.naming == Some(ch) {
             if self.name_buf.len() < CMD_MAX {
                 self.name_buf.push(b);
@@ -664,7 +731,7 @@ impl Dos {
 
     /// The byte the talker would send next on `ch`, and whether it is the last.
     /// Nothing is consumed until [`Self::commit`].
-    fn peek(&mut self, src: &dyn FolderSource, ch: u8) -> Option<(u8, bool)> {
+    pub(crate) fn peek(&mut self, src: &dyn FolderSource, ch: u8) -> Option<(u8, bool)> {
         if ch == 15 {
             let b = self.status.bytes();
             let i = self.status_pos.min(b.len() - 1);
@@ -705,7 +772,7 @@ impl Dos {
     }
 
     /// The listener acknowledged the byte [`Self::peek`] gave.
-    fn commit(&mut self, ch: u8) {
+    pub(crate) fn commit(&mut self, ch: u8) {
         if ch == 15 {
             self.status_pos += 1;
             if self.status_pos >= self.status.bytes().len() {
@@ -721,7 +788,7 @@ impl Dos {
     }
 
     /// `$En`: close the channel; closing 15 closes them all, as a 1541 does.
-    fn close(&mut self, src: &dyn FolderSource, ch: u8) -> u8 {
+    pub(crate) fn close(&mut self, src: &dyn FolderSource, ch: u8) -> u8 {
         if ch == 15 {
             let mut worst = 0;
             for c in 0..15 {
@@ -763,12 +830,18 @@ impl Dos {
                 host_to_petscii(r.file_name().and_then(|n| n.to_str()).unwrap_or(""))
             }
         };
+        let image = src.image(&self.cwd);
+        let (folder, id) = match &image {
+            Some(img) => (img.name.clone(), &img.id[..]),
+            None => (folder, &b"00 2A"[..]),
+        };
         let tail = &folder[folder.len().saturating_sub(16)..];
         out.extend_from_slice(&[1, 1, 0, 0, 0x12, b'"']);
         for i in 0..16 {
             out.push(*tail.get(i).unwrap_or(&b' '));
         }
-        out.extend_from_slice(b"\" 00 2A");
+        out.extend_from_slice(b"\" ");
+        out.extend_from_slice(id);
         out.push(0);
         for e in entries.iter().filter(|e| matches(pattern, e.shown()) && filter.is_none_or(|t| t == e.ftype)) {
             let blocks = e.blocks();
@@ -789,14 +862,14 @@ impl Dos {
             let shown = e.shown();
             t[1..1 + shown.len()].copy_from_slice(shown);
             t[1 + shown.len()] = b'"';
-            t[18] = b' ';
+            t[18] = if e.closed { b' ' } else { b'*' };
             t[19..22].copy_from_slice(e.ftype.label());
             t[22] = if e.writable { b' ' } else { b'<' };
             line.extend_from_slice(&text[..27]);
             line.push(0);
             out.extend_from_slice(&line);
         }
-        let free = Self::free_blocks(src);
+        let free = image.as_ref().map_or_else(|| Self::free_blocks(src), |img| img.free);
         out.extend_from_slice(&[1, 1, free as u8, (free >> 8) as u8]);
         out.extend_from_slice(b"BLOCKS FREE.");
         out.extend_from_slice(&[b' '; 13]);
@@ -835,7 +908,7 @@ impl Dos {
     }
 
     /// OPEN with a name on channel `ch`. `true` = open.
-    fn open(&mut self, src: &dyn FolderSource, ch: u8, raw: &[u8], events: &mut Vec<String>) -> bool {
+    pub(crate) fn open(&mut self, src: &dyn FolderSource, ch: u8, raw: &[u8], events: &mut Vec<String>) -> bool {
         let mut name = raw.to_vec();
         if name.last() == Some(&0x0d) {
             name.pop();
@@ -883,12 +956,12 @@ impl Dos {
                         .map(|e| (self.path_in_cwd(&e.host), e)),
                 }
             } else {
-                self.find(src, &pat, |e| e.ftype != FileType::Dir && ftype.is_none_or(|t| t == e.ftype))
+                self.find(src, &pat, |e| e.ftype.is_file() && ftype.is_none_or(|t| t == e.ftype))
                     .map(|e| (self.path_in_cwd(&e.host), e))
             };
             let Some((path, e)) = found else {
                 // A file of another type by that name is a mismatch, not a miss.
-                if ftype.is_some() && self.find(src, &pat, |e| e.ftype != FileType::Dir).is_some() {
+                if ftype.is_some() && self.find(src, &pat, |e| e.ftype.is_file()).is_some() {
                     self.set_status(st(64, "FILE TYPE MISMATCH"));
                 } else {
                     self.set_status(st(62, "FILE NOT FOUND"));
@@ -903,7 +976,7 @@ impl Dos {
             self.ok();
             return true;
         }
-        if self.read_only {
+        if self.protected(src) {
             self.set_status(st(26, "WRITE PROTECT ON"));
             return false;
         }
@@ -975,7 +1048,7 @@ impl Dos {
 
     // ── the command channel ─────────────────────────────────────────────────────
 
-    fn command(&mut self, src: &dyn FolderSource, raw: &[u8], events: &mut Vec<String>) {
+    pub(crate) fn command(&mut self, src: &dyn FolderSource, raw: &[u8], events: &mut Vec<String>) {
         let mut cmd = raw.to_vec();
         if cmd.last() == Some(&0x0d) {
             cmd.pop();
@@ -1016,7 +1089,7 @@ impl Dos {
                 9 | 10 => {
                     self.close_all_dropping();
                     self.cwd.clear();
-                    self.set_status(st(73, POWER_ON));
+                    self.set_status(st(73, &self.version));
                 }
                 n => {
                     events.push(format!("refused U{n}"));
@@ -1044,7 +1117,7 @@ impl Dos {
     }
 
     fn scratch(&mut self, src: &dyn FolderSource, arg: &[u8]) {
-        if self.read_only {
+        if self.protected(src) {
             return self.set_status(st(26, "WRITE PROTECT ON"));
         }
         let Ok(entries) = self.listing(src) else {
@@ -1063,7 +1136,7 @@ impl Dos {
     }
 
     fn rename(&mut self, src: &dyn FolderSource, arg: &[u8]) {
-        if self.read_only {
+        if self.protected(src) {
             return self.set_status(st(26, "WRITE PROTECT ON"));
         }
         let Some(eq) = arg.iter().position(|&b| b == b'=') else {
@@ -1089,7 +1162,7 @@ impl Dos {
     }
 
     fn md(&mut self, src: &dyn FolderSource, name: &[u8]) {
-        if self.read_only {
+        if self.protected(src) {
             return self.set_status(st(26, "WRITE PROTECT ON"));
         }
         if name.is_empty() || has_wildcard(name) {
@@ -1105,7 +1178,7 @@ impl Dos {
     }
 
     fn rd(&mut self, src: &dyn FolderSource, name: &[u8]) {
-        if self.read_only {
+        if self.protected(src) {
             return self.set_status(st(26, "WRITE PROTECT ON"));
         }
         let Some(d) = self.find(src, name, |e| e.ftype == FileType::Dir) else {
@@ -1157,7 +1230,15 @@ impl Dos {
                 Err(_) => return not_found(self),
             };
             hs.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
-            let Some(d) = hs.iter().map(Entry::from_host).find(|e| e.ftype == FileType::Dir && matches(c, e.shown())) else {
+            // An image is entered like a directory, by its shown or its full name.
+            let enter = |e: &Entry| {
+                if e.ftype == FileType::Dir {
+                    return matches(c, e.shown());
+                }
+                let path: Vec<String> = target.iter().chain([&e.host]).cloned().collect();
+                (matches(c, e.shown()) || matches(c, &e.name)) && src.image(&path).is_some()
+            };
+            let Some(d) = hs.iter().map(Entry::from_host).find(enter) else {
                 return not_found(self);
             };
             target.push(d.host);
@@ -1283,6 +1364,10 @@ pub struct FolderDevice {
     pub dos: Dos,
     /// The machine's clock rate, for µs → cycles.
     pub cpu_hz: u32,
+    /// An SD2IEC: this runs the bus instead of the §5 machine, whose `line` then only
+    /// mirrors the clock, the lines and the pull; `profile` is not used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sd2iec: Option<crate::sd2iec::Sd2iecLine>,
     #[serde(skip)]
     source: Option<Arc<dyn FolderSource>>,
     #[serde(skip)]
@@ -1304,10 +1389,58 @@ impl FolderDevice {
             profile: opts.profile,
             reset_line_connected: true,
             line: Line::released(),
-            dos: Dos::new(opts.read_only, boot),
+            dos: Dos::new(opts.read_only, boot, POWER_ON),
             cpu_hz,
+            sd2iec: None,
             source: Some(source),
             events: Vec::new(),
+        }
+    }
+
+    /// The same DOS behind an SD2IEC's side of the bus ([`crate::sd2iec`]).
+    pub fn new_sd2iec(unit: u8, source: Arc<dyn FolderSource>, opts: &crate::sd2iec::Sd2iecOpts, cpu_hz: u32) -> FolderDevice {
+        // An image at the root: nothing on the device can ever be written.
+        let read_only = opts.read_only || source.image(&[]).is_some();
+        let folder = FolderOpts { read_only, boot: opts.boot.clone(), ..Default::default() };
+        let mut dev = FolderDevice::new(unit, source, &folder, cpu_hz);
+        dev.dos = Dos::new(read_only, dev.dos.boot.take(), POWER_ON_SD2IEC);
+        dev.sd2iec = Some(crate::sd2iec::Sd2iecLine::new(opts.times));
+        dev
+    }
+
+    /// The host source a device of this kind has at its root, after a restore.
+    pub(crate) fn open_source(&self) -> io::Result<Arc<dyn FolderSource>> {
+        Ok(match self.sd2iec {
+            Some(_) => Arc::new(crate::cbm_image::CardSource::new(&self.root)?),
+            None => Arc::new(HostFolder::new(&self.root)?),
+        })
+    }
+
+    /// How it behaves on the bus: the timing profile's name, or `sd2iec`.
+    pub fn profile_name(&self) -> &'static str {
+        match self.sd2iec {
+            Some(_) => "sd2iec",
+            None => self.profile.name(),
+        }
+    }
+
+    fn advance_sd2iec(&mut self, t: u64, others: u8, atn_low: bool) {
+        let (Some(line), Some(src)) = (self.sd2iec.as_mut(), self.source.clone()) else { return };
+        let mut events = Vec::new();
+        let mut env = crate::sd2iec::Env {
+            dos: &mut self.dos,
+            src: src.as_ref(),
+            unit: self.unit,
+            cpu_hz: self.cpu_hz,
+            events: &mut events,
+        };
+        line.advance(t, others, atn_low, &mut env);
+        self.line.pull = line.pull();
+        self.line.now = t.max(self.line.now);
+        self.line.others = others;
+        self.line.atn_low = atn_low;
+        for e in events {
+            self.event(e);
         }
     }
 
@@ -1358,6 +1491,9 @@ impl FolderDevice {
         self.line.now = now;
         self.line.others = others;
         self.line.atn_low = atn;
+        if let Some(sd) = &mut self.sd2iec {
+            sd.reset();
+        }
         self.dos.reset();
     }
 
@@ -1398,6 +1534,9 @@ impl FolderDevice {
     /// Run the device to C64 cycle `t`: every timed transition due before `t` under the
     /// lines it saw last, then the new lines at `t`, each settled until nothing moves.
     pub fn advance(&mut self, t: u64, others: u8, atn_low: bool) {
+        if self.sd2iec.is_some() {
+            return self.advance_sd2iec(t, others, atn_low);
+        }
         let t = t.max(self.line.now);
         let mut guard = 0;
         while let Some(due) = self.due() {
@@ -1704,14 +1843,16 @@ impl FolderDevice {
     /// For the monitor: protocol state, open channels, last status.
     pub fn describe(&self) -> String {
         let l = &self.line;
-        let role = if l.flags & P_ATN != 0 {
-            "under ATN"
+        let role = if let Some(sd) = &self.sd2iec {
+            sd.describe()
+        } else if l.flags & P_ATN != 0 {
+            "under ATN".to_string()
         } else if l.flags & P_TALKING != 0 {
-            "talker"
+            "talker".to_string()
         } else if l.flags & P_LISTENING != 0 {
-            "listener"
+            "listener".to_string()
         } else {
-            "idle"
+            "idle".to_string()
         };
         let pull = |bit: u8, name: &str| if l.pull & bit == 0 { format!("{name} low") } else { format!("{name} rel") };
         let mut s = format!(
@@ -1720,7 +1861,7 @@ impl FolderDevice {
             self.root.display(),
             if self.dos.read_only { "read-only" } else { "writable" },
             if self.reset_line_connected { "" } else { ", reset line cut" },
-            self.profile.name(),
+            self.profile_name(),
             l.state,
             l.flags,
             l.primary,
@@ -1768,6 +1909,9 @@ impl crate::iec_device::IecDevice for FolderDevice {
         self.line.now = clk;
         self.line.timeout = self.line.timeout.min(clk);
         self.line.atn_low = !bus.atn;
+        if let Some(sd) = &mut self.sd2iec {
+            sd.rebase(clk, !bus.atn);
+        }
     }
 
     fn units(&self) -> u16 {
