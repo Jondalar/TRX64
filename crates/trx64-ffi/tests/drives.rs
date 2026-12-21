@@ -2,7 +2,8 @@
 //! (Specs 870–873): the calls a Swift host makes, against a real booted machine.
 //!
 //! ROMs: as in `smoke.rs` (`C64RE_ROOT`, default the C64RE checkout); skipped with a
-//! note when absent. The 1581 part also needs `dos1581-318045-02.bin` (VICE's
+//! note when absent. The 1571/1570 part needs `dos1571-310654-05.bin` and `dos1570-315090-01.bin`
+//! in the same directory. The 1581 part also needs `dos1581-318045-02.bin` (VICE's
 //! `data/DRIVES`, Commodore IP, not bundled) and is skipped without it.
 
 use trx64_ffi::{Runtime, Trx64Error};
@@ -149,8 +150,8 @@ fn a_type_change_is_refused_while_powered_and_a_d81_goes_into_a_1581() {
         "{e}"
     );
     assert_eq!(rt.drive_status(9).unwrap().kind, "1541");
-    let e = rt.set_drive_type(8, "1571".into()).expect_err("no such board");
-    assert!(matches!(&e, Trx64Error::Dispatch { message, .. } if message.contains("1571")), "{e}");
+    let e = rt.set_drive_type(8, "1572".into()).expect_err("no such board");
+    assert!(matches!(&e, Trx64Error::Dispatch { message, .. } if message.contains("1572")), "{e}");
 
     // Off → allowed.
     assert!(!rt.drive_power(9, false).expect("B off").powered);
@@ -213,4 +214,47 @@ fn a_folder_attaches_lists_and_detaches() {
     assert!(rt.folders().unwrap().is_empty());
     let e = rt.detach_folder(10).expect_err("already gone");
     assert!(matches!(&e, Trx64Error::Dispatch { message, .. } if message.contains("no folder device")), "{e}");
+}
+
+#[test]
+fn a_1571_takes_a_d71_and_a_1570_refuses_it() {
+    let base = rom_dir();
+    if !base.join("dos1571-310654-05.bin").exists() || !base.join("dos1570-315090-01.bin").exists() {
+        eprintln!("SKIP: drives 1571 — no 1571/1570 DOS in {}", base.display());
+        return;
+    }
+    let Some(rt) = runtime(&base) else { return };
+    let tmp = TmpDir::new("1571");
+    let d71 = tmp.file("blank.d71", &vec![0u8; 349_696]);
+
+    // A 1541 refuses a D71 and says where it goes.
+    let e = rt.mount_at(d71.clone(), 8).expect_err("A is a 1541");
+    assert!(matches!(&e, Trx64Error::Dispatch { message, .. } if message.contains("D71") && message.contains("1571")), "{e}");
+
+    // B: off, a 1570 — which refuses the D71 as VICE's driveimage.c does — then a 1571.
+    rt.drive_power(9, false).expect("B off");
+    let t = rt.set_drive_type(9, "1570".into()).expect("1570 while off");
+    assert_eq!((t.kind.as_str(), t.device), ("1570", 9));
+    let e = rt.mount_at(d71.clone(), 9).expect_err("a 1570 refuses a D71");
+    assert!(matches!(&e, Trx64Error::Dispatch { message, .. } if message.contains("does not fit a 1570")), "{e}");
+    let t = rt.set_drive_type(9, "1571".into()).expect("1571 while off");
+    assert_eq!(t.kind, "1571");
+    let m = rt.mount_at(d71.clone(), 9).expect("D71 into the 1571");
+    assert_eq!(m.kind, "d71");
+    let b = &rt.drives().unwrap()[1];
+    assert_eq!((b.kind.as_str(), b.disk.as_ref().map(|d| d.format.as_str())), ("1571", Some("d71")));
+
+    // On, it runs its own DOS, on side 0 at 1 MHz.
+    rt.drive_power(9, true).expect("the 1571 on");
+    rt.run_cycles(2_000_000).expect("run");
+    let s = rt.drive_status(9).unwrap();
+    assert!(s.powered && s.kind == "1571");
+    assert!(s.drive_pc >= 0x8000, "the 1571 runs its DOS: pc ${:04X}", s.drive_pc);
+    assert_eq!((s.side, s.clock_frequency), (0, 1));
+    assert_eq!(s.physical_track, s.track);
+
+    // Back to a 1541 (off): the D71 does not fit and comes out, named.
+    rt.drive_power(9, false).expect("off again");
+    let t = rt.set_drive_type(9, "1541".into()).expect("back to 1541");
+    assert_eq!(t.ejected.as_ref().map(|e| e.format.as_str()), Some("d71"));
 }

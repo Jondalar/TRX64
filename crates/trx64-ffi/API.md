@@ -88,10 +88,10 @@ feed AVAudioEngine, fill an `AVAudioPCMBuffer`'s `int16ChannelData` with the ret
 
 | Method | Signature | Purpose |
 |--------|-----------|---------|
-| `mount` | `(path: String, slot: UInt8) throws -> MediaResult` | Mount a disk (.d64/.g64, or .d81 when unit 8 is a 1581) or cartridge (.crt) from a host path. `slot` is not sent: a disk goes to the drive at unit 8 (position A as it comes up). |
+| `mount` | `(path: String, slot: UInt8) throws -> MediaResult` | Mount a disk (.d64/.g64, .d71/.g71 when unit 8 is a 1571, or .d81 when it is a 1581) or cartridge (.crt) from a host path. `slot` is not sent: a disk goes to the drive at unit 8 (position A as it comes up). |
 | `swap` | `(path: String) throws -> MediaResult` | Swap the disk in the drive at unit 8. |
 | `unmount` | `(slot: UInt8) throws -> UnmountResult` | Eject the disk from the drive at unit 8 (`slot` is not sent; never the cartridge). |
-| `mountAt` | `(path: String, unit: UInt8) throws -> MediaResult` | Mount a disk into the drive at `unit` (8-11): D64/G64 into a 1541, D81 into a 1581 (format read from the file); a medium that does not fit is refused, naming the drive's type. A `.crt` inserts the cartridge as `mount` does. |
+| `mountAt` | `(path: String, unit: UInt8) throws -> MediaResult` | Mount a disk into the drive at `unit` (8-11): D64/G64 into a 1541, 1570 or 1571, D71/G71 into a 1571 only, D81 into a 1581 (format read from the file); a medium that does not fit is refused, naming the drive's type. A `.crt` inserts the cartridge as `mount` does. |
 | `swapAt` | `(path: String, unit: UInt8) throws -> MediaResult` | Swap the disk in the drive at `unit`. |
 | `unmountAt` | `(unit: UInt8) throws -> UnmountResult` | Eject the disk from the drive at `unit` (written back to its host file first). |
 | `recentMedia` | `() throws -> [MediaEntry]` | Recent-media list (newest-first, mount timestamps). |
@@ -100,7 +100,7 @@ feed AVAudioEngine, fill an `AVAudioPCMBuffer`'s `int16ChannelData` with the ret
 
 ## drives
 
-Two drive positions, **A** and **B**, each a 1541 or a 1581. A drive is addressed by
+Two drive positions, **A** and **B**, each a 1541, 1570, 1571 or 1581. A drive is addressed by
 the **unit** it answers to (8-11) — the powered drive at that unit, else a drive that is
 off with its jumpers there — exactly as the wire and `LOAD"$",9` address it. A comes up
 powered at 8, B off with its jumpers at 9. Every call is the daemon's own verb, so every
@@ -116,7 +116,7 @@ the board) is the daemon's, thrown as `Trx64Error.dispatch` with its message.
 | `driveReset` | `(unit: UInt8, held: Bool?) throws -> DriveResetResult` | The drive's own RESET input. `nil`: one pulse (RAM and disk kept; ignored without power). `true`: hold it in reset (not clocked, nothing driven on the bus). `false`: release, running the reset. (WS: `session/drive_reset {unit, held?}`.) |
 | `driveStop` | `(unit: UInt8, stopped: Bool) throws -> DriveStopResult` | Stop the drive's clock (`true`: powered, not clocked, its bus outputs held as they were) or let it run on where it stood (`false`, no reset). (WS: `session/drive_stop {unit, stopped}`.) |
 | `setDriveUnit` | `(unit: UInt8, to: UInt8) throws -> DriveUnitResult` | Set the jumpers of the drive at `unit` to `to` (8-11); in force at its next reset or power-on. Refused while the other position is at `to`, on or off — swapping A and B goes through a third unit. (WS: `session/drive_unit {unit, to}`.) |
-| `setDriveType` | `(unit: UInt8, driveType: String) throws -> DriveTypeResult` | The board of the drive at `unit`: `"1541"` or `"1581"`. **Refused while the drive is powered** — switch it off first. Off, the board is built fresh; a mounted medium that does not fit it is written back and ejected (`ejected`). A 1581 runs `dos1581-318045-02.bin` (or `1581.bin` / `1581.rom`) from the `romDir` the runtime was built with — Commodore IP, not bundled; without it the position has no 1581 DOS and its CPU runs a zeroed ROM. (WS: `session/drive_type {unit, type}`.) |
+| `setDriveType` | `(unit: UInt8, driveType: String) throws -> DriveTypeResult` | The board of the drive at `unit`: `"1541"`, `"1570"`, `"1571"` or `"1581"`. **Refused while the drive is powered** — switch it off first. Off, the board is built fresh; a mounted medium that does not fit it is written back and ejected (`ejected`). A 1581 runs `dos1581-318045-02.bin` (or `1581.bin` / `1581.rom`), a 1571 `dos1571-310654-05.bin`, a 1570 `dos1570-315090-01.bin`, from the `romDir` the runtime was built with — Commodore IP, not bundled; without it the position cannot become that board or power on as one (the error names the file and the directories searched). (WS: `session/drive_type {unit, type}`.) |
 
 ## folder devices
 
@@ -236,7 +236,7 @@ part of the Swift surface.
 `loadAddress: UInt32`, `action: String`
 
 ### MediaResult
-`mountedPath: String`, `type: String` ("d64"|"g64"|"d81"|"crt"), `sha256: String`,
+`mountedPath: String`, `type: String` ("d64"|"g64"|"d71"|"g71"|"d81"|"crt"), `sha256: String`,
 `paused: Bool`, `slot: UInt32?` (disk: the unit it went to), `mapperType: String?` (cart)
 
 ### UnmountResult
@@ -260,12 +260,12 @@ part of the Swift surface.
 ### DriveStatus
 `position: String` ("A"|"B"), `device: UInt32` (the unit it answers to, as of its last
 reset), `unitJumpers: UInt32` (where the jumpers stand now), `type: String`
-("1541"|"1581"), `powered: Bool`, `stopped: Bool`, `resetHeld: Bool`, `motorOn: Bool`,
+("1541"|"1570"|"1571"|"1581"), `powered: Bool`, `stopped: Bool`, `resetHeld: Bool`, `motorOn: Bool`,
 `ledOn: Bool`, `ledPwm: UInt64` (LED duty since the last read, 0..1000), `rwMode: String`
-("read"|"write"), `halfTrack: UInt32`, `track: UInt32`, `side: UInt32`, `sector: UInt32`,
+("read"|"write"), `halfTrack: UInt32`, `track: UInt32`, `side: UInt32`, `physicalTrack: UInt32`, `clockFrequency: UInt32`, `sector: UInt32`,
 `drivePc: UInt32`, `transferMode: String` ("kernal"|"idle"|"custom"), `disk: DriveDisk?`
-- **DriveDisk** — `path: String` (the host file), `format: String` ("d64"|"g64"|"d81")
-- Head: a 1541's `track` is `halfTrack / 2` and its `side` is 0; a 1581's `track` is its physical track + 1 and `side` its head.
+- **DriveDisk** — `path: String` (the host file), `format: String` ("d64"|"g64"|"d71"|"g71"|"d81")
+- Head: a 1541's `track` is `halfTrack / 2` and its `side` is 0; a 1570/1571's `track` is `halfTrack / 2` on the side under the head (`side` 0 or 1), `physicalTrack` that track + 35 on side 1 (a D71's side 2 runs 36-70), and `clockFrequency` the 1 or 2 MHz its VIA1 PA5 selects; a 1581's `track` is its physical track + 1 and `side` its head.
 
 ### DrivePowerResult
 `device: UInt32` (the unit when on, the jumpers when off), `powered: Bool`
@@ -280,7 +280,7 @@ reset), `unitJumpers: UInt32` (where the jumpers stand now), `type: String`
 `device: UInt32` (answers to now), `jumpers: UInt32`, `inForce: Bool` (`device == jumpers`)
 
 ### DriveTypeResult
-`device: UInt32`, `type: String` ("1541"|"1581"), `ejected: EjectedDisk?`
+`device: UInt32`, `type: String` ("1541"|"1570"|"1571"|"1581"), `ejected: EjectedDisk?`
 - **EjectedDisk** — `format: String`, `path: String?`, `persisted: String?` (the host file its pending writes went to)
 
 ### FolderInfo
