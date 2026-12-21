@@ -658,7 +658,7 @@ pub(crate) fn new_via1_ctx() -> ViaContext {
 /// cb1/cb2 high), then `viacore_init` (the 5 timer alarms). Sets `int_num = 1`
 /// (the drive VIA2 is interrupt source 1; VIA1 is 0) and the VICE names. The
 /// VIA2 is then cold-reset by `cold_reset()` via `viacore_reset`.
-fn new_via2_ctx() -> ViaContext {
+pub(crate) fn new_via2_ctx() -> ViaContext {
     let mut via = ViaContext::new();
     // via2d.ts:709-710 — myname / my_module_name (drive unit 8 → number 0).
     via.myname = Some("Drive0Via2".to_string());
