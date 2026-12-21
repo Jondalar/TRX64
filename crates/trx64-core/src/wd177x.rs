@@ -158,6 +158,14 @@ impl Wd1770 {
         }
     }
 
+    /// wd1770.c:174-193 `wd1770d_init` as it stands: a WD1770 (`is1772 = 0`, the step-rate
+    /// row 0) at `clock_frequency = 2` — "all drives with a wd177x have this clock
+    /// frequency", the 1571's 1 MHz drive included (Spec 924 S4). This is what the 1570/1571
+    /// board carries: never reset, never given an image, motor off.
+    pub fn new_1770(mynumber: u32) -> Self {
+        Self { is1772: false, ..Self::new(mynumber) }
+    }
+
     #[inline]
     pub fn settling(&self) -> u64 {
         self.clock_frequency * 30000
@@ -1021,6 +1029,42 @@ mod tests {
     /// returns the first cycle it holds.
     fn until(wd: &mut Wd1770, from: u64, limit: u64, mut pred: impl FnMut(&mut Wd1770, u64) -> bool) -> Option<u64> {
         (from..from + limit).find(|&c| pred(wd, c))
+    }
+
+    /// Spec 924 E1 — the 1571's part is a WD1770: step-rate row 0, the clock at 2 whatever
+    /// the drive runs at.
+    #[test]
+    fn the_1770_takes_the_slow_step_rate_row() {
+        let mut wd = Wd1770::new_1770(0);
+        assert!(!wd.is1772);
+        assert_eq!(wd.clock_frequency, 2);
+        for (r, want) in [(0u8, 12_000u64), (1, 24_000), (2, 40_000), (3, 60_000)] {
+            wd.cmd = r;
+            assert_eq!(wd.step_rate(), want, "r1r0 = {r}");
+        }
+        assert_eq!((wd.byte_rate(), wd.prepare(), wd.settling()), (BYTE, 48, 60_000));
+    }
+
+    /// fdd.c:708 — every seek pulse reports the half-track `(track + 1) * 2`, motor or not.
+    #[test]
+    fn a_seek_pulse_reports_the_gcr_half_track() {
+        let mut wd = Wd1770::new_1770(0);
+        assert_eq!(wd.fdd.seek_report, None);
+        wd.fdd.seek_pulse(true); // motor off: the track stays, the report is made
+        assert_eq!((wd.fdd.track, wd.fdd.seek_report), (0, Some(2)));
+        wd.fdd.set_motor(true);
+        wd.fdd.seek_pulse(true);
+        wd.fdd.seek_pulse(true);
+        assert_eq!((wd.fdd.track, wd.fdd.seek_report), (2, Some(6)));
+        // A SEEK command drives the pulses through the microcode.
+        let mut wd = Wd1770::new_1770(0);
+        wd.fdd.set_motor(true);
+        wd.reset(0);
+        wd.store(32, 3, 5); // data register: the target track
+        wd.store(64, 0, 0x18); // SEEK, h = 1
+        let _ = wd.read(64 + 400_000, 0);
+        assert_eq!(wd.fdd.seek_report, Some(((wd.fdd.track + 1) * 2) as u32));
+        assert!(wd.fdd.track > 0, "the head moved: {}", wd.fdd.track);
     }
 
     #[test]

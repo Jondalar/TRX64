@@ -108,6 +108,9 @@ pub struct Fdd {
     pub disk_rate: i32,
     pub image_sectors: i32,
     pub index_count: u32,
+    /// The half-track `fdd_seek_pulse` last assigned to the unit's GCR drive (fdd.c:708);
+    /// the board that owns that head takes it. Not machine state.
+    pub seek_report: Option<u32>,
     /// The mounted D81's bytes (`drv->image`), `None` without a disk.
     pub image: Option<Vec<u8>>,
     /// The image's logical track count (80-83), from its size.
@@ -139,6 +142,7 @@ impl Fdd {
             disk_rate: 0,
             image_sectors: 40,
             index_count: 0,
+            seek_report: None,
             image: None,
             image_tracks: 0,
             image_gen: 0,
@@ -554,6 +558,11 @@ impl Fdd {
     }
 
     /// fdd.c:689-723 `fdd_seek_pulse`. (The UI's `current_half_track` is `head()`.)
+    ///
+    /// fdd.c:708 also assigns `drv->drive->current_half_track = (drv->track + 1) * 2`,
+    /// motor or not: the FDD holds a pointer to the unit's GCR drive. Here the FDD holds none;
+    /// the value is left in `seek_report` for the board that has a GCR head to take (a 1571's
+    /// WD1770 is wired to the same unit, Spec 924 S5). The 1581 has no GCR head and never reads it.
     pub fn seek_pulse(&mut self, dir: bool) {
         if self.motor {
             self.track += if dir { 1 } else { -1 };
@@ -562,6 +571,7 @@ impl Fdd {
             self.disk_change = false;
         }
         self.track = self.track.clamp(0, FDD_MAX_TRACK);
+        self.seek_report = Some(((self.track + 1) * 2) as u32);
     }
 
     /// fdd.c:725-731 `fdd_select_head`.
