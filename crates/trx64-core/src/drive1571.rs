@@ -731,6 +731,87 @@ impl Drive1571 {
 
     // ── snapshot hooks (drive_snapshot.rs) ──────────────────────────────────
 
+    /// Run `f` over VIA1 with the live hooks and the 1570/1571 link (the module read and write).
+    pub(crate) fn snapshot_via1<R>(&mut self, f: impl FnOnce(&mut ViaContext, &mut Via1dBackend) -> R) -> R {
+        self.via1.clk = self.core.clk;
+        let mut b = Via1dBackend {
+            number: self.number,
+            iecbus: &mut self.iecbus,
+            irq: &mut self.via1_irq,
+            board: Some(Board1571Link {
+                rotation: &mut self.rotation,
+                clock_frequency: &mut self.clock_frequency,
+                fast_dir: &mut self.fast_dir,
+                fast_log: &mut self.fast_log,
+            }),
+        };
+        f(&mut self.via1, &mut b)
+    }
+
+    /// Run `f` over VIA2 with the live hooks.
+    pub(crate) fn snapshot_via2<R>(&mut self, f: impl FnOnce(&mut ViaContext, &mut Via2dBackend) -> R) -> R {
+        self.via2.clk = self.core.clk;
+        let has_image = self.rotation.image.is_some();
+        let mut b = Via2dBackend {
+            drive: &mut self.rotation,
+            number: self.number,
+            irq: &mut self.via2_irq,
+            pending_set_overflow: false,
+            has_image,
+        };
+        f(&mut self.via2, &mut b)
+    }
+
+    /// The CIA module (`CIA1571D0`) at the live clock. `ciacore_snapshot_write_module` brings
+    /// the timers and the delay line up to it first; what that raises goes to the CPU's third
+    /// interrupt source as the run loop would hand it.
+    pub(crate) fn snapshot_write_cia(&mut self, s: &mut crate::vice_snapshot_stream::SnapshotT) {
+        self.cia.clk = self.core.clk;
+        let mut p = Ports1571 { fast_dir: &self.fast_dir, fast_log: &mut self.fast_log };
+        self.cia.snapshot_write_module(&mut p, s);
+        Self::drain_cia_events(&mut self.int, &mut self.cia);
+    }
+
+    /// Read the CIA module back at the restored clock; `cia_restore_int` puts the source's
+    /// pending bit to the restored line level, and the restore's own IFR_NEXT events belong to
+    /// the restored machine's future.
+    pub(crate) fn snapshot_read_cia(&mut self, s: &mut crate::vice_snapshot_stream::SnapshotT) -> Result<(), String> {
+        self.cia.clk = self.core.clk;
+        let irq = {
+            let mut p = Ports1571 { fast_dir: &self.fast_dir, fast_log: &mut self.fast_log };
+            self.cia.snapshot_read_module(&mut p, s)?
+        };
+        let evs: Vec<(bool, u64)> = self.cia.irq_events.drain(..).collect();
+        if irq {
+            self.int.pending_int[2] |= crate::drive_6510core::IK_IRQ;
+        } else {
+            self.int.pending_int[2] &= !crate::drive_6510core::IK_IRQ;
+        }
+        for (level, rclk) in evs {
+            self.int.set_irq(2, level, rclk);
+        }
+        Ok(())
+    }
+
+    /// `interrupt_restore_irq`'s pending half for VIA1 and VIA2 (the CIA's is in
+    /// [`Self::snapshot_read_cia`]): each source's IRQ bit follows the level its chip restored.
+    pub(crate) fn snapshot_restore_pending_int(&mut self) {
+        for (n, active) in [self.via1_irq.active, self.via2_irq.active].into_iter().enumerate() {
+            if active {
+                self.int.pending_int[n] |= crate::drive_6510core::IK_IRQ;
+            } else {
+                self.int.pending_int[n] &= !crate::drive_6510core::IK_IRQ;
+            }
+        }
+    }
+
+    pub(crate) fn ram_array(&self) -> &[u8; 0x800] {
+        &self.ram
+    }
+    pub(crate) fn ram_array_mut(&mut self) -> &mut [u8; 0x800] {
+        &mut self.ram
+    }
+
     pub(crate) fn snapshot_stop_clk(&self) -> u64 {
         self.stop_clk
     }

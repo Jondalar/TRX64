@@ -1359,16 +1359,16 @@ impl Rotation {
         self.set_half_track_side(new, self.side);
     }
 
-    /// PORT OF: drive.ts:1253-1367 (drive.c:749-847 drive_gcr_data_writeback) for
-    /// the single-side 1541 G64/D64 path. If the current track is dirty,
-    /// serialize it back into the raw on-disk image bytes via
-    /// [`GcrImage::write_half_track`] and clear the dirty flag.
+    /// PORT OF: drive.ts:1253-1367 (drive.c:749-847 drive_gcr_data_writeback). If the
+    /// current track is dirty, serialize it back into the raw on-disk image bytes via
+    /// [`GcrImage::write_half_track_on_side`] and clear the dirty flag.
     ///
     /// VICE always writes the requested track for GCR images (no extend needed);
-    /// for D64 it writes the in-range track. TRX64 only mounts 35-track D64s and
-    /// fully-populated G64s, so the extend/ask-dialog branches (D71/D81 doubled
-    /// sides, beyond-image track extension) are never reached and are omitted —
-    /// the requested-track write is the live path. Returns whether a flush ran.
+    /// for D64 it writes the in-range track, and a track past the image is dropped under
+    /// the default extend policy (`DRIVE_EXTEND_NEVER`), which the D64 writer's refusal
+    /// of a track past its image amounts to. The one extension that does happen is the
+    /// side-2 write of a D64 in a 1570/1571 (drive.c:779-848; see
+    /// [`GcrImage::write_half_track_on_side`]). Returns whether a flush ran.
     pub fn drive_gcr_data_writeback(&mut self) -> bool {
         // drive.c:759 — `if (drive->image == NULL) return;`
         if self.image.is_none() {

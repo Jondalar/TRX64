@@ -110,6 +110,18 @@ impl DiskKind {
         }
     }
 
+    /// The kind a name from [`Self::name`] stands for.
+    pub fn from_name(s: &str) -> Option<DiskKind> {
+        match s {
+            "d64" => Some(DiskKind::D64),
+            "g64" => Some(DiskKind::G64),
+            "d81" => Some(DiskKind::D81),
+            "d71" => Some(DiskKind::D71),
+            "g71" => Some(DiskKind::G71),
+            _ => None,
+        }
+    }
+
     /// "d64" / "g64" / "d81" / "d71" / "g71".
     pub fn name(&self) -> &'static str {
         match self {
@@ -888,7 +900,8 @@ impl Drive1541 {
             }
             Board::B1570 | Board::B1571 => {
                 let is_1570 = t == Board::B1570;
-                let mut b = Box::new(Drive1571::new(self.dnr() as u32, is_1570));
+                // Unit 0's names, as every position's blob uses (the 1581 board is built the same way).
+                let mut b = Box::new(Drive1571::new(0, is_1570));
                 let rom = if is_1570 { &self.rom_1570 } else { &self.rom_1571 };
                 if let Some(rom) = rom {
                     let _ = b.set_rom(&rom[..]);
@@ -1954,6 +1967,9 @@ impl Drive1541 {
         &mut self,
         f: impl FnOnce(&mut ViaContext, &mut Via1dBackend) -> R,
     ) -> R {
+        if let Some(b) = self.board_1571.as_mut() {
+            return b.snapshot_via1(f);
+        }
         self.via1.clk = self.core.clk;
         let dnr = self.dnr();
         let mut backend = Via1dBackend {
@@ -1971,6 +1987,9 @@ impl Drive1541 {
         &mut self,
         f: impl FnOnce(&mut ViaContext, &mut Via2dBackend) -> R,
     ) -> R {
+        if let Some(b) = self.board_1571.as_mut() {
+            return b.snapshot_via2(f);
+        }
         self.via2.clk = self.core.clk;
         let has_image = self.rotation.image.is_some();
         let dnr = self.dnr();
@@ -2034,44 +2053,94 @@ impl Drive1541 {
 
     /// Snapshot view of the 2 KB drive RAM (DRIVECPU module ARRAY field).
     pub(crate) fn snapshot_ram(&self) -> &[u8; 0x800] {
+        if let Some(b) = &self.board_1571 {
+            return b.ram_array();
+        }
         &self.ram
     }
 
     /// Mutable snapshot view of the 2 KB drive RAM (DRIVECPU restore).
     pub(crate) fn snapshot_ram_mut(&mut self) -> &mut [u8; 0x800] {
+        if let Some(b) = self.board_1571.as_mut() {
+            return b.ram_array_mut();
+        }
         &mut self.ram
+    }
+
+    /// The drive CPU the snapshot reads and writes: the 1570/1571's own, else the 1541's.
+    pub(crate) fn snap_core(&self) -> &DriveCore6510 {
+        match &self.board_1571 {
+            Some(b) => &b.core,
+            None => &self.core,
+        }
+    }
+    pub(crate) fn snap_core_mut(&mut self) -> &mut DriveCore6510 {
+        match &mut self.board_1571 {
+            Some(b) => &mut b.core,
+            None => &mut self.core,
+        }
+    }
+    /// The drive CPU's interrupt status, likewise.
+    pub(crate) fn snap_int(&self) -> &IntStatus {
+        match &self.board_1571 {
+            Some(b) => &b.int,
+            None => &self.int,
+        }
+    }
+    pub(crate) fn snap_int_mut(&mut self) -> &mut IntStatus {
+        match &mut self.board_1571 {
+            Some(b) => &mut b.int,
+            None => &mut self.int,
+        }
     }
 
     /// Drive-CPU `stop_clk` (VICE `cpu->stop_clk`) for the DRIVECPU module.
     pub(crate) fn snapshot_stop_clk(&self) -> u64 {
+        if let Some(b) = &self.board_1571 {
+            return b.snapshot_stop_clk();
+        }
         self.stop_clk
     }
 
     /// Restore the drive-CPU `stop_clk`.
     pub(crate) fn snapshot_set_stop_clk(&mut self, v: u64) {
+        if let Some(b) = self.board_1571.as_mut() {
+            return b.snapshot_set_stop_clk(v);
+        }
         self.stop_clk = v;
     }
 
     /// Drive-sync fixed-point accumulator (VICE `cpu->cycle_accum`).
     pub(crate) fn snapshot_sync_accum(&self) -> u32 {
+        if let Some(b) = &self.board_1571 {
+            return b.snapshot_sync_accum();
+        }
         self.sync_accum
     }
 
     /// Restore the drive-sync fixed-point accumulator.
     pub(crate) fn snapshot_set_sync_accum(&mut self, v: u32) {
+        if let Some(b) = self.board_1571.as_mut() {
+            return b.snapshot_set_sync_accum(v);
+        }
         self.sync_accum = v;
     }
 
     /// Re-derive the drive clock mirrors after a DRIVECPU restore (the drive_clk
     /// shadow follows `core.clk`).
     pub(crate) fn snapshot_sync_drive_clk(&mut self) {
+        if let Some(b) = self.board_1571.as_mut() {
+            b.drive_clk = b.core.clk;
+            self.drive_clk = b.drive_clk;
+            return;
+        }
         self.drive_clk = self.core.clk;
     }
 
     /// Bring the disk rotation up to the drive clock (what a VIA2 access does first).
     pub(crate) fn snapshot_catch_up_rotation(&mut self) {
-        let clk = self.core.clk;
-        self.rotation.rotate_disk(clk);
+        let clk = self.snap_core().clk;
+        self.rotation_mut().rotate_disk(clk);
     }
 
     /// The second half of VICE's `interrupt_restore_irq` (interrupt.c:191-198),
@@ -2081,6 +2150,9 @@ impl Drive1541 {
     /// `global_pending_int` are not touched — they came from the DRIVECPU module.
     pub(crate) fn snapshot_restore_pending_int(&mut self) {
         use crate::drive_6510core::IK_IRQ;
+        if let Some(b) = self.board_1571.as_mut() {
+            return b.snapshot_restore_pending_int();
+        }
         for (n, active) in [self.via1_irq.active, self.via2_irq.active].into_iter().enumerate() {
             if active {
                 self.int.pending_int[n] |= IK_IRQ;
@@ -2098,6 +2170,9 @@ impl Drive1541 {
     /// would run the reset sequence over the restored CPU. Position B is such a drive
     /// whenever it was off until the restore.
     pub(crate) fn snapshot_clear_pending_reset(&mut self) {
+        if let Some(b) = self.board_1571.as_mut() {
+            return b.snapshot_clear_pending_reset();
+        }
         self.reset_pending = false;
         self.int.global_pending_int &= !IK_RESET;
     }

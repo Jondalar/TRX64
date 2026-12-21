@@ -2469,13 +2469,12 @@ impl<'a> ViaBackend for Via1dBackend<'a> {
 
     // PORT OF: via1d1541.ts:482-530 (store_pra — static).
     // The 1541 (default) branch has NO parallel cable installed, so store_pra
-    // takes the `DRIVE_PC_*` switch's empty default and is a no-op. The 1570/1571
-    // and parallel-cable branches are out of scope per Spec 612 §10 (the
-    // single-1541 LOAD path never enters them); modelling them would require a
-    // parallel-cable port. Kept as a no-op matching the reached behaviour.
+    // takes the `DRIVE_PC_*` switch's empty default and is a no-op. The parallel-cable
+    // branches are not in TRX64 (they would need a parallel-cable port); the 1570/1571
+    // branch (Spec 924) is the one below, taken when the board hands a link.
     fn store_pra(&mut self, ctx: &mut ViaContext, byte: u8, oldpa: u8, _addr: usize) {
-        // dc.type == DRIVE_TYPE_1541, dc.parallel_cable == DRIVE_PC_NONE → default
-        // case → no action. (The parallel-cable branches are not in TRX64.)
+        // A 1541 or 1581 (no link), dc.parallel_cable == DRIVE_PC_NONE → default case → no
+        // action.
         // via1d1541.c:141-165 — the 1570/1571 branch, on change only: PA5 the 2 MHz
         // switch, PA2 the side, PA1 the fast-serial direction.
         if let Some(b) = self.board.as_mut() {

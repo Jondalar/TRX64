@@ -2098,14 +2098,10 @@ fn restore_drive_b(m: &mut Machine, node: Option<&serde_json::Value>) -> Result<
     let was_powered = b.powered();
     b.detach_disk();
     // Spec 872 — the board first: the medium must fit it.
-    b.force_board_type(node_board_type(node.get("drivePart")));
+    b.force_board(node_board_type(node.get("drivePart")));
     if let Some(d) = node.get("disk").filter(|v| !v.is_null()) {
         let bytes = d.get("bytes").and_then(ta_u8_decode).ok_or("restore driveB: disk without bytes")?;
-        let kind = match d.get("kind").and_then(|k| k.as_str()) {
-            Some("g64") => DiskKind::G64,
-            Some("d81") => DiskKind::D81,
-            _ => DiskKind::D64,
-        };
+        let kind = d.get("kind").and_then(|k| k.as_str()).and_then(DiskKind::from_name).unwrap_or(DiskKind::D64);
         b.attach_disk(DiskImage {
             kind,
             bytes,
@@ -2134,26 +2130,29 @@ fn restore_drive_b(m: &mut Machine, node: Option<&serde_json::Value>) -> Result<
     Ok(())
 }
 
-/// Spec 872 — the board type a `drivePart` node names (absent: a 1541).
-fn node_board_type(part: Option<&serde_json::Value>) -> crate::iec::DriveType {
+/// Spec 872 / 924 — the board a `drivePart` node names (absent: a 1541).
+fn node_board_type(part: Option<&serde_json::Value>) -> crate::drive::Board {
+    use crate::drive::Board;
     match part.and_then(|p| p.get("boardType")).and_then(|t| t.as_u64()) {
-        Some(1581) => crate::iec::DriveType::Drive1581,
-        _ => crate::iec::DriveType::Drive1541,
+        Some(1581) => Board::B1581,
+        Some(1570) => Board::B1570,
+        Some(1571) => Board::B1571,
+        _ => Board::B1541,
     }
 }
 
 /// Spec 872 §6 — put each position's board type to what checkpoint `cp` holds, before
-/// the host re-attaches the media it carries (a D81 fits only a 1581). A position whose
+/// the host re-attaches the media it carries (a D81 fits only a 1581, a D71 only a 1571). A position whose
 /// type changes is built fresh; a medium that does not fit is ejected. Idempotent;
 /// `restore_runtime_checkpoint` runs it too.
 pub fn prepare_drive_types(m: &mut Machine, cp: &serde_json::Value) {
     let a = node_board_type(cp.get("drivePart"));
-    if m.drive8.board_type() != a {
-        m.drive8.force_board_type(a);
+    if m.drive8.board() != a {
+        m.drive8.force_board(a);
     }
     let b = node_board_type(cp.get("driveB").and_then(|n| n.get("drivePart")));
-    if m.drive_b.board_type() != b {
-        m.drive_b.force_board_type(b);
+    if m.drive_b.board() != b {
+        m.drive_b.force_board(b);
     }
 }
 

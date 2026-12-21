@@ -598,12 +598,14 @@ pub fn run_sandbox(args: &SandboxArgs) -> Result<String, String> {
                 rep.absent.join(", ")
             );
         }
+        // The board first (a D71 fits only a 1571, a D81 only a 1581), as the daemon's undump does.
+        trx64_core::c64re_snapshot::prepare_drive_types(&mut m, &read.checkpoint);
         for rm in &read.media {
             if rm.reference.role != "drive8" {
                 continue;
             }
             let Some(mbytes) = rm.bytes.clone() else { continue };
-            let kind = if rm.reference.format == "d64" { DiskKind::D64 } else { DiskKind::G64 };
+            let kind = DiskKind::from_name(&rm.reference.format).unwrap_or(DiskKind::G64);
             m.drive8.attach_disk(DiskImage {
                 kind,
                 bytes: mbytes,
@@ -636,17 +638,27 @@ pub fn run_sandbox(args: &SandboxArgs) -> Result<String, String> {
     }
     if let Some(disk) = &args.disk {
         let bytes = std::fs::read(disk).map_err(|e| format!("read disk {disk}: {e}"))?;
-        let kind = if disk.to_ascii_lowercase().ends_with(".g64") {
+        let lower = disk.to_ascii_lowercase();
+        let kind = if lower.ends_with(".g64") {
             DiskKind::G64
+        } else if lower.ends_with(".g71") {
+            DiskKind::G71
+        } else if lower.ends_with(".d71") {
+            DiskKind::D71
+        } else if lower.ends_with(".d81") {
+            DiskKind::D81
         } else {
             DiskKind::D64
         };
-        m.drive8.attach_disk(DiskImage {
-            kind,
-            bytes,
-            backing_path: Some(disk.clone()),
-            read_only: true,
-        });
+        // The sandbox's drive is a 1541: a medium that needs another board is refused, naming it.
+        m.drive8
+            .mount(DiskImage {
+                kind,
+                bytes,
+                backing_path: Some(disk.clone()),
+                read_only: true,
+            })
+            .map_err(|e| format!("--disk {disk}: {e}"))?;
     }
 
     let direct = args.wants_direct_entry();
