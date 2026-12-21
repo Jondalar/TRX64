@@ -279,11 +279,12 @@ impl Bus1571<'_> {
         }
     }
 
-    /// fdd.c:708 — a WD seek pulse assigns the half-track to the unit's GCR drive.
+    /// fdd.c:708 — a WD seek pulse assigns `current_half_track` of the unit's GCR drive, and
+    /// only that: the track data the engine reads stays the one of the last `drive_set_half_track`.
     #[inline]
     fn take_seek_report(&mut self) {
         if let Some(ht) = self.wd.fdd.seek_report.take() {
-            self.rotation.current_half_track = ht;
+            self.rotation.assign_half_track_raw(ht);
         }
     }
 }
@@ -426,6 +427,19 @@ impl Drive1571 {
     }
     pub fn ram_expansion(&self) -> (bool, bool) {
         (self.ram4, self.ram6)
+    }
+    /// The expansion's bytes zero (a power-on allocates it zeroed); nothing when it is off.
+    pub fn clear_ram_expansion(&mut self) {
+        if let Some(x) = self.ram_x.as_mut() {
+            x.fill(0);
+        }
+    }
+
+    /// VIA2's PRA/DDRA/PCR and the port-B byte its `store_prb` last received, as the pins see
+    /// them without a read's side effects: `(pra_out, pcr, oldpb)`.
+    pub fn via2_pins(&self) -> (u8, u8, u8) {
+        use crate::viacore::{VIA_DDRA, VIA_PCR, VIA_PRA};
+        ((self.via2.via[VIA_PRA] | !self.via2.via[VIA_DDRA]) & 0xff, self.via2.via[VIA_PCR], self.via2.oldpb)
     }
 
     /// The electronics' reset (iec.c:87-128 for a 1570/1571, then the CPU's): VIA1, the CIA and

@@ -639,6 +639,34 @@ impl GcrImage {
         half_track: usize,
         read_only: bool,
     ) -> i32 {
+        self.write_half_track_on_side(kind, bytes, half_track, read_only, 0)
+    }
+
+    /// [`Self::write_half_track`] for the head on `side` — what `drive_gcr_data_writeback`
+    /// (drive.c:749-848) knows that `disk_image_write_half_track` does not. The one difference
+    /// is a D64 on side 1 of a 1570/1571, whose `half_track` arrives folded (`ht + 70`):
+    /// - past `image->max_half_tracks` (84) the write is dropped (drive.c:779-783);
+    /// - else it is not a track past the image by the check at drive.c:786 (that one looks at
+    ///   the unfolded track), so the requested track is written, and `fsimage_dxx_write_half_track`
+    ///   takes the folded `half_track / 2` (36..42) as a track of the file, which extends it.
+    /// Side 0 is the 1541's path, untouched.
+    pub fn write_half_track_on_side(
+        &self,
+        kind: WritebackKind,
+        bytes: &mut Vec<u8>,
+        half_track: usize,
+        read_only: bool,
+        side: i32,
+    ) -> i32 {
+        if kind == WritebackKind::D64 && side != 0 {
+            if half_track > MAX_TRACKS_1541 as usize * 2 {
+                return 0;
+            }
+            return match self.tracks.get(half_track.wrapping_sub(2)) {
+                Some(raw) => write_dxx_half_track(bytes, half_track, raw, read_only, true),
+                None => -1,
+            };
+        }
         let idx = half_track.wrapping_sub(2);
         let raw = match self.tracks.get(idx) {
             Some(t) => t,
@@ -647,7 +675,7 @@ impl GcrImage {
         match kind {
             WritebackKind::G64 => write_gcr_half_track(bytes, half_track, raw, read_only, false),
             WritebackKind::G71 => write_gcr_half_track(bytes, half_track, raw, read_only, true),
-            WritebackKind::D64 => write_dxx_half_track(bytes, half_track, raw, read_only),
+            WritebackKind::D64 => write_dxx_half_track(bytes, half_track, raw, read_only, false),
             WritebackKind::D71 => write_d71_half_track(bytes, half_track, raw, read_only),
         }
     }
@@ -1021,7 +1049,7 @@ fn write_gcr_half_track(bytes: &mut Vec<u8>, half_track: usize, raw: &GcrTrack, 
 /// `half_track/2` must be one the IMAGE carries (`[1, image->tracks]`, 35..42
 /// depending on its length); out-of-range returns -1. Returns 0 on success, -1
 /// on error.
-fn write_dxx_half_track(bytes: &mut [u8], half_track: usize, raw: &GcrTrack, read_only: bool) -> i32 {
+fn write_dxx_half_track(bytes: &mut Vec<u8>, half_track: usize, raw: &GcrTrack, read_only: bool, extend: bool) -> i32 {
     if read_only {
         return -1;
     }
@@ -1031,14 +1059,37 @@ fn write_dxx_half_track(bytes: &mut [u8], half_track: usize, raw: &GcrTrack, rea
     // the image's own track count — a 40-track image must be able to write back
     // tracks 36-40, which a hardcoded 35 silently dropped on the floor.
     let d64_tracks = d64_tracks_of(bytes);
-    if track < 1 || track > d64_tracks {
+    // Spec 924 — `extend` is the side-2 write of a D64 in a 1571 (fsimage-dxx.c:66-76): a track
+    // past the image's own is legal up to 42 (`fsimage_check_sector`), and the image grows to
+    // it. The 1541's side-0 path never gets here with a track past its image
+    // (`drive_gcr_data_writeback` drops it under the default extend policy), so it stays at -1.
+    let limit = if extend { MAX_TRACKS_1541 } else { d64_tracks };
+    if track < 1 || track > limit {
         return -1;
     }
+    let (map_blocks, has_map) = match d64_tracks_for_len(bytes.len()) {
+        Some((t, m)) => (d64_tracks_blocks(t), m),
+        None => (d64_tracks_blocks(d64_tracks), false),
+    };
+    // The error-info map follows the data (`blocks * 256`); an image that grows moves it
+    // (VICE reallocs `error_info.map`, zero-filled for the new blocks, and writes it at the new
+    // `len * 256`). It is taken off here and put back after the data.
+    let mut map = Vec::new();
+    if extend && track > d64_tracks && has_map {
+        map = bytes.split_off(map_blocks * 256);
+    }
     let max_sector = d64_sectors_per_track(track);
-    let sectors = match d64_linear_sector(track, 0, d64_tracks) {
+    let sectors = match d64_linear_sector(track, 0, limit) {
         Some(s) => s,
         None => return -1,
     };
+    if extend && track > d64_tracks {
+        // util_fpwrite past the end: the hole reads as zero.
+        let end = (sectors + max_sector as usize) * 256;
+        if bytes.len() < end {
+            bytes.resize(end, 0);
+        }
+    }
 
     // Decode each sector of the track (VICE fsimage_dxx_write_half_track:78-102).
     //
@@ -1087,18 +1138,35 @@ fn write_dxx_half_track(bytes: &mut [u8], half_track: usize, raw: &GcrTrack, rea
     if util_fpwrite_slice(bytes, &buffer, offset) < 0 {
         return -1;
     }
+    if has_map && extend && track > d64_tracks {
+        map.resize(sectors + max_sector as usize, 0);
+        bytes.truncate((sectors + max_sector as usize) * 256);
+        bytes.extend_from_slice(&map);
+    }
     // ts:407-424 — error-info map writeback skipped (map is null for plain D64).
     // ts:425-428 — fflush (no-op) + hostFlush (daemon writes at media/persist).
     undecodable
 }
 
-/// Spec 924 — `fsimage_dxx_write_half_track` for a D71 (fsimage-dxx.c:47-147): `half_track`
-/// is the head's folded `ht + side * 70`, so `track = half_track / 2` runs 1..=70, and the
-/// sector index is `fsimage_check_sector`'s D71 branch (side 2 from block 683). It follows
-/// the D64 write-back in everything else, error-info map included (see
-/// [`write_dxx_half_track`]): the map is not updated, and a sector that does not decode keeps
-/// the bytes already in the image. Returns the number of undecodable sectors, or -1.
-fn write_d71_half_track(bytes: &mut [u8], half_track: usize, raw: &GcrTrack, read_only: bool) -> i32 {
+/// Blocks of a D64 of `tracks` tracks (35 + 17 per extra track).
+fn d64_tracks_blocks(tracks: u8) -> usize {
+    D64_BLOCKS_35 + (tracks.saturating_sub(D64_TRACKS)) as usize * 17
+}
+
+/// Spec 924 — `fsimage_dxx_write_half_track` for a D71 (fsimage-dxx.c:47-147), as VICE does it:
+/// `half_track` is the head's folded `ht + side * 70`, so `track = half_track / 2`, and the
+/// sector index is `fsimage_check_sector`'s D71 branch (side 2 from block 683).
+///
+/// Unlike the D64 path ([`write_dxx_half_track`], which keeps the old bytes of a sector that
+/// does not decode and ignores the error map), this follows VICE to the letter. Every sector
+/// goes through `gcr_read_sector` straight into the track buffer, so a sector that fails to
+/// decode is written as the failed decode left it; the result code is recorded in the image's
+/// error-info map (`error_info.map[sectors + sector]`) when the image has one, and a map is
+/// created — filled `CBMDOS_FDC_ERR_OK`, 1366 entries, appended after the data — at the first
+/// undecodable sector of an image without one. The map is written back when it changed: the
+/// whole of it when it was created here, else this track's entries at `len * 256 + sectors`.
+/// Returns 0, or -1 on a read-only image or an out-of-range track.
+fn write_d71_half_track(bytes: &mut Vec<u8>, half_track: usize, raw: &GcrTrack, read_only: bool) -> i32 {
     if read_only {
         return -1;
     }
@@ -1108,26 +1176,32 @@ fn write_d71_half_track(bytes: &mut [u8], half_track: usize, raw: &GcrTrack, rea
         None => return -1,
     };
     let max_sector = d64_sectors_per_track(if track > 35 { track - 35 } else { track });
+    // `image->tracks` of a D71 is 70, so `track > image->tracks` cannot happen past the check.
+    let blocks = NUM_BLOCKS_1571;
+    let mut have_map = bytes.len() == D71_FILE_SIZE_E;
     let mut buffer = vec![0u8; max_sector as usize * 256];
-    let mut undecodable = 0i32;
     for sector in 0..max_sector {
-        let mut tmp = [0u8; 256];
-        let rf = gcr_read_sector(raw, &mut tmp, sector);
         let base = sector as usize * 256;
-        if rf == CBMDOS_FDC_ERR_OK {
-            buffer[base..base + 256].copy_from_slice(&tmp);
-        } else {
-            undecodable += 1;
-            let o = (sectors + sector as usize) * 256;
-            if o + 256 <= bytes.len() {
-                buffer[base..base + 256].copy_from_slice(&bytes[o..o + 256]);
-            }
+        let rf = gcr_read_sector(raw, &mut buffer[base..base + 256], sector);
+        if rf != CBMDOS_FDC_ERR_OK && !have_map {
+            // "create map if does not exists": `disk_image_check_sector(image, image->tracks, 0)`
+            // + that track's sectors = every block of the image.
+            bytes.resize(D71_FILE_SIZE, 0);
+            bytes.resize(D71_FILE_SIZE_E, CBMDOS_FDC_ERR_OK);
+            have_map = true;
+        }
+        if have_map {
+            bytes[blocks * 256 + sectors + sector as usize] = rf;
         }
     }
-    if util_fpwrite_slice(bytes, &buffer, sectors * 256) < 0 {
+    let offset = sectors * 256;
+    if offset + buffer.len() > blocks * 256 {
         return -1;
     }
-    undecodable
+    bytes[offset..offset + buffer.len()].copy_from_slice(&buffer);
+    // The map lives in `bytes` itself, so VICE's writes of it (the whole map when created,
+    // else this track's slice at `len * 256 + sectors`) are the stores above.
+    0
 }
 
 /// PORT OF: util.c (util_word_to_le_buf) — 16-bit LE store into `buf[0..2]`.
@@ -2208,5 +2282,81 @@ mod tests {
         let img2 = GcrImage::from_g64(&bytes);
         assert_eq!(img2.tracks[1].size, new_len);
         assert_eq!(img2.tracks[1].data, img.tracks[1].data, "extended track round-trips");
+    }
+
+    /// Spec 924 open point 3 — the D71 write-back is VICE's: a sector that does not decode is
+    /// recorded in the error-info map (created, `CBMDOS_FDC_ERR_OK` filled, appended after the
+    /// data, when the image has none), and an image with a map keeps its entries current.
+    #[test]
+    fn a_d71_write_back_records_the_decode_result_in_the_error_map() {
+        let mut with_map = synth_d71(true);
+        let err_base = NUM_BLOCKS_1571 * 256;
+        let lin = d71_linear_sector(40, 5).unwrap();
+        with_map[err_base + lin] = CBMDOS_FDC_ERR_NOBLOCK;
+        let g = GcrImage::from_d71(&with_map);
+        // An image with a map: the track's entries are written as decoded (NOBLOCK stays).
+        let mut out = with_map.clone();
+        assert_eq!(g.write_half_track(WritebackKind::D71, &mut out, 40 * 2, false), 0);
+        assert_eq!(out.len(), D71_FILE_SIZE_E);
+        assert_eq!(out[err_base + lin], CBMDOS_FDC_ERR_NOBLOCK);
+        assert_eq!(out[err_base + lin + 1], CBMDOS_FDC_ERR_OK);
+        // A map entry that no longer matches the GCR is updated.
+        let mut stale = with_map.clone();
+        stale[err_base + lin] = CBMDOS_FDC_ERR_OK;
+        assert_eq!(g.write_half_track(WritebackKind::D71, &mut stale, 40 * 2, false), 0);
+        assert_eq!(stale[err_base + lin], CBMDOS_FDC_ERR_NOBLOCK);
+        // An image without a map: the first undecodable sector creates it.
+        let mut plain = with_map[..D71_FILE_SIZE].to_vec();
+        assert_eq!(g.write_half_track(WritebackKind::D71, &mut plain, 3 * 2, false), 0);
+        assert_eq!(plain.len(), D71_FILE_SIZE, "track 3 decodes whole: no map");
+        assert_eq!(g.write_half_track(WritebackKind::D71, &mut plain, 40 * 2, false), 0);
+        assert_eq!(plain.len(), D71_FILE_SIZE_E, "the map was created");
+        assert_eq!(plain[err_base + lin], CBMDOS_FDC_ERR_NOBLOCK);
+        assert_eq!(plain.iter().skip(err_base).filter(|&&e| e != CBMDOS_FDC_ERR_OK).count(), 1, "the rest is OK");
+        // The failed decode itself is written as the decode left it: `gcr_read_sector` copies the
+        // data block before it judges the marker, so the bytes are the encoded ones.
+        assert_eq!(&plain[lin * 256..lin * 256 + 256], &with_map[lin * 256..lin * 256 + 256]);
+    }
+
+    /// Spec 924 open point 2 — a D64 on side 2 of a 1571 (`drive_gcr_data_writeback`,
+    /// drive.c:779-848): the folded half-track beyond 84 is dropped; below it the file takes the
+    /// folded track as its own track 36+ and grows to it, side 2's unformatted track included.
+    #[test]
+    fn a_d64_on_side_2_extends_the_file_as_vice_does() {
+        let d64 = {
+            let mut b = vec![0u8; 174_848];
+            for (i, x) in b.iter_mut().enumerate() {
+                *x = (i % 253) as u8;
+            }
+            b
+        };
+        let g = GcrImage::from_d64_double_sided(&d64);
+        // Side 1, ht 2 → folded 72 → file track 36: 17 blocks appended.
+        let mut out = d64.clone();
+        // (the D64 writer returns how many sectors did not decode: all 17 of an unformatted track)
+        assert_eq!(g.write_half_track_on_side(WritebackKind::D64, &mut out, 72, false, 1), 17);
+        assert_eq!(out.len(), (683 + 17) * 256, "a 36-track D64");
+        assert_eq!(&out[..d64.len()], &d64[..], "the rest untouched");
+        assert!(out[d64.len()..].iter().all(|&b| b == 0), "the unformatted side wrote its zeros");
+        // ht 14 → folded 84: the last track VICE takes (42).
+        let mut far = d64.clone();
+        assert_eq!(g.write_half_track_on_side(WritebackKind::D64, &mut far, 84, false, 1), 17);
+        assert_eq!(far.len(), (683 + 7 * 17) * 256, "grown to 42 tracks");
+        // Past image->max_half_tracks the write is dropped.
+        let mut gone = d64.clone();
+        assert_eq!(g.write_half_track_on_side(WritebackKind::D64, &mut gone, 86, false, 1), 0);
+        assert_eq!(gone, d64);
+        // Side 0 is the 1541's path: a track past the image is still refused.
+        let mut one = d64.clone();
+        assert_eq!(g.write_half_track_on_side(WritebackKind::D64, &mut one, 72, false, 0), -1);
+        assert_eq!(one, d64);
+        // A D64 with an error map keeps it behind the grown data.
+        let mut mapped = d64.clone();
+        mapped.extend(std::iter::repeat(1u8).take(683));
+        assert_eq!(g.write_half_track_on_side(WritebackKind::D64, &mut mapped, 72, false, 1), 17);
+        assert_eq!(mapped.len(), 700 * 256 + 700, "data of 36 tracks, then its map");
+        assert_eq!(d64_tracks_for_len(mapped.len()), Some((36, true)));
+        assert!(mapped[700 * 256..700 * 256 + 683].iter().all(|&e| e == 1), "the old map entries moved with it");
+        assert!(mapped[700 * 256 + 683..].iter().all(|&e| e == 0), "new blocks zero, as VICE's realloc leaves them");
     }
 }

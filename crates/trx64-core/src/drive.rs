@@ -16,6 +16,7 @@
 //! Reset vector $FFFC/$FFFD = rom[0x7FFC]/rom[0x7FFD] = file offset 0x3FFC/0x3FFD.
 
 use crate::{
+    drive1571::Drive1571,
     drive_6510core::{
         drive_6510core_execute, DriveCore6510, DriveCore6510Bus, IntStatus, IK_RESET,
     },
@@ -622,11 +623,30 @@ pub struct Drive1541 {
     /// The 1581 DOS this position has been given: what a 1581 board built here gets
     /// as its ROM, in force at its power-on.
     rom_1581: Option<Box<[u8; 0x8000]>>,
+
+    // ── Spec 924 — the 1570/1571 board in this position ─────────────────────
+    /// `Some` when the position holds a 1570 or a 1571 (`Board::is_1571_board`). Like the
+    /// 1581's, the 1541 electronics above stay in the struct, neither clocked nor on the bus.
+    board_1571: Option<Box<Drive1571>>,
+    /// The 1571 DOS (`dos1571-310654-05.bin`) this position has been given, and the 1570's
+    /// (`dos1570-315090-01.bin`): what a board built here gets as its ROM.
+    rom_1571: Option<Box<[u8; 0x8000]>>,
+    rom_1570: Option<Box<[u8; 0x8000]>>,
+    /// Whether the drive that answers at unit 8 is a 1571 — what `fsimage_read_dxx_image`
+    /// asks (`drive_get_disk_drive_type(image->device)`, with `image->device` the filesystem
+    /// device, 0) when a D64 goes into a 1571, to decide about the unformatted second side
+    /// (Spec 924 S1/D12). The machine keeps it current (`Machine::sync_drive_slots`); a 1570
+    /// is not a 1571 here.
+    pub unit8_is_1571: bool,
 }
 
 /// The names a 1581 DOS file goes by, in the order they are tried: VICE's, then the
 /// Ultimate's two.
 pub const DOS1581_FILES: [&str; 3] = ["dos1581-318045-02.bin", "1581.bin", "1581.rom"];
+
+/// The 1571 DOS file (VICE's name, `drive-check`/`iecrom.c`), and the 1570's. 32 KiB each.
+pub const DOS1571_FILE: &str = "dos1571-310654-05.bin";
+pub const DOS1570_FILE: &str = "dos1570-315090-01.bin";
 
 /// Build a powered-on VIA1 `ViaContext` (via1d1541.ts:805-943
 /// via1d1541_setup_context + via1d1541.ts:790-798 via1d1541_init). Seeds the
@@ -720,6 +740,10 @@ impl Drive1541 {
             atn_stop_latest: 0,
             board_1581: None,
             rom_1581: None,
+            board_1571: None,
+            rom_1571: None,
+            rom_1570: None,
+            unit8_is_1571: false,
         }
     }
 
@@ -738,8 +762,40 @@ impl Drive1541 {
     pub fn board(&self) -> Board {
         if self.board_1581.is_some() {
             Board::B1581
+        } else if let Some(b) = &self.board_1571 {
+            if b.is_1570() {
+                Board::B1570
+            } else {
+                Board::B1571
+            }
         } else {
             Board::B1541
+        }
+    }
+
+    /// The 1570/1571 board, when the position holds one.
+    pub fn board_1571(&self) -> Option<&Drive1571> {
+        self.board_1571.as_deref()
+    }
+    pub fn board_1571_mut(&mut self) -> Option<&mut Drive1571> {
+        self.board_1571.as_deref_mut()
+    }
+
+    /// The disk mechanism in force: the 1570/1571 board's own `Rotation` when the position
+    /// holds one (its side, its engine speed, its head), else the 1541 electronics'. A 1581
+    /// has no GCR mechanism; the 1541's idle one answers for it, as it always did.
+    #[inline]
+    pub fn rotation(&self) -> &Rotation {
+        match &self.board_1571 {
+            Some(b) => &b.rotation,
+            None => &self.rotation,
+        }
+    }
+    #[inline]
+    pub fn rotation_mut(&mut self) -> &mut Rotation {
+        match &mut self.board_1571 {
+            Some(b) => &mut b.rotation,
+            None => &mut self.rotation,
         }
     }
 
@@ -751,35 +807,56 @@ impl Drive1541 {
         self.board_1581.as_deref_mut()
     }
 
-    /// The drive CPU in force — the 1541's or the 1581's.
+    /// The drive CPU in force — the 1541's, the 1570/1571's or the 1581's.
     pub fn cpu(&self) -> &crate::drive_6510core::DriveCore6510 {
-        match &self.board_1581 {
-            Some(b) => &b.core,
-            None => &self.core,
+        if let Some(b) = &self.board_1581 {
+            return &b.core;
+        }
+        if let Some(b) = &self.board_1571 {
+            return &b.core;
+        }
+        &self.core
+    }
+
+    /// Spec 872 §5 — change the board in this position to the IEC class `t`: a 1541 or a
+    /// 1581. [`Self::set_board`] is the same for every board.
+    pub fn set_board_type(&mut self, t: crate::iec::DriveType) -> Result<Option<DiskImage>, String> {
+        self.set_board(Self::board_of_class(t))
+    }
+
+    /// The board an IEC class stands for when nothing says more: the 1541 for its class.
+    fn board_of_class(t: crate::iec::DriveType) -> Board {
+        if t == crate::iec::DriveType::Drive1581 {
+            Board::B1581
+        } else {
+            Board::B1541
         }
     }
 
-    /// Spec 872 §5 — change the board in this position. Refused while the drive is
-    /// powered: the type is chosen at power-on. Off, the new board is built fresh (RAM
-    /// zero, its own ROM — the 1581 DOS this position was given — in force at its
-    /// power-on). The mounted medium is kept only if it fits the new board; otherwise
-    /// it is written back and ejected, and returned to the caller, whose persist it is.
-    pub fn set_board_type(&mut self, t: crate::iec::DriveType) -> Result<Option<DiskImage>, String> {
+    /// Spec 872 §5 / Spec 924 — change the board in this position. Refused while the drive is
+    /// powered: the type is chosen at power-on. Off, the new board is built fresh (RAM zero, its
+    /// own ROM — the DOS this position was given for it — in force at its power-on). The mounted
+    /// medium is kept only if it fits the new board; otherwise it is written back and ejected,
+    /// and returned to the caller, whose persist it is.
+    pub fn set_board(&mut self, b: Board) -> Result<Option<DiskImage>, String> {
         if self.powered {
             return Err(format!(
                 "the drive is powered; switch it off before changing its type to {}",
-                board_name(t)
+                b.name()
             ));
         }
-        Ok(self.force_board_type(t))
+        Ok(self.force_board(b))
     }
 
     /// [`Self::set_board_type`] without the power rule — a checkpoint restore, which
     /// puts the type back whatever it was.
     pub(crate) fn force_board_type(&mut self, t: crate::iec::DriveType) -> Option<DiskImage> {
-        use crate::iec::DriveType;
-        let t = if t == DriveType::Drive1581 { t } else { DriveType::Drive1541 };
-        if t == self.board_type() {
+        self.force_board(Self::board_of_class(t))
+    }
+
+    /// [`Self::set_board`] without the power rule.
+    pub(crate) fn force_board(&mut self, t: Board) -> Option<DiskImage> {
+        if t == self.board() {
             return None;
         }
         // Spec 875 — a host's controller is taken out only by its host: a board with
@@ -795,19 +872,32 @@ impl Drive1541 {
         if let Some(b) = self.board_1581.as_mut() {
             b.detach();
         } else {
-            self.rotation.detach();
+            self.rotation_mut().detach();
         }
-        if t == DriveType::Drive1581 {
-            let mut b = Box::new(crate::drive1581::Drive1581::new(0));
-            if let Some(rom) = &self.rom_1581 {
-                let _ = b.set_rom(&rom[..]);
+        self.board_1581 = None;
+        self.board_1571 = None;
+        match t {
+            Board::B1581 => {
+                let mut b = Box::new(crate::drive1581::Drive1581::new(0));
+                if let Some(rom) = &self.rom_1581 {
+                    let _ = b.set_rom(&rom[..]);
+                }
+                b.latch_rom();
+                b.set_number(self.dnr());
+                self.board_1581 = Some(b);
             }
-            b.latch_rom();
-            b.set_number(self.dnr());
-            self.board_1581 = Some(b);
-        } else {
-            self.board_1581 = None;
-            self.ram.fill(0);
+            Board::B1570 | Board::B1571 => {
+                let is_1570 = t == Board::B1570;
+                let mut b = Box::new(Drive1571::new(self.dnr() as u32, is_1570));
+                let rom = if is_1570 { &self.rom_1570 } else { &self.rom_1571 };
+                if let Some(rom) = rom {
+                    let _ = b.set_rom(&rom[..]);
+                }
+                b.latch_rom();
+                b.set_number(self.dnr());
+                self.board_1571 = Some(b);
+            }
+            Board::B1541 => self.ram.fill(0),
         }
         self.cpu_last_data = 0;
         // Fresh electronics at their reset state; nothing runs while the drive is off.
@@ -821,6 +911,44 @@ impl Drive1541 {
                 self.disk_write_unreported = false;
                 other
             }
+        }
+    }
+
+    /// Spec 924 — give this position the 1570 or 1571 DOS (`is_1570`): exactly 32 KiB, refused
+    /// otherwise, naming the size and the type. A board of that type here takes it at its next
+    /// power-on; another board here keeps it for when the position becomes one.
+    pub fn set_rom_1571(&mut self, bytes: &[u8], is_1570: bool) -> Result<(), RomError> {
+        if bytes.len() != 0x8000 {
+            return Err(RomError::BadDriveRomSizeFor(bytes.len(), if is_1570 { "1570" } else { "1571" }));
+        }
+        let mut rom = Box::new([0u8; 0x8000]);
+        rom.copy_from_slice(bytes);
+        if let Some(b) = self.board_1571.as_mut() {
+            if b.is_1570() == is_1570 {
+                let _ = b.set_rom(bytes);
+            }
+        }
+        if is_1570 {
+            self.rom_1570 = Some(rom);
+        } else {
+            self.rom_1571 = Some(rom);
+        }
+        Ok(())
+    }
+
+    /// Load the 1571 DOS (`dos1571-310654-05.bin`) or the 1570's (`dos1570-315090-01.bin`) from
+    /// `rom_dir`. Not bundled (Commodore IP).
+    pub fn load_rom_1571(&mut self, rom_dir: &std::path::Path, is_1570: bool) -> Result<(), RomError> {
+        let data = std::fs::read(rom_dir.join(if is_1570 { DOS1570_FILE } else { DOS1571_FILE }))?;
+        self.set_rom_1571(&data, is_1570)
+    }
+
+    /// Whether this position has been given the 1570 / 1571 DOS.
+    pub fn has_rom_1571(&self, is_1570: bool) -> bool {
+        if is_1570 {
+            self.rom_1570.is_some()
+        } else {
+            self.rom_1571.is_some()
         }
     }
 
@@ -922,6 +1050,14 @@ impl Drive1541 {
                 image.bytes.len()
             ));
         }
+        if image.kind == DiskKind::D71 && crate::gcr::d71_has_error_info(image.bytes.len()).is_none() {
+            return Err(format!(
+                "{} bytes is not a D71 size ({} bytes, or {} with one error byte per block)",
+                image.bytes.len(),
+                crate::gcr::D71_FILE_SIZE,
+                crate::gcr::D71_FILE_SIZE_E
+            ));
+        }
         self.attach_disk(image);
         Ok(())
     }
@@ -982,6 +1118,11 @@ impl Drive1541 {
         // a 1541 thing.
         if self.board_1581.is_some() {
             return self.set_rom_1581(bytes);
+        }
+        // Spec 924 — a 1570/1571 position takes exactly 32 KiB too, for its own board.
+        if let Some(b) = &self.board_1571 {
+            let is_1570 = b.is_1570();
+            return self.set_rom_1571(bytes, is_1570);
         }
         self.set_rom_1541(bytes)
     }
@@ -1059,6 +1200,10 @@ impl Drive1541 {
             b.latch_rom();
             return;
         }
+        if let Some(b) = self.board_1571.as_mut() {
+            b.latch_rom();
+            return;
+        }
         if let Some(rom) = self.rom_next.take() {
             self.rom = rom;
         }
@@ -1114,6 +1259,12 @@ impl Drive1541 {
                 b.cpu_last_data = 0;
                 // Spec 875 §6 — `power(true)`, then the power-on reset's `drive_reset`.
                 b.host_power(true);
+            }
+            if let Some(b) = self.board_1571.as_mut() {
+                // A 1570/1571 powers on with its RAM, expansion included, zero.
+                b.ram_mut().fill(0);
+                b.clear_ram_expansion();
+                b.cpu_last_data = 0;
             }
             self.latch_rom();
             self.reset_keeping_disk();
@@ -1209,17 +1360,20 @@ impl Drive1541 {
     }
     /// The 2 KiB drive RAM, whole.
     pub fn ram(&self) -> &[u8] {
-        match &self.board_1581 {
-            Some(b) => b.ram(),
-            None => &self.ram[..],
+        if let Some(b) = &self.board_1581 {
+            return b.ram();
         }
+        if let Some(b) = &self.board_1571 {
+            return b.ram();
+        }
+        &self.ram[..]
     }
     /// The head's current half-track (2 = track 1).
     pub fn half_track(&self) -> u32 {
         match &self.board_1581 {
             // fdd.c:708 `current_half_track = (track + 1) * 2`.
             Some(b) => (b.head().0 as u32 + 1) * 2,
-            None => self.rotation.current_half_track,
+            None => self.rotation().current_half_track,
         }
     }
 
@@ -1228,13 +1382,15 @@ impl Drive1541 {
     /// act on (VIA2's is `oldpb`, the byte its `store_prb` last received).
     pub fn ports(&self) -> DrivePorts {
         use crate::viacore::{VIA_DDRA, VIA_PCR, VIA_PRA};
-        let via2_pb = self.via2.oldpb;
-        let pcr = self.via2.via[VIA_PCR];
+        let (via2_pa_out, pcr, via2_pb) = match &self.board_1571 {
+            Some(b) => b.via2_pins(),
+            None => ((self.via2.via[VIA_PRA] | !self.via2.via[VIA_DDRA]) & 0xff, self.via2.via[VIA_PCR], self.via2.oldpb),
+        };
         DrivePorts {
             via1_pa: self.drive_peek(0x1801),
             via1_pb: self.drive_peek(0x1800),
             via1_pb_out: self.via1_pb_iec_output(),
-            via2_pa_out: (self.via2.via[VIA_PRA] | !self.via2.via[VIA_DDRA]) & 0xff,
+            via2_pa_out,
             via2_pb_out: via2_pb,
             via2_pcr: pcr,
             motor_on: via2_pb & 0x04 != 0,
@@ -1267,6 +1423,19 @@ impl Drive1541 {
             self.last_sample_pc = None;
             self.iec_drv_port = 0x85;
             self.iec_cpu_bus = 0xff;
+            return;
+        }
+        if let Some(b) = self.board_1571.as_mut() {
+            // Spec 924 — the 1570/1571's electronics (iec.c:87-128): VIA1, the CIA, VIA2, not the
+            // WD. Its mechanism keeps side, clock and head (S8) but restarts the engine's
+            // counters, which loses the image: the caller that keeps the medium re-attaches it,
+            // as it does for the 1541 below.
+            b.reset(dnr);
+            self.drive_clk = 0;
+            self.last_sample_pc = None;
+            self.iec_drv_port = 0x85;
+            self.iec_cpu_bus = 0xff;
+            self.disk = None;
             return;
         }
         // Power-on register state (drivecpu cpu_regs init `{pc,ac,xr,yr,sp,flags=0}`,
@@ -1396,6 +1565,9 @@ impl Drive1541 {
             // Spec 872 — the 1581's CIA port B, the same `~drv_data[unit]` shape.
             return b.pb_iec_output();
         }
+        if let Some(b) = &self.board_1571 {
+            return b.pb_iec_output();
+        }
         (!self.via1_iecbus.drv_data[self.unit as usize]) & 0xff
     }
 
@@ -1445,6 +1617,11 @@ impl Drive1541 {
             }
             return;
         }
+        if let Some(b) = self.board_1571.as_mut() {
+            // Spec 924 — a 1570/1571 takes ATN as a 1541 does, on VIA1 CA1 (the IEC class).
+            b.atn_edge_to_via1_ca1(sig, clk);
+            return;
+        }
         let dnr = self.dnr();
         self.via1.clk = clk;
         let mut backend = Via1dBackend {
@@ -1460,6 +1637,9 @@ impl Drive1541 {
     /// Reset PC from the ROM vector (re-read). Returns the resolved PC.
     pub fn reset_pc(&self) -> u16 {
         if let Some(b) = &self.board_1581 {
+            return b.rom()[0x7ffc] as u16 | (b.rom()[0x7ffd] as u16) << 8;
+        }
+        if let Some(b) = &self.board_1571 {
             return b.rom()[0x7ffc] as u16 | (b.rom()[0x7ffd] as u16) << 8;
         }
         let lo = self.rom[0x7FFC] as u16;
@@ -1486,6 +1666,13 @@ impl Drive1541 {
         }
         if let Some(b) = self.board_1581.as_mut() {
             // Spec 872 — the 1581 board, at twice the 1541's ratio (clock_frequency 2).
+            let dnr = (self.unit - 8) as usize;
+            b.run_cycles(n, self.sync_factor, dnr, self.iec_drv_port, self.iec_cpu_bus, &self.iec_drv_bus);
+            self.drive_clk = b.drive_clk;
+            return;
+        }
+        if let Some(b) = self.board_1571.as_mut() {
+            // Spec 924 — the 1570/1571, whose slice is scaled by its own `clock_frequency`.
             let dnr = (self.unit - 8) as usize;
             b.run_cycles(n, self.sync_factor, dnr, self.iec_drv_port, self.iec_cpu_bus, &self.iec_drv_bus);
             self.drive_clk = b.drive_clk;
@@ -1615,11 +1802,28 @@ impl Drive1541 {
             self.disk_write_unreported = unreported;
             return;
         }
+        if let Some(b) = self.board_1571.as_mut() {
+            // Spec 924 — a 1570/1571 mounts every GCR kind, D71/G71 with both sides; a D64 gets
+            // the unformatted second side when the drive at unit 8 is a 1571 (S1).
+            let (gcr, wb_kind) = match image.kind {
+                DiskKind::D64 if self.unit8_is_1571 => (GcrImage::from_d64_double_sided(&image.bytes), WritebackKind::D64),
+                DiskKind::D64 => (GcrImage::from_d64(&image.bytes), WritebackKind::D64),
+                DiskKind::G64 => (GcrImage::from_g64(&image.bytes), WritebackKind::G64),
+                DiskKind::D71 => (GcrImage::from_d71(&image.bytes), WritebackKind::D71),
+                DiskKind::G71 => (GcrImage::from_g71(&image.bytes), WritebackKind::G71),
+                DiskKind::D81 => unreachable!("a D81 fits a 1581 board only"),
+            };
+            b.attach_gcr(gcr, Some((image.bytes.clone(), wb_kind, image.read_only)));
+            self.disk_synced_gen = b.rotation.writeback_gen;
+            self.disk = Some(image);
+            self.disk_write_unreported = unreported;
+            return;
+        }
         let (gcr, wb_kind) = match image.kind {
             DiskKind::D64 => (Some(GcrImage::from_d64(&image.bytes)), WritebackKind::D64),
             DiskKind::G64 => (Some(GcrImage::from_g64(&image.bytes)), WritebackKind::G64),
             DiskKind::D81 => (None, WritebackKind::D64),
-            DiskKind::D71 | DiskKind::G71 => unreachable!("a D71/G71 fits a 1571 board only, and the 1571 board attaches it itself"),
+            DiskKind::D71 | DiskKind::G71 => unreachable!("a D71/G71 fits a 1571 board only, and the 1571 board attaches it above"),
         };
         if let Some(gcr) = gcr {
             // Wire the raw on-disk image bytes as the write-back target so a
@@ -1648,6 +1852,10 @@ impl Drive1541 {
         self.disk = None;
         if let Some(b) = self.board_1581.as_mut() {
             b.detach();
+            return;
+        }
+        if let Some(b) = self.board_1571.as_mut() {
+            b.eject();
             return;
         }
         self.rotation.eject(self.drive_clk);
@@ -1682,12 +1890,16 @@ impl Drive1541 {
             }
             return;
         }
-        self.rotation.drive_gcr_data_writeback_all();
-        if self.rotation.writeback_gen == self.disk_synced_gen {
+        let rotation = match &mut self.board_1571 {
+            Some(b) => &mut b.rotation,
+            None => &mut self.rotation,
+        };
+        rotation.drive_gcr_data_writeback_all();
+        if rotation.writeback_gen == self.disk_synced_gen {
             return;
         }
-        self.disk_synced_gen = self.rotation.writeback_gen;
-        if let (Some(synced), Some(disk)) = (self.rotation.writeback_bytes.as_ref(), self.disk.as_mut()) {
+        self.disk_synced_gen = rotation.writeback_gen;
+        if let (Some(synced), Some(disk)) = (rotation.writeback_bytes.as_ref(), self.disk.as_mut()) {
             disk.bytes.clone_from(synced);
             self.disk_write_unreported = true;
         }
@@ -1704,7 +1916,7 @@ impl Drive1541 {
         let disk = self.disk.as_ref()?;
         let bytes = match &self.board_1581 {
             Some(b) => b.image_as_written().unwrap_or_else(|| disk.bytes.clone()),
-            None => self.rotation.writeback_image().unwrap_or_else(|| disk.bytes.clone()),
+            None => self.rotation().writeback_image().unwrap_or_else(|| disk.bytes.clone()),
         };
         Some(DiskImage {
             kind: disk.kind.clone(),
@@ -1783,7 +1995,7 @@ impl Drive1541 {
             unit_jumpers: self.unit_jumpers,
             atn_stop_origin: self.atn_stop_origin,
             atn_stop_latest: self.atn_stop_latest,
-            board_type: board_name(self.board_type()).parse().unwrap_or(1541),
+            board_type: self.board().name().parse().unwrap_or(1541),
         }
     }
 
@@ -1797,9 +2009,9 @@ impl Drive1541 {
         }
         // Spec 872 §6 — a position whose type changes on restore gets its power-on for
         // the ROM (the path 871 built for B).
-        let t = if p.board_type == 1581 { crate::iec::DriveType::Drive1581 } else { crate::iec::DriveType::Drive1541 };
-        if t != self.board_type() {
-            self.force_board_type(t);
+        let t = Board::from_name(&p.board_type.to_string()).unwrap_or(Board::B1541);
+        if t != self.board() {
+            self.force_board(t);
             self.latch_rom();
         }
         self.powered = p.powered;
@@ -1807,6 +2019,9 @@ impl Drive1541 {
         if let Some(b) = self.board_1581.as_mut() {
             b.set_number((p.unit - 8) as usize);
             b.resync_iec_output();
+        }
+        if let Some(b) = self.board_1571.as_mut() {
+            b.set_number((p.unit - 8) as usize);
         }
         self.stopped = p.stopped;
         self.reset_line_connected = p.reset_line_connected;
@@ -1910,6 +2125,9 @@ impl Drive1541 {
         if let Some(b) = &self.board_1581 {
             return b.ram()[(addr & 0x1fff) as usize];
         }
+        if let Some(b) = &self.board_1571 {
+            return b.ram()[(addr & 0x07FF) as usize];
+        }
         self.ram[(addr & 0x07FF) as usize]
     }
 
@@ -1924,6 +2142,9 @@ impl Drive1541 {
         if let Some(b) = &self.board_1581 {
             return b.led_on();
         }
+        if let Some(b) = &self.board_1571 {
+            return b.led_on();
+        }
         let prb = self.via2.via[crate::viacore::VIA_PRB];
         let ddrb = self.via2.via[crate::viacore::VIA_DDRB];
         (prb & ddrb & 0x08) != 0
@@ -1936,6 +2157,9 @@ impl Drive1541 {
     /// byte_ready/IFR or dispatches a timer alarm. Read-inspect only.
     pub fn drive_peek(&self, addr: u16) -> u8 {
         if let Some(b) = &self.board_1581 {
+            return b.peek(addr);
+        }
+        if let Some(b) = &self.board_1571 {
             return b.peek(addr);
         }
         // via1d1541.c:345 — driveid = (number << 5) & 0x60, the device-ID jumpers.
@@ -2006,6 +2230,10 @@ impl Drive1541 {
             b.ram_mut()[(addr & 0x1fff) as usize] = val;
             return;
         }
+        if let Some(b) = self.board_1571.as_mut() {
+            b.ram_mut()[(addr & 0x07FF) as usize] = val;
+            return;
+        }
         self.ram[(addr & 0x07FF) as usize] = val;
     }
 
@@ -2019,6 +2247,9 @@ impl Drive1541 {
     /// Returns `(pc, a, x, y, sp, p, drive_clk)` on change, `None` if unchanged.
     pub fn sample_pc_change(&mut self) -> Option<(u16, u8, u8, u8, u8, u8, u64)> {
         if let Some(b) = self.board_1581.as_mut() {
+            return b.sample_pc_change();
+        }
+        if let Some(b) = self.board_1571.as_mut() {
             return b.sample_pc_change();
         }
         let pc = self.core.reg_pc;
@@ -2055,9 +2286,9 @@ pub struct DrivePart {
     pub atn_stop_origin: Option<u8>,
     #[serde(default)]
     pub atn_stop_latest: u8,
-    /// Spec 872 §6 — the board in the position: 1541 or 1581. Absent (a checkpoint from
-    /// before 872) is a 1541, and a 1541 is not written, so a checkpoint of a machine
-    /// without a 1581 is the tree it was.
+    /// Spec 872 §6 / Spec 924 — the board in the position: 1541, 1570, 1571 or 1581. Absent (a
+    /// checkpoint from before 872) is a 1541, and a 1541 is not written, so a checkpoint of a
+    /// machine without a 1581 is the tree it was.
     #[serde(default = "board_type_1541", skip_serializing_if = "is_board_1541")]
     pub board_type: u16,
 }
@@ -2288,6 +2519,26 @@ mod tests {
         for b in boards {
             assert_eq!(Board::from_name(b.name()), Some(b));
         }
+    }
+
+    /// Spec 924 — a restored `drivePart` puts the board back: the position becomes a 1570 or a
+    /// 1571, takes the DOS it was given for it at the power-on a restore stands for, and a
+    /// part without the node (a 1541) turns it back.
+    #[test]
+    fn restore_part_builds_the_board_the_part_names() {
+        let mut d = Drive1541::new();
+        d.set_rom_1571(&vec![0xeau8; 0x8000], false).unwrap();
+        d.set_rom_1571(&vec![0xa9u8; 0x8000], true).unwrap();
+        for (n, b) in [(1571u16, Board::B1571), (1570, Board::B1570), (1581, Board::B1581), (1541, Board::B1541)] {
+            let p = DrivePart { board_type: n, ..DrivePart::default() };
+            d.restore_part(&p).unwrap();
+            assert_eq!(d.board(), b, "board_type {n}");
+            assert_eq!(d.part().board_type, n);
+        }
+        d.restore_part(&DrivePart { board_type: 1571, ..DrivePart::default() }).unwrap();
+        assert_eq!(d.board_1571().unwrap().rom()[0], 0xea, "the 1571's DOS, not the 1570's");
+        d.restore_part(&DrivePart { board_type: 1570, ..DrivePart::default() }).unwrap();
+        assert_eq!(d.board_1571().unwrap().rom()[0], 0xa9);
     }
 
     /// The refusal names the board and where the medium belongs.

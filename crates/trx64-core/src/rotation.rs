@@ -143,6 +143,12 @@ pub struct Rotation {
     pub gcr_head_offset: u32,
     /// drivetypes.ts:504 — current_half_track (2..=84). Power-on 36 (T18).
     pub current_half_track: u32,
+/// Spec 924 — `GCR_track_start_ptr` after a WD seek pulse (fdd.c:708): that assignment moves
+/// `current_half_track` and nothing else, so the data the engine reads stays the track of the
+/// last `drive_set_half_track`. TRX64 resolves the track on demand from `current_half_track`;
+/// this holds the slot the pointer still points at, `None` whenever the two agree (always, on
+/// a 1541). Cleared by [`Rotation::set_half_track_side`].
+stale_slot: Option<usize>,
     /// drivetypes.ts:511 — side.
     pub side: i32,
     /// Spec 924 — `drive->image->type == DISK_IMAGE_TYPE_G71`: side 1 of the GCR slot
@@ -348,6 +354,7 @@ impl Rotation {
             // drive_t — drive.ts:1819-1833 init subset.
             gcr_head_offset: 0,
             current_half_track: 36,
+            stale_slot: None,
             side: 0,
             image_g71: false,
             gcr_current_track_size: 0,
@@ -564,6 +571,9 @@ impl Rotation {
     /// side 0 — every 1541 — it is `current_half_track - 2`, as it always was.
     #[inline]
     pub fn track_idx(&self) -> usize {
+        if let Some(slot) = self.stale_slot {
+            return slot;
+        }
         (self.current_half_track as usize)
             .wrapping_sub(2)
             .wrapping_add(self.side as usize * self.side_stride())
@@ -1290,6 +1300,7 @@ impl Rotation {
     /// both 84), store the side, select `gcr.tracks[num - 2 + side * tmp]`, rescale the head
     /// offset by the new track size, update the active track size.
     pub fn set_half_track_side(&mut self, mut num: u32, side: i32) {
+        self.stale_slot = None;
         // drive.ts:1161-1171.
         if num > DRIVE_HALFTRACKS_1541_U32 {
             num = DRIVE_HALFTRACKS_1541_U32;
@@ -1323,6 +1334,17 @@ impl Rotation {
                 self.gcr_head_offset = 0;
             }
         }
+    }
+
+    /// fdd.c:708 `drv->drive->current_half_track = (drv->track + 1) * 2`: the WD's seek pulse
+    /// assigns the half-track and nothing else — no `drive_set_half_track`, so the track the
+    /// engine reads (`GCR_track_start_ptr`, its size, the head offset) stays what the last
+    /// `drive_set_half_track` chose until the next one (a VIA2 step, a side select, an attach).
+    pub fn assign_half_track_raw(&mut self, half_track: u32) {
+        if self.stale_slot.is_none() {
+            self.stale_slot = Some(self.track_idx());
+        }
+        self.current_half_track = half_track;
     }
 
     /// PORT OF: drive.ts:1231-1242 (drive.c:739-747 drive_move_head). Step the
@@ -1387,7 +1409,7 @@ impl Rotation {
     fn fold_dirty_track(&self, bytes: &mut Vec<u8>, half_track: usize) -> bool {
         match (self.image.as_ref(), self.writeback_kind) {
             (Some(image), Some(kind)) => {
-                image.write_half_track(kind, bytes, half_track, self.read_only != 0);
+                image.write_half_track_on_side(kind, bytes, half_track, self.read_only != 0, self.side);
                 true
             }
             _ => false,
@@ -2092,5 +2114,38 @@ mod tests {
         r.drive_gcr_data_writeback();
         // Read-only → write_dxx_half_track returned -1, bytes unchanged.
         assert_eq!(r.writeback_bytes.as_ref().unwrap(), &d64, "read-only image untouched");
+    }
+
+    /// Spec 924 open point 1 — fdd.c:708: a WD seek pulse moves `current_half_track` and nothing
+    /// else, so the engine keeps reading the track of the last `drive_set_half_track`, and its
+    /// size and head offset stay too, until the next `set_half_track` (a VIA2 step, a side select,
+    /// an attach) brings the pointer to where the number already is.
+    #[test]
+    fn a_wd_seek_pulse_leaves_the_track_pointer_where_it_was() {
+        let d64 = synthetic_d64();
+        let mut r = Rotation::new();
+        r.attach_with_writeback(GcrImage::from_d64(&d64), 0, Some((d64.clone(), WritebackKind::D64, false)));
+        r.set_half_track(36);
+        let idx = r.track_idx();
+        assert_eq!(idx, 34);
+        let size = r.gcr_current_track_size;
+        r.assign_half_track_raw(40);
+        assert_eq!(r.current_half_track, 40, "the number moved: PA0 and the write-back see it");
+        assert_eq!(r.track_idx(), idx, "the data under the head did not");
+        assert_eq!(r.gcr_current_track_size, size);
+        r.assign_half_track_raw(44);
+        assert_eq!(r.track_idx(), idx, "a second pulse keeps the first pointer");
+        // A write lands in the old track's data, and is recorded against the new number.
+        r.write_next_bit(1);
+        assert!(r.has_dirty_track());
+        assert_eq!(r.dirty_half_track, 44);
+        r.set_half_track(44);
+        assert_eq!(r.track_idx(), 42, "the next drive_set_half_track resolves it");
+        assert_ne!(r.gcr_current_track_size, 0);
+        // The 1541 never gets a stale slot: its number and its pointer always agree.
+        let mut q = Rotation::new();
+        q.attach_with_writeback(GcrImage::from_d64(&d64), 0, Some((d64.clone(), WritebackKind::D64, false)));
+        q.move_head(2);
+        assert_eq!(q.track_idx(), q.current_half_track as usize - 2);
     }
 }

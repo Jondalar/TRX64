@@ -65,9 +65,9 @@ pub struct Session {
     /// Spec 871 — position B's jumpers and power across a power cycle (`None`: B as a
     /// machine is built — off, jumpers at 9).
     pub drive_b_state: Option<(u8, bool)>,
-    /// Spec 872 — the board in positions A and B across a power cycle (`None`: both as a
+    /// Spec 872 / 924 — the board (1541, 1570, 1571 or 1581) in positions A and B across a power cycle (`None`: both as a
     /// machine is built, 1541s).
-    pub drive_types: Option<[trx64_core::iec::DriveType; 2]>,
+    pub drive_types: Option<[trx64_core::drive::Board; 2]>,
     /// Spec 873/874 — the IEC devices across a power cycle (folders, a host's own): a
     /// device on the bus has its own power, like drive B, and a C64 power cut does not
     /// unplug it.
@@ -228,6 +228,8 @@ impl Session {
     pub fn boot(&mut self, rom_dir: &std::path::Path) -> Result<(), trx64_core::RomError> {
         self.machine.boot_from_dir(rom_dir)?;
         self.machine.find_1581_dos(&self.rom_dirs);
+        self.machine.find_1571_dos(&self.rom_dirs);
+        self.machine.find_1570_dos(&self.rom_dirs);
         self.powered = true;
         Ok(())
     }
@@ -248,6 +250,8 @@ impl Session {
         let mut machine = Machine::new_with_model(self.model);
         machine.boot_from_dir(rom_dir)?;
         machine.find_1581_dos(&self.rom_dirs);
+        machine.find_1571_dos(&self.rom_dirs);
+        machine.find_1570_dos(&self.rom_dirs);
         // Re-insert the registered cartridge: transplant the live mapper +
         // image (flash preserved), then cold-reset so the machine re-vectors
         // $FFFC THROUGH the cart (boots INTO it, like a real insert + power-on).
@@ -263,18 +267,21 @@ impl Session {
             machine.cartridge_image = Some(cart.image);
             machine.cold_reset();
         }
-        // Spec 872 — each position keeps its board across the C64's power cycle: a 1581
-        // is a device of its own. The type is chosen with the drive off, so position A,
-        // which comes up on with the machine, goes off, changes and comes back on — its
-        // power-on — after its disk is back in.
+        // Spec 872 / 924 — each position keeps its board across the C64's power cycle: a 1581,
+        // a 1570 or a 1571 is a device of its own. The type is chosen with the drive off, so
+        // position A, which comes up on with the machine, goes off, changes and comes back on —
+        // its power-on — after its disk is back in.
         let types = self.drive_types.take();
-        let a_1581 = matches!(types, Some([trx64_core::iec::DriveType::Drive1581, _]));
-        if a_1581 {
+        let a_board = match types {
+            Some([a, _]) if a != trx64_core::drive::Board::B1541 => Some(a),
+            _ => None,
+        };
+        if let Some(a) = a_board {
             let _ = machine.set_drive_power(trx64_core::drive::DrivePosition::A, false);
-            let _ = machine.set_drive_type(trx64_core::drive::DrivePosition::A, trx64_core::iec::DriveType::Drive1581);
+            let _ = machine.set_drive_board(trx64_core::drive::DrivePosition::A, a);
         }
         if let Some([_, b]) = types {
-            let _ = machine.set_drive_type(trx64_core::drive::DrivePosition::B, b);
+            let _ = machine.set_drive_board(trx64_core::drive::DrivePosition::B, b);
         }
         // Spec 875 §7 — the controllers go back into their boards while the positions
         // are off (A was switched off above for its type; B is off as it is built),
@@ -294,7 +301,7 @@ impl Session {
         if let Some(disk) = self.inserted_disk.take() {
             machine.drive8.attach_disk_with_unreported_write(disk, unreported_a);
         }
-        if a_1581 {
+        if a_board.is_some() {
             let _ = machine.set_drive_power(trx64_core::drive::DrivePosition::A, true);
         }
         // Spec 871 — drive position B is a device of its own: a C64 power cycle does
@@ -349,7 +356,7 @@ impl Session {
         self.inserted_disk_b = self.machine.drive_b.disk.take();
         self.inserted_disk_unreported = [unreported_a, unreported_b];
         self.drive_b_state = Some((self.machine.drive_b.unit_jumpers(), self.machine.drive_b.powered()));
-        self.drive_types = Some([self.machine.drive8.board_type(), self.machine.drive_b.board_type()]);
+        self.drive_types = Some([self.machine.drive8.board(), self.machine.drive_b.board()]);
         self.iec_devices_held = self.machine.take_iec_devices();
         self.fdc_held = self.machine.take_fdc_controllers();
         self.machine = Machine::new_with_model(self.model);

@@ -3174,6 +3174,11 @@ impl Machine {
     /// Put the IEC core's device map in step with both drive positions. A compare
     /// when nothing changed, which on the stock machine is always.
     pub fn sync_drive_slots(&mut self) {
+        // Spec 924 S1 — the drive that answers at unit 8 is a 1571 (not a 1570): what a D64 going
+        // into a 1571 asks for its unformatted second side.
+        let u8_1571 = [&self.drive8, &self.drive_b].iter().any(|d| d.unit() == 8 && d.board() == crate::drive::Board::B1571);
+        self.drive8.unit8_is_1571 = u8_1571;
+        self.drive_b.unit8_is_1571 = u8_1571;
         let (a, b) = crate::drive::pair_bus_slots(&self.drive8, &self.drive_b);
         crate::drive::pair_slot_types(&self.drive8, &self.drive_b, a, b, &mut self.iec);
         self.iec.sync_drive_slots(a, b, self.cia2_pa_out);
@@ -3521,37 +3526,48 @@ impl Machine {
         self.drive_mut(pos).set_unit(unit)
     }
 
-    /// Spec 872 §5 — choose the board in position `pos`: a 1541 or a 1581. Refused while
-    /// that position is powered, naming it: the type is chosen at power-on. Off, the new
-    /// board is built fresh — RAM zero and its own ROM (the one [`Drive1541::set_rom_1581`]
-    /// or `boot_from_dir` gave the position), in force at its power-on. A mounted medium
-    /// that does not fit the new board is written back and ejected, and returned: the
-    /// caller persists it. There is no automatic type switch on mount.
+    /// Spec 872 §5 — choose the board in position `pos` by its IEC class: a 1541 or a 1581.
+    /// [`Self::set_drive_board`] names the board itself (1570, 1571 too).
     pub fn set_drive_type(
         &mut self,
         pos: crate::drive::DrivePosition,
         t: crate::iec::DriveType,
     ) -> Result<Option<crate::drive::DiskImage>, String> {
         if !matches!(t, crate::iec::DriveType::Drive1541 | crate::iec::DriveType::Drive1581) {
-            return Err(format!("drive type {t:?} is not a board a position can hold (1541 or 1581)"));
+            return Err(format!("drive type {t:?} is not a board a position can hold (1541, 1570, 1571 or 1581)"));
         }
+        let b = if t == crate::iec::DriveType::Drive1581 { crate::drive::Board::B1581 } else { crate::drive::Board::B1541 };
+        self.set_drive_board(pos, b)
+    }
+
+    /// Spec 872 §5 / Spec 924 — choose the board in position `pos`: a 1541, 1570, 1571 or 1581.
+    /// Refused while that position is powered, naming it: the type is chosen at power-on. Off, the
+    /// new board is built fresh — RAM zero and its own ROM (the one [`Drive1541::set_rom_1581`],
+    /// [`Drive1541::set_rom_1571`] or `boot_from_dir` gave the position), in force at its
+    /// power-on. A mounted medium that does not fit the new board is written back and ejected, and
+    /// returned: the caller persists it. There is no automatic type switch on mount.
+    pub fn set_drive_board(
+        &mut self,
+        pos: crate::drive::DrivePosition,
+        b: crate::drive::Board,
+    ) -> Result<Option<crate::drive::DiskImage>, String> {
         if self.drive(pos).powered() {
             return Err(format!(
                 "drive position {} is powered; switch it off before changing its type to {}",
                 pos.name(),
-                crate::drive::board_name(t)
+                b.name()
             ));
         }
-        if t != self.drive(pos).board_type() {
+        if b != self.drive(pos).board() {
             if let Some(name) = self.drive(pos).host_fdc_name() {
                 return Err(format!(
                     "drive position {} has {name}; remove it before changing the type to {}",
                     pos.name(),
-                    crate::drive::board_name(t)
+                    b.name()
                 ));
             }
         }
-        let ejected = self.drive_mut(pos).set_board_type(t)?;
+        let ejected = self.drive_mut(pos).set_board(b)?;
         self.sync_drive_slots();
         Ok(ejected)
     }
@@ -3673,6 +3689,62 @@ impl Machine {
         self.drive8.has_rom_1581() && self.drive_b.has_rom_1581()
     }
 
+    /// Spec 924 — [`Self::find_1581_dos`] for the 1571 DOS (`dos1571-310654-05.bin`): each
+    /// position without it takes the first one found in `dirs`. Returns whether both have it.
+    pub fn find_1571_dos(&mut self, dirs: &[std::path::PathBuf]) -> bool {
+        self.find_1571_family_dos(dirs, false)
+    }
+
+    /// Spec 924 — the same for the 1570 DOS (`dos1570-315090-01.bin`).
+    pub fn find_1570_dos(&mut self, dirs: &[std::path::PathBuf]) -> bool {
+        self.find_1571_family_dos(dirs, true)
+    }
+
+    fn find_1571_family_dos(&mut self, dirs: &[std::path::PathBuf], is_1570: bool) -> bool {
+        for d in dirs {
+            if !self.rom_1581_searched.contains(d) {
+                self.rom_1581_searched.push(d.clone());
+            }
+        }
+        for pos in [crate::drive::DrivePosition::A, crate::drive::DrivePosition::B] {
+            if self.drive(pos).has_rom_1571(is_1570) {
+                continue;
+            }
+            for d in dirs {
+                if self.drive_mut(pos).load_rom_1571(d, is_1570).is_ok() {
+                    break;
+                }
+            }
+        }
+        self.drive8.has_rom_1571(is_1570) && self.drive_b.has_rom_1571(is_1570)
+    }
+
+    /// Spec 924 — why position `pos` cannot be a 1570 or 1571 (`is_1570`): no DOS for it was
+    /// found. Names the file and every directory searched. `None` when it has one.
+    pub fn no_1571_dos(&self, pos: crate::drive::DrivePosition, is_1570: bool) -> Option<String> {
+        if self.drive(pos).has_rom_1571(is_1570) {
+            return None;
+        }
+        let (name, file) = if is_1570 { ("1570", crate::drive::DOS1570_FILE) } else { ("1571", crate::drive::DOS1571_FILE) };
+        let dirs = if self.rom_1581_searched.is_empty() {
+            "no directory (none was searched)".to_string()
+        } else {
+            self.rom_1581_searched.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
+        };
+        Some(format!("no {name} DOS ({file}) in {dirs}"))
+    }
+
+    /// Why position `pos` cannot be a `board`: the DOS that board needs is missing, or `None`.
+    /// A 1541 carries its own (the stock drive); the daemon's refusals ask this for every board.
+    pub fn no_dos_for(&self, pos: crate::drive::DrivePosition, board: crate::drive::Board) -> Option<String> {
+        match board {
+            crate::drive::Board::B1541 => None,
+            crate::drive::Board::B1581 => self.no_1581_dos(pos),
+            crate::drive::Board::B1570 => self.no_1571_dos(pos, true),
+            crate::drive::Board::B1571 => self.no_1571_dos(pos, false),
+        }
+    }
+
     /// Why position `pos` cannot be a 1581: no 1581 DOS was found for it. Names the file
     /// and every directory searched. `None` when it has one.
     pub fn no_1581_dos(&self, pos: crate::drive::DrivePosition) -> Option<String> {
@@ -3719,6 +3791,11 @@ impl Machine {
         // bundled; non-fatal like the 1541's). A position holds it for a 1581 board.
         let _ = self.drive8.load_rom_1581(rom_dir);
         let _ = self.drive_b.load_rom_1581(rom_dir);
+        // Spec 924 — the 1571 and 1570 DOS likewise, each for the board that needs it.
+        for is_1570 in [false, true] {
+            let _ = self.drive8.load_rom_1571(rom_dir, is_1570);
+            let _ = self.drive_b.load_rom_1571(rom_dir, is_1570);
+        }
         self.rom_1581_searched = vec![rom_dir.to_path_buf()];
         // The machine's power-on is the drive's power-on too: the ROM comes into force.
         self.drive8.power_on_reset();
@@ -3851,7 +3928,7 @@ impl Machine {
             self.block_reads.clear();
             self.block_read_key = None;
             self.block_read_open = None;
-            self.sector_entry_read_count = self.drive8.rotation.gcr_read_count;
+            self.sector_entry_read_count = self.drive8.rotation().gcr_read_count;
         } else if !on && self.head_trace_armed {
             self.flush_block_read();
         }
@@ -3882,15 +3959,23 @@ impl Machine {
         std::mem::take(&mut self.block_reads)
     }
 
+    /// The head's physical half-track for the read-set records: `ht` on the 1541's one side, and
+    /// on the second side of a 1570/1571 `ht + 70` — physical track `35 + ht/2`, where a D71
+    /// puts it (Spec 924).
+    fn head_half_track_u8(&self) -> u8 {
+        let r = self.drive8.rotation();
+        (r.current_half_track + 70 * r.side as u32) as u8
+    }
+
     /// Spec 907 — one sampled drive step of the read-set lane.
     fn sample_block_read(&mut self, drv_clk: u64) {
-        let ht = self.drive8.rotation.current_half_track as u8;
-        let region = self.drive8.rotation.block_region_at_head();
+        let ht = self.head_half_track_u8();
+        let region = self.drive8.rotation_mut().block_region_at_head();
         let (sec, in_data) = match region {
             Some((s, d)) => (s, d),
             None => (0xff, true),
         };
-        let now = self.drive8.rotation.gcr_read_count;
+        let now = self.drive8.rotation().gcr_read_count;
         let delta = now.wrapping_sub(self.sector_entry_read_count).min(0xffff) as u16;
         self.sector_entry_read_count = now;
         if self.block_read_key != Some((ht, sec)) {
@@ -4277,8 +4362,8 @@ impl Machine {
                 // SOURCE ground truth). Pushed only when the sector under the head
                 // changes; never runs with the always-on ring.
                 if self.head_trace_armed {
-                    let ht = self.drive8.rotation.current_half_track as u8;
-                    let s = self.drive8.rotation.sector_under_head_cached();
+                    let ht = self.head_half_track_u8();
+                    let s = self.drive8.rotation_mut().sector_under_head_cached();
                     let sec = if s < 0 { 0xff } else { s as u8 };
                     if self.head_trace_last != Some((ht, sec)) {
                         self.head_trace.push((drv_clk, ht, sec));
