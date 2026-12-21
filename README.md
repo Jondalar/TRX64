@@ -1,6 +1,6 @@
 # TRX64
 
-A headless, cycle-accurate Commodore 64 + 1541 / 1581 runtime in Rust.
+A headless, cycle-accurate Commodore 64 + 1541 / 1570 / 1571 / 1581 runtime in Rust.
 
 **A daemon + API, N front ends.** Headless, API-first: every capability is a
 JSON-RPC method, so a script or an LLM agent drives it as completely as a person does. One
@@ -65,13 +65,15 @@ Nothing that worked stops working in a patch.
   and a snapshot round trip. The EasyFlash 3 has its eight slots, its mode register and its
   three buttons (`cart button menu|reset|special`). The Action Replay freezes a running program
   and returns to it (`cart button freeze`).
-- **Disks** — `.d64` / `.g64`, 35 to 42 tracks, in a 1541; `.d81`, 80 to 83 tracks, in a 1581.
-  Two drive positions, each a 1541 or a 1581, chosen with the drive switched off. Drive-side
+- **Disks** — `.d64` / `.g64`, 35 to 42 tracks, in a 1541, 1570 or 1571; `.d71` / `.g71`, both
+  sides, in a 1571 (a 1570 is single-sided and refuses them); `.d81`, 80 to 83 tracks, in a 1581.
+  Two drive positions, each a 1541, 1570, 1571 or 1581, chosen with the drive switched off. Drive-side
   writes reach the host file. Ejecting a disk from a 1541 darkens its write-protect sensor
   first, so the DOS sees the disk change as it does on the drive. The 1581 DOS
   (`dos1581-318045-02.bin`, or `1581.bin` / `1581.rom`) is not included; it is looked up in every ROM
   directory, not only the one the KERNAL came from, and a drive cannot become a 1581 without it
-  (the refusal names the file and the directories searched).
+  (the refusal names the file and the directories searched). The 1571 and 1570 DOS
+  (`dos1571-310654-05.bin`, `dos1570-315090-01.bin`) are looked up and refused the same way.
 - **A folder on the bus** — a host directory as an IEC device at unit 8-11, beside the
   1541s, on the real serial lines (`device/folder_attach`). The stock KERNAL loads, saves
   and lists through it; memory commands are refused, so a program that still uploads
@@ -144,7 +146,7 @@ Superset based on VICE. Full reference: **[MONITOR.md](MONITOR.md)**;
 | **Time** | `mark <name>` · `goto <name>` · `frame ±N` · `play back\|fwd` · `cadence` · `window <s>` |
 | **State** | `dump`/`undump` `.c64re` · `ringdump`/`ringload` · `trace on\|off` |
 | **Analysis** | `map` memory map · `taint` · `swimlane` · `diff <a> <b>` |
-| **Drive** | `device drive8` then `r`/`m`/`d` — the drive's own 6502, 1541 or 1581 · `iec` every device on the bus · `folder [unit]` a folder device |
+| **Drive** | `device drive8` then `r`/`m`/`d` — the drive's own 6502, 1541, 1570, 1571 or 1581 · `iec` every device on the bus · `folder [unit]` a folder device |
 | **Expansion** | `reu` / `georam` the device decoded · `uci` the command interface · `turbo` the machine |
 
 ---
@@ -206,7 +208,7 @@ cartridge's cold start stops it there. There is no second kind of daemon: a sand
 daemon, started for a purpose.
 
 For embedding in the Apple universe, `trx64-ffi` exposes a typed uniffi library (Swift bindings):
-both drive positions, 1541 or 1581, D81 media and folder devices included —
+both drive positions, 1541, 1570, 1571 or 1581, D71 and D81 media and folder devices included —
 [`crates/trx64-ffi/API.md`](crates/trx64-ffi/API.md).
 
 `runtime/swap_disk_and_continue` changes a disk the way a person does: eject, wait, insert,
@@ -215,7 +217,7 @@ wait, press the key the program asks for, and report whether the screen moved on
 **Embedding in Rust.** `trx64-core` is a library: build a `Machine`, feed it ROMs, run it. Beyond
 media and input it has these places where a host plugs in its own hardware:
 
-- **Drives** — two positions on the bus, each a 1541 or a 1581 (`set_drive_type`, only while
+- **Drives** — two positions on the bus, each a 1541, 1570, 1571 or 1581 (`set_drive_type`, only while
   that drive is off), with their own power, reset and unit 8-11. `attach_folder` puts a host
   directory on the bus as a device of its own.
 - **`IecDevice`** — your own line-level device on the serial bus (`attach_iec_device`, slots

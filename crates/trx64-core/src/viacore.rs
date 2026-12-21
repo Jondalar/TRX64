@@ -2393,6 +2393,52 @@ pub struct Via1dBackend<'a> {
     pub iecbus: &'a mut IecbusT,
     /// `ctx.context.cpu.int_status` — set_int target (interrupt_set_irq mirror).
     pub irq: &'a mut Via1Irq,
+    /// Spec 924 — what the 1570/1571 branches of via1d1541.c reach beyond the VIA: the
+    /// unit's `drives[0]` (rotation, head, side), its `clock_frequency` and the fast-serial
+    /// direction. `None` on a 1541 and a 1581 (`dc->type` is neither 1570 nor 1571): every
+    /// hook below then takes the 1541's branch, unchanged.
+    pub board: Option<Board1571Link<'a>>,
+}
+
+/// The unit's parts the 1570/1571 branches of via1d1541.c touch, borrowed from the board
+/// for one access (`via1p->drive`, `dc->clock_frequency`, `fast_drive_direction[number]`).
+pub struct Board1571Link<'a> {
+    /// `via1p->drive` — the GCR mechanism.
+    pub rotation: &'a mut Rotation,
+    /// `dc->clock_frequency` — 1 or 2, written only by `drivesync_set_1571`.
+    pub clock_frequency: &'a mut u32,
+    /// `fast_drive_direction[number]` (c64fastiec.c:43), 1 = the drive drives the serial line.
+    pub fast_dir: &'a mut bool,
+    pub fast_log: &'a mut crate::drive1581::FastSerialLog,
+}
+
+impl Board1571Link<'_> {
+    /// drivesync.c:64-76 `drivesync_set_1571`: the platter is caught up at the OLD rate, the
+    /// read/write circuit is re-initialised for the new one (`rotation_init`), then
+    /// `clock_frequency` follows. (The `if (rom_loaded)` guard is always true for a drive that
+    /// runs; `drivesync_factor` takes effect at the next slice, which reads `clock_frequency`.)
+    fn drivesync_set_1571(&mut self, clk: u64, new_sync: bool) {
+        self.rotation.rotate_disk(clk);
+        self.rotation.init(new_sync as usize);
+        *self.clock_frequency = if new_sync { 2 } else { 1 };
+    }
+
+    /// glue1571.c:34-41 `glue1571_side_set`: rotate, write the track back, move to the same
+    /// half-track on the other side — in that order.
+    fn glue1571_side_set(&mut self, clk: u64, side: i32) {
+        self.rotation.rotate_disk(clk);
+        self.rotation.drive_gcr_data_writeback();
+        let ht = self.rotation.current_half_track;
+        self.rotation.set_half_track_side(ht, side);
+    }
+
+    /// c64fastiec.c:112-118 `iec_fast_drive_direction`.
+    fn iec_fast_drive_direction(&mut self, clk: u64, direction: bool) {
+        if direction != *self.fast_dir {
+            self.fast_log.pb5_changes.push((clk, direction));
+        }
+        *self.fast_dir = direction;
+    }
 }
 
 impl<'a> ViaBackend for Via1dBackend<'a> {
@@ -2423,13 +2469,36 @@ impl<'a> ViaBackend for Via1dBackend<'a> {
 
     // PORT OF: via1d1541.ts:482-530 (store_pra — static).
     // The 1541 (default) branch has NO parallel cable installed, so store_pra
-    // takes the `DRIVE_PC_*` switch's empty default and is a no-op. The 1570/1571
-    // and parallel-cable branches are out of scope per Spec 612 §10 (the
-    // single-1541 LOAD path never enters them); modelling them would require a
-    // parallel-cable port. Kept as a no-op matching the reached behaviour.
-    fn store_pra(&mut self, _ctx: &mut ViaContext, _byte: u8, _oldpa: u8, _addr: usize) {
-        // dc.type == DRIVE_TYPE_1541, dc.parallel_cable == DRIVE_PC_NONE → default
-        // case → no action. (1571/parallel branches: §10 out of scope, unreached.)
+    // takes the `DRIVE_PC_*` switch's empty default and is a no-op. The parallel-cable
+    // branches are not in TRX64 (they would need a parallel-cable port); the 1570/1571
+    // branch (Spec 924) is the one below, taken when the board hands a link.
+    fn store_pra(&mut self, ctx: &mut ViaContext, byte: u8, oldpa: u8, _addr: usize) {
+        // A 1541 or 1581 (no link), dc.parallel_cable == DRIVE_PC_NONE → default case → no
+        // action.
+        // via1d1541.c:141-165 — the 1570/1571 branch, on change only: PA5 the 2 MHz
+        // switch, PA2 the side, PA1 the fast-serial direction.
+        if let Some(b) = self.board.as_mut() {
+            let clk = ctx.clk;
+            if (oldpa ^ byte) & 0x20 != 0 {
+                b.drivesync_set_1571(clk, byte & 0x20 != 0);
+            }
+            if (oldpa ^ byte) & 0x04 != 0 {
+                b.glue1571_side_set(clk, ((byte >> 2) & 1) as i32);
+            }
+            if (oldpa ^ byte) & 0x02 != 0 {
+                b.iec_fast_drive_direction(clk, byte & 2 != 0);
+            }
+        }
+    }
+
+    // PORT OF: via1d1541.c:112-139 undump_pra — the 1570/1571 branch: a restore puts the
+    // 2 MHz switch and the side back from the PA output byte.
+    fn undump_pra(&mut self, ctx: &mut ViaContext, byte: u8) {
+        if let Some(b) = self.board.as_mut() {
+            let clk = ctx.clk;
+            b.drivesync_set_1571(clk, byte & 0x20 != 0);
+            b.glue1571_side_set(clk, ((byte >> 2) & 1) as i32);
+        }
     }
 
     // PORT OF: via1d1541.ts:579-627 (store_prb — static).
@@ -2508,6 +2577,14 @@ impl<'a> ViaBackend for Via1dBackend<'a> {
 
     // PORT OF: via1d1541.ts:687-735 (read_pra — static).
     fn read_pra(&mut self, ctx: &ViaContext, _addr: usize) -> Option<u8> {
+        // via1d1541.c:290-306 — a 1570/1571: PA0 is the track-0 sensor (0 at half-track
+        // 2), PA7 is byte-ready (0 while the level is set), PA1-PA6 read 0 as inputs.
+        if let Some(b) = self.board.as_mut() {
+            b.rotation.rotate_disk(ctx.clk);
+            let tmp = (if b.rotation.byte_ready_level != 0 { 0 } else { 0x80 })
+                | (if b.rotation.current_half_track == 2 { 0 } else { 1 });
+            return Some((tmp & !ctx.via[VIA_DDRA]) | (ctx.via[VIA_PRA] & ctx.via[VIA_DDRA]));
+        }
         // dc.type == DRIVE_TYPE_1541 (not 1570/1571/1571CR) → skip the rotation
         // branch. dc.parallel_cable == DRIVE_PC_NONE → switch default:
         // VICE:727-729 — (PRA & DDRA) | (0xff & ~DDRA).

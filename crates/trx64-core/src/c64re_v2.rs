@@ -244,10 +244,16 @@ fn not_on_board(cp: &Value) -> Vec<String> {
     if cp.get("driveB").is_some_and(|d| !d.is_null()) {
         v.push("drive B".to_string());
     }
-    let a1581 = num(cp.get("drivePart").unwrap_or(&Value::Null), &["boardType"]) == Some(1581);
-    let b1581 = num(cp.get("driveB").and_then(|d| d.get("drivePart")).unwrap_or(&Value::Null), &["boardType"]) == Some(1581);
-    if a1581 || b1581 {
-        v.push("1581".to_string());
+    // The board's own DRIVE section describes a 1541 only (`drive_section`); a 1570, 1571 or
+    // 1581 in either position is named as what the file leaves out (Spec 924 D13).
+    let boards = [
+        num(cp.get("drivePart").unwrap_or(&Value::Null), &["boardType"]),
+        num(cp.get("driveB").and_then(|d| d.get("drivePart")).unwrap_or(&Value::Null), &["boardType"]),
+    ];
+    for name in [1570i64, 1571, 1581] {
+        if boards.contains(&Some(name)) {
+            v.push(name.to_string());
+        }
     }
     if let Some(e) = cp.get("expansion").filter(|e| !e.is_null()) {
         let kind = e.get("kind").and_then(|k| k.as_str()).unwrap_or("expansion");

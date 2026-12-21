@@ -388,8 +388,11 @@ pub fn save_vice_vsf(m: &mut Machine) -> Vec<u8> {
 
     // 1541 drive (DRIVE8/9/10/11 + DRIVECPU0 + 1541VIA1D0 + VIA2D0). Our
     // `capture_drive1541` already emits these in VICE's module format (Spec 612).
-    // Spec 872 — the export stays a 1541 thing: a 1581 in position A is not written
-    // (its DRIVECPU layout is TRX64's, and nothing here was checked against VICE's).
+    // Spec 872 — a 1581 in position A is not written (its DRIVECPU layout is TRX64's, and
+    // nothing here was checked against VICE's). Spec 924 — a 1570 or 1571 is: its blob is
+    // DRIVE8 (type 1570/1571, the clock and the side), DRIVECPU0, 1541VIA1D0, CIA1571D0, VIA2D0
+    // in the order VICE writes them. Like the 1541's it carries no disk image (no GCRIMAGE0),
+    // so there is no slot count to cut at VICE's 140.
     if m.drive8.board_1581().is_none() {
         let drive_blob = crate::drive_snapshot::capture_drive1541(&mut m.drive8);
         append_drive_modules(&mut out, &drive_blob);

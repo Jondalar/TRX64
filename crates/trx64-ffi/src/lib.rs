@@ -490,17 +490,19 @@ impl Runtime {
         decode(v)
     }
 
-    /// Choose the board of the drive at `unit`: `"1541"` or `"1581"`. Refused while
-    /// it is powered. A medium that does not fit the new board is written back and
-    /// ejected (`ejected`). A 1581 powers on with `dos1581-318045-02.bin` (or
-    /// `1581.bin` / `1581.rom`) from the ROM directory the runtime was built with.
+    /// Choose the board of the drive at `unit`: `"1541"`, `"1570"`, `"1571"` or `"1581"`.
+    /// Refused while it is powered. A medium that does not fit the new board is written
+    /// back and ejected (`ejected`). A 1581 powers on with `dos1581-318045-02.bin` (or
+    /// `1581.bin` / `1581.rom`), a 1571 with `dos1571-310654-05.bin`, a 1570 with
+    /// `dos1570-315090-01.bin`, from the ROM directory the runtime was built with.
     pub fn set_drive_type(&self, unit: u8, drive_type: String) -> Result<DriveTypeResult, Trx64Error> {
         let v = self.rpc("session/drive_type", json!({ "unit": unit, "type": drive_type }))?;
         decode(v)
     }
 
-    /// Mount a disk into the drive at `unit` (8-11): a D64/G64 into a 1541, a D81 into
-    /// a 1581 (the format is read from the file). A `.crt` path inserts the cartridge,
+    /// Mount a disk into the drive at `unit` (8-11): a D64/G64 into a 1541, 1570 or 1571,
+    /// a D71/G71 into a 1571 (a 1570 refuses them), a D81 into a 1581 (the format is read
+    /// from the file). A `.crt` path inserts the cartridge,
     /// as [`Runtime::mount`] does.
     pub fn mount_at(&self, path: String, unit: u8) -> Result<MediaResult, Trx64Error> {
         let v = self.rpc("media/mount", json!({ "path": path, "unit": unit }))?;

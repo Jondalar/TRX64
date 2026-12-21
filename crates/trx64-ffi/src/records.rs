@@ -333,13 +333,14 @@ pub struct CartButtonResult {
 pub struct DriveDisk {
     /// The image's host file.
     pub path: String,
-    /// "d64" | "g64" | "d81".
+    /// "d64" | "g64" | "d71" | "g71" | "d81".
     pub format: String,
 }
 
 /// One drive position's panel (`session/drive_status`, `session/drives` items). The
-/// head fields read the same on both boards: a 1541's `track` is `halfTrack / 2` and
-/// its `side` is 0; a 1581's `track` is its physical track + 1 and `side` its head.
+/// head fields read the same on every board: a 1541's `track` is `halfTrack / 2` and
+/// its `side` is 0; a 1570/1571 adds `physicalTrack` and `clockFrequency`; a 1581's `track`
+/// is its physical track + 1 and `side` its head.
 #[derive(Debug, Clone, uniffi::Record, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DriveStatus {
@@ -365,9 +366,16 @@ pub struct DriveStatus {
     pub rw_mode: String,
     pub half_track: u32,
     pub track: u32,
-    /// Head side (1581); 0 on a single-sided 1541.
+    /// Head side (1570/1571, 1581); 0 on a single-sided 1541.
     #[serde(default)]
     pub side: u32,
+    /// A 1570/1571: the physical track under the head — `track`, plus 35 on side 1 (a D71's
+    /// side 2 numbers 36-70). 0 on the other boards.
+    #[serde(default)]
+    pub physical_track: u32,
+    /// A 1570/1571: the clock it runs at, 1 or 2 (MHz) — VIA1 PA5. 0 on the other boards.
+    #[serde(default)]
+    pub clock_frequency: u32,
     pub sector: u32,
     pub drive_pc: u32,
     /// "kernal" | "idle" | "custom" — a guess from the two PCs.

@@ -407,7 +407,7 @@ pub fn monitor_help_text() -> String {
         "    r                registers (+ flow + IRQ/NMI vectors)",
         "    r a=$42 x=$10    set registers (a/x/y/sp/pc/fl)",
         "    sidefx [on|off]  monitor read side effects (default off = peek)",
-        "    device [c64|drive<unit>]  target the C64 or the drive CPU at a unit, 1541 or 1581 (drive8 … drive11 = read-inspect r/m/d)",
+        "    device [c64|drive<unit>]  target the C64 or the drive CPU at a unit, 1541, 1570, 1571 or 1581 (drive8 … drive11 = read-inspect r/m/d)",
         "  STATE / TRACE",
         "    dump|snapshot <p>  write a .c64re snapshot; undump|loadsnapshot <p>  restore it",
         "    savecrt [\"<p>\"]  write live flash state to the mounted .crt (or to <p> as a copy)",
@@ -430,7 +430,7 @@ pub fn monitor_help_text() -> String {
         "    revdepth [seconds]        report / set the always-on reverse-ring depth: rebuilds the delta+cpuhistory rings (DISCARDS history; future capture only; 1..=600s). TRX64_REVERSE_SECONDS = boot default",
         "    diff <idA> <idB>          typed by-ID diff of two checkpoint anchors (RAM runs + per-chip register changes). READ-ONLY (live machine unchanged). ids from `checkpoint/list`",
         "  MEDIA + DRIVE (the same verbs on every front-end)",
-        "    mount <path>              put a .d64/.g64/.d81/.crt/.prg/.c64re in the machine. The TYPE comes from the file's CONTENT, not its extension; a relative path resolves against `pwd`/`cd`. A cartridge power-cycles, a disk does not.",
+        "    mount <path>              put a .d64/.g64/.d71/.g71/.d81/.crt/.prg/.c64re in the machine. The TYPE comes from the file's CONTENT, not its extension; a relative path resolves against `pwd`/`cd`. A cartridge power-cycles, a disk does not.",
         "    eject [cart|disk|<unit>]  take it out (`eject 9`: the disk in the drive at unit 9). Bare `eject` targets whatever is actually in (cartridge first, else the disk). Both persist to the host file FIRST — a disk eject leaves the drive turning, a cartridge eject cold-resets the machine (that is what pulling a cart does).",
         "    drive [unit]              live status of the drive at that unit (default 8): motor, track, LED, what is mounted, whether it is dirty",
         "    cart                      cartridge live status: type, bank, read/write activity — null when nothing is inserted",
@@ -461,7 +461,7 @@ pub fn monitor_help_text() -> String {
         "    A mark survives PLAY cutting the future, which is what lets you go there, try",
         "    something, come back and try differently. `ringdump` carries marks, so a",
         "    .c64rering is a session WITH its bookmarks.",
-        "    identify <path>           what a file IS, from its content: c64re|crt|g64|d64|d81|prg (+ whether a PRG would autostart)",
+        "    identify <path>           what a file IS, from its content: c64re|crt|g64|d64|d71|g71|d81|prg (+ whether a PRG would autostart)",
         "  REWIND TRANSPORT (plays the MACHINE backwards, not cached pictures)",
         "    play back|fwd [speed]     play through the anchors; every step is a real restore, so registers/memory/drive are correct at every frame. `play fwd` at the head just runs.",
         "    pause                     stop where you are — the machine IS there, no second step needed",
@@ -1119,6 +1119,31 @@ fn exec_owned(
                         w.track, w.sector, w.data, w.status, w.command,
                         if w.busy { "  busy" } else { "" },
                         controller
+                    ));
+                }
+                // Spec 924 — a 1570/1571: the head's half-track and side (side 2 numbers on from
+                // track 36), the clock it runs at, the WD1770's registers and the CIA's ports.
+                if let Some(b) = drv.board_1571() {
+                    let rot = drv.rotation();
+                    let halftrack = rot.current_half_track;
+                    let track = halftrack / 2;
+                    let w = &b.wd;
+                    return Ok(format!(
+                        "{} (drive {unit})\n  \
+                         ADDR AC XR YR SP NV-BDIZC  clk\n\
+                         .;{} {:02x} {:02x} {:02x} {:02x} {}  {}\n  \
+                         track {} (halftrack {}) side {} (physical track {})  {} MHz  led {}\n  \
+                         wd track {:02x} sector {:02x} data {:02x} status {:02x} cmd {:02x}\n  \
+                         cia pra {:02x} prb {:02x}  fast serial {}",
+                        b.name(),
+                        addr_spans::mark(&format!("{:04x}", c.reg_pc), c.reg_pc, SpanSpace::Drive(unit), SpanRole::Pc, None, 1),
+                        c.reg_a, c.reg_x, c.reg_y, c.reg_sp, flags_str, drv.drive_clk,
+                        track, halftrack, rot.side, track + 35 * rot.side as u32,
+                        b.clock_frequency,
+                        if led { "on" } else { "off" },
+                        w.track, w.sector, w.data, w.status, w.cmd,
+                        b.cia.peek(0x4000), b.cia.peek(0x4001),
+                        if b.fast_dir() { "out" } else { "in" }
                     ));
                 }
                 let halftrack = drv.rotation.current_half_track;
@@ -2251,14 +2276,14 @@ fn exec_owned(
                 (dd00 >> 6) & 1,
                 (dd02 & 0x08 != 0) as u8 * ((m.peek_lens(0xdd00, "io") >> 3) & 1)
             ));
-            // A 1541's serial port is VIA1 port B ($1800), a 1581's the CIA's ($4001);
-            // both use the same bits.
+            // A 1541's (and a 1570's, a 1571's) serial port is VIA1 port B ($1800), a 1581's
+            // the CIA's ($4001); both use the same bits.
             for (slot, d) in &drives {
                 let is_1581 = d.board_type() == trx64_core::iec::DriveType::Drive1581;
                 let (port, ddr) = if is_1581 { (0x4001, 0x4003) } else { (0x1800, 0x1802) };
                 let v = d.drive_peek(port);
                 let dv = d.drive_peek(ddr);
-                let board = trx64_core::drive::board_name(d.board_type());
+                let board = d.board().name();
                 let who = if *slot == 8 && !is_1581 { board.to_string() } else { format!("{board} unit {slot}") };
                 out.push(format!(
                     "  {who} ${port:04X} = ${v:02x} (DDR ${dv:02x})   bit7 ATN in={} bit4 ATNA={} \

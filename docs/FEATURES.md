@@ -53,9 +53,10 @@ One line per feature, as of 0.14.9. Details: [`README.md`](../README.md), monito
 
 - 1541 with its own 6502, VIAs and GCR rotation ported from VICE; `.d64` 35-42 tracks with or without error bytes, `.g64`.
 - 1581 with a 2 MHz 6502, 8520 CIA and WD1772 with an MFM surface; `.d81` 80-83 tracks. The 1581 DOS ROM is not included; it is looked up in every ROM directory, and a position cannot become a 1581, or power on as one, without it (the error names the file and the directories).
-- Two drive positions, A at unit 8 and B off at 9; each a 1541 or a 1581, type changed only while off (`session/drive_type`).
+- 1570 and 1571 with their own 6502, two VIAs, CIA 6526 and WD1770 ported from VICE: 2 MHz (VIA1 PA5), side select (PA2), the track-0 sensor and the fast-serial direction (PA1); `.d71` (70 tracks, with or without error bytes) and `.g71`, both sides, written back like a D64/G64; a `.d64`/`.g64` runs in 1541 mode. A 1570 is the single-sided board with its own DOS and refuses a D71/G71. The 1571 DOS (`dos1571-310654-05.bin`) and the 1570 DOS (`dos1570-315090-01.bin`) are not included; they are looked up in every ROM directory like the 1581's. Checkpoints carry the board, its side, clock and all 168 half-track slots. The C64 side of burst (a C128) and the 1571CR are not modelled.
+- Two drive positions, A at unit 8 and B off at 9; each a 1541, 1570, 1571 or 1581, type changed only while off (`session/drive_type`).
 - Per drive: power, reset pulse or held reset, stopped clock, unit jumpers 8-11 (`drivepower`, `session/drive_*`).
-- Disk writes go back to the host file (`.d64`, `.g64`, `.d81`); media type read from file content.
+- Disk writes go back to the host file (`.d64`, `.g64`, `.d71`, `.g71`, `.d81`); media type read from file content.
 - Disk swap live, no reset (`/mount`, `media/swap`, `eject <unit>`); a 1541 eject darkens the write-protect sensor, so the DOS sees the disk change.
 - `runtime/swap_disk_and_continue`: eject, settle, insert, type the confirm key, compare screens.
 - Host folder as an IEC device at unit 8-11 (`device/folder_attach`): LOAD, SAVE, directory, subdirectories, scratch, rename, read-only option.

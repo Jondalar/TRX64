@@ -115,8 +115,9 @@ pub const CLOCK_MAX: u64 = u64::MAX;
 
 /// Number of independent IRQ sources the drive's int status multiplexes
 /// (interrupt.h pending_int[]): the 1541 wires VIA1 (int_num 0) and VIA2
-/// (int_num 1) into the single CPU IRQ pin, so `nirq` counts both.
-pub const DRIVE_NUM_INT_SOURCES: usize = 2;
+/// (int_num 1) into the single CPU IRQ pin, so `nirq` counts both. The 1570/1571 adds its
+/// CIA 6526 as a third (int_num 2, Spec 924); the 1541 and the 1581 never raise it.
+pub const DRIVE_NUM_INT_SOURCES: usize = 3;
 
 /// Interrupt status mirror. PORT OF: vice/src/interrupt.h:55-129
 /// (interrupt_cpu_status_s subset used by 6510core.c). ts:188-195

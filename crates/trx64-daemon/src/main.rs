@@ -1105,8 +1105,8 @@ fn rom_missing_report(roms: &std::path::Path, err: &dyn std::fmt::Display, in_co
         "[trx64]   TRX64 ships no ROMs (Commodore's property). Required: \
          kernal-901227-03.bin, basic-901226-01.bin, chargen-901225-01.bin; \
          dos1541-325302-01+901229-05.bin (or 1541.bin) for the drive; \
-         dos1581-318045-02.bin (or 1581.bin / 1581.rom) for a 1581, looked up in every \
-         ROM directory.\n",
+         dos1581-318045-02.bin (or 1581.bin / 1581.rom) for a 1581, dos1571-310654-05.bin for a \
+         1571, dos1570-315090-01.bin for a 1570, each looked up in every ROM directory.\n",
     );
     s
 }
@@ -1115,7 +1115,7 @@ fn rom_missing_report(roms: &std::path::Path, err: &dyn std::fmt::Display, in_co
 /// `roms/` and `resources/roms/` beside the executable and up to three parents,
 /// `~/.trx64/roms`, `roms/` and `resources/roms/` in the working directory, the sibling
 /// C64RE checkout. The KERNAL set comes from the first that holds one ([`rom_dir`]); an
-/// optional extra — the 1581 DOS — from the first that holds it (issue #4).
+/// optional extras — the 1581, 1571 and 1570 DOS — from the first that holds each (issue #4).
 fn rom_candidates() -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(root) = env::var("C64RE_ROOT") {
@@ -1167,11 +1167,11 @@ fn rom_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("roms"))
 }
 
-/// Issue #4 — a drive position may only be a 1581 with a 1581 DOS to run. The refusal
-/// names the file and every directory searched.
-fn refuse_1581_without_dos(st: &State, pos: DrivePosition) -> Result<(), String> {
-    match st.session.machine.no_1581_dos(pos) {
-        Some(why) => Err(format!("drive position {} cannot be a 1581: {why}", pos.name())),
+/// Issue #4 / Spec 924 — a drive position may only be a 1581, 1570 or 1571 with the DOS that
+/// board runs. The refusal names the file and every directory searched. A 1541 carries its own.
+fn refuse_board_without_dos(st: &State, pos: DrivePosition, board: trx64_core::drive::Board) -> Result<(), String> {
+    match st.session.machine.no_dos_for(pos, board) {
+        Some(why) => Err(format!("drive position {} cannot be a {}: {why}", pos.name(), board.name())),
         None => Ok(()),
     }
 }
@@ -8002,8 +8002,9 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 Err(e) => return Response::err(id, -32602, format!("session/drive_power: {e}")),
             };
             let on = req.params.get("on").and_then(|v| v.as_bool());
-            if on != Some(false) && st.session.machine.drive(pos).board_type() == trx64_core::iec::DriveType::Drive1581 {
-                if let Err(e) = refuse_1581_without_dos(&st, pos) {
+            if on != Some(false) {
+                let board = st.session.machine.drive(pos).board();
+                if let Err(e) = refuse_board_without_dos(&st, pos, board) {
                     return Response::err(id, -32602, format!("session/drive_power: {e}"));
                 }
             }
@@ -8103,21 +8104,22 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             }))
         }
 
-        // Spec 872 §7 — the board of the drive at `unit`: "1541" or "1581". Refused while
-        // that drive is powered, naming its position: the type is chosen at power-on.
-        // Off, the new board is built fresh (RAM zero, its own ROM at its power-on). A
-        // mounted medium that does not fit the new board is written back to its host
-        // file and ejected (`ejected` names it); one that fits stays.
+        // Spec 872 §7 / Spec 924 — the board of the drive at `unit`: "1541", "1570", "1571" or
+        // "1581". Refused while that drive is powered, naming its position: the type is chosen
+        // at power-on. Off, the new board is built fresh (RAM zero, its own ROM at its
+        // power-on). A mounted medium that does not fit the new board is written back to its
+        // host file and ejected (`ejected` names it); one that fits stays.
         "session/drive_type" => {
             let unit = match unit_param(&req.params) {
                 Ok(u) => u,
                 Err(e) => return Response::err(id, -32602, format!("session/drive_type: {e}")),
             };
             let t = match req.params.get("type").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())) {
-                Some(t) if t == "1541" => trx64_core::iec::DriveType::Drive1541,
-                Some(t) if t == "1581" => trx64_core::iec::DriveType::Drive1581,
-                Some(t) => return Response::err(id, -32602, format!("session/drive_type: type {t} is not a board a drive position can hold (1541 or 1581)")),
-                None => return Response::err(id, -32602, "session/drive_type: missing `type` (\"1541\" or \"1581\")"),
+                Some(t) => match trx64_core::drive::Board::from_name(&t) {
+                    Some(b) => b,
+                    None => return Response::err(id, -32602, format!("session/drive_type: type {t} is not a board a drive position can hold (1541, 1570, 1571 or 1581)")),
+                },
+                None => return Response::err(id, -32602, "session/drive_type: missing `type` (\"1541\", \"1570\", \"1571\" or \"1581\")"),
             };
             let mut st = state.lock().unwrap();
             let pos = match drive_position(&st, unit) {
@@ -8128,13 +8130,11 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 return Response::err(id, -32602, format!(
                     "session/drive_type: drive position {} (unit {unit}) is powered; switch it off before changing its type to {}",
                     pos.name(),
-                    trx64_core::drive::board_name(t)
+                    t.name()
                 ));
             }
-            if t == trx64_core::iec::DriveType::Drive1581 {
-                if let Err(e) = refuse_1581_without_dos(&st, pos) {
-                    return Response::err(id, -32602, format!("session/drive_type: {e}"));
-                }
+            if let Err(e) = refuse_board_without_dos(&st, pos, t) {
+                return Response::err(id, -32602, format!("session/drive_type: {e}"));
             }
             // The write-back lands in the host file before a medium that will not fit
             // leaves the drive.
@@ -8143,10 +8143,10 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 .machine
                 .drive(pos)
                 .get_attached_disk()
-                .map(|d| d.kind.board() == t)
+                .map(|d| d.kind.fits(t))
                 .unwrap_or(true);
             let persisted = if fits { None } else { persist_outgoing_disk_at(&mut st, pos) };
-            let ejected = match st.session.machine.set_drive_type(pos, t) {
+            let ejected = match st.session.machine.set_drive_board(pos, t) {
                 Ok(e) => e,
                 Err(e) => return Response::err(id, -32602, format!("session/drive_type: {e}")),
             };
@@ -8156,7 +8156,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             let d = st.session.machine.drive(pos);
             Response::ok(id, json!({
                 "device": d.unit_jumpers(),
-                "type": trx64_core::drive::board_name(d.board_type()),
+                "type": d.board().name(),
                 "ejected": ejected.map(|e| json!({
                     "format": e.kind.name(),
                     "path": e.backing_path,
@@ -9455,6 +9455,8 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 Ok(MediaKind::G64) => "g64",
                 Ok(MediaKind::D64) => "d64",
                 Ok(MediaKind::D81) => "d81",
+                Ok(MediaKind::D71) => "d71",
+                Ok(MediaKind::G71) => "g71",
                 Ok(other) => return Response::err(id, -32602, format!("{V}: {} is not a disk image", other.as_str())),
                 Err(e) => return Response::err(id, -32602, format!("{V}: {e}")),
             };
@@ -10147,7 +10149,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                     "c64re",
                     &format!("UNDUMP {path_str} \u{2014} the machine is now this snapshot."),
                 ),
-                MediaKind::Cartridge | MediaKind::G64 | MediaKind::D64 | MediaKind::D81 => delegate_media_open(
+                MediaKind::Cartridge | MediaKind::G64 | MediaKind::D64 | MediaKind::D81 | MediaKind::D71 | MediaKind::G71 => delegate_media_open(
                     state, &req, "media/mount", &path_str,
                     kind.as_str(),
                     &format!("MOUNT {path_str} ({})", kind.as_str()),
@@ -10305,6 +10307,8 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             let format_str = match kind {
                 MediaKind::G64 => "g64",
                 MediaKind::D81 => "d81",
+                MediaKind::D71 => "d71",
+                MediaKind::G71 => "g71",
                 _ => "d64",
             };
             let sha256 = sha256_hex(&bytes);
@@ -13728,6 +13732,10 @@ pub(crate) enum MediaKind {
     /// Spec 872 — a 1581 image: one of the eight D81 sizes (80-83 tracks, with or
     /// without error bytes).
     D81,
+    /// Spec 924 — a 1571 image: a D71 (349 696 bytes, or 351 062 with error bytes).
+    D71,
+    /// Spec 924 — a 1571 GCR image (`GCR-1571` header, both sides).
+    G71,
     /// A program. `autostart` is true when it loads at $0801 behind a valid BASIC line.
     Prg { autostart: bool },
 }
@@ -13740,6 +13748,8 @@ impl MediaKind {
             MediaKind::G64 => "g64",
             MediaKind::D64 => "d64",
             MediaKind::D81 => "d81",
+            MediaKind::D71 => "d71",
+            MediaKind::G71 => "g71",
             MediaKind::Prg { .. } => "prg",
         }
     }
@@ -13800,6 +13810,9 @@ pub(crate) fn detect_media_kind(bytes: &[u8], name: &str) -> Result<MediaKind, S
     if bytes.len() >= 8 && &bytes[..8] == b"GCR-1541" {
         return Ok(MediaKind::G64);
     }
+    if bytes.len() >= 8 && &bytes[..8] == b"GCR-1571" {
+        return Ok(MediaKind::G71);
+    }
     if bytes.len() >= 16 && &bytes[..16] == b"C64 CARTRIDGE   " {
         return Ok(MediaKind::Cartridge);
     }
@@ -13810,11 +13823,21 @@ pub(crate) fn detect_media_kind(bytes: &[u8], name: &str) -> Result<MediaKind, S
     if trx64_core::gcr::d64_tracks_for_len(bytes.len()).is_some() {
         return Ok(MediaKind::D64);
     }
+    // Spec 924 — a .d71 neither: 349 696 bytes, or 351 062 with one error byte per block.
+    if trx64_core::gcr::d71_has_error_info(bytes.len()).is_some() {
+        return Ok(MediaKind::D71);
+    }
     // Spec 872 — a .d81 neither: its length is one of eight (80-83 tracks, with or
     // without error bytes), none of which a D64, a G64 or a PRG can have. A name that
     // says .d81 on a length that is none of them is refused rather than guessed.
     if trx64_core::fdd::d81_geometry(bytes.len()).is_some() {
         return Ok(MediaKind::D81);
+    }
+    if name.to_lowercase().ends_with(".d71") {
+        return Err(format!(
+            "{name}: {} bytes is not a D71 size (349696, or 351062 with error bytes)",
+            bytes.len()
+        ));
     }
     if name.to_lowercase().ends_with(".d81") {
         return Err(format!(
@@ -14233,23 +14256,24 @@ fn drive_status_json_at(st: &mut State, pos: DrivePosition) -> Value {
     }
     let drive_clk = st.session.machine.drive(pos).drive_clk;
     let led_on = st.session.machine.drive(pos).led_on();
-    let led_pwm = st.session.machine.drive_mut(pos).rotation.led_pwm(drive_clk, led_on) as u64;
+    let led_pwm = st.session.machine.drive_mut(pos).rotation_mut().led_pwm(drive_clk, led_on) as u64;
 
     let m = &st.session.machine;
     let drv = m.drive(pos);
-    let half_track = (drv.rotation.current_half_track & 0xff) as u64;
+    let rot = drv.rotation();
+    let half_track = (rot.current_half_track & 0xff) as u64;
     let track = half_track / 2;
     // T2.3 — sector under the GCR read head (ws-server.ts:1519-1524):
     // viceSectorUnderHead returns -1 for no header / empty track; the TS
     // keeps `sector` at 0 in that case (only assigns when `sec >= 0`).
     let sector: u64 = {
-        let sec = drv.rotation.sector_under_head();
+        let sec = rot.sector_under_head();
         if sec >= 0 { sec as u64 } else { 0 }
     };
-    let motor_on = (drv.rotation.byte_ready_active & BRA_MOTOR_ON) != 0;
+    let motor_on = (rot.byte_ready_active & BRA_MOTOR_ON) != 0;
     // rotation.read_write_mode: true = read (drivetypes.ts:534, "0 = write").
-    let rw_mode = if drv.rotation.read_write_mode { "read" } else { "write" };
-    let drive_pc = drv.core.reg_pc as u64;
+    let rw_mode = if rot.read_write_mode { "read" } else { "write" };
+    let drive_pc = drv.cpu().reg_pc as u64;
     let c64_pc = m.cpu6510.reg_pc;
     let dd00pra = m.cia2.peek(0xdd00) as u64;
     let dd00ddr = m.cia2.peek(0xdd02) as u64;
@@ -14259,12 +14283,27 @@ fn drive_status_json_at(st: &mut State, pos: DrivePosition) -> Value {
         "kernal"
     } else if (0xF400..=0xF800).contains(&c64_pc) {
         "kernal"
-    } else if (0xEBFD..=0xECC0).contains(&drv.core.reg_pc) {
+    } else if (0xEBFD..=0xECC0).contains(&drv.cpu().reg_pc) {
         "idle"
     } else {
         "custom"
     };
-    json!({
+    // Spec 924 — a 1570/1571 adds what only it has: the side under the head, the physical track
+    // (side 2 numbers on from 36, as a D71 does), the clock it runs at, the WD1770's registers
+    // and the CIA's port bytes.
+    let board_1571 = drv.board_1571().map(|b| {
+        let side = rot.side as u64;
+        let w = &b.wd;
+        json!({
+            "side": side,
+            "physicalTrack": track + 35 * side,
+            "clockFrequency": b.clock_frequency,
+            "wd": { "track": w.track, "sector": w.sector, "data": w.data, "status": w.status, "command": w.cmd, "busy": w.status & 1 != 0 },
+            "cia": { "pra": b.cia.peek(0x4000) as u64, "prb": b.cia.peek(0x4001) as u64 },
+            "fastSerial": { "direction": if b.fast_dir() { "out" } else { "in" }, "bytesOut": b.fast_log.bytes_out },
+        })
+    });
+    let mut out = json!({
         "device": drv.unit(),
         "position": pos.name(),
         "unitJumpers": drv.unit_jumpers(),
@@ -14272,7 +14311,7 @@ fn drive_status_json_at(st: &mut State, pos: DrivePosition) -> Value {
         "stopped": drv.stopped(),
         "resetHeld": drv.reset_held(),
         "disk": drive_disk_json(st, pos),
-        "type": "1541",
+        "type": drv.board().name(),
         "ledOn": led_on,
         "ledFlashing": false,
         "ledPwm": led_pwm,
@@ -14284,7 +14323,13 @@ fn drive_status_json_at(st: &mut State, pos: DrivePosition) -> Value {
         "drivePc": drive_pc,
         "dd00": { "pra": dd00pra, "ddr": dd00ddr },
         "transferMode": transfer_mode
-    })
+    });
+    if let (Some(extra), Some(o)) = (board_1571, out.as_object_mut()) {
+        if let Some(e) = extra.as_object() {
+            o.extend(e.clone());
+        }
+    }
+    out
 }
 
 /// The live cartridge panel, or `null` when the port is empty. Same rationale as
@@ -14531,12 +14576,14 @@ fn drive_position(st: &State, unit: u8) -> Result<DrivePosition, String> {
         .ok_or_else(|| format!("no drive at unit {unit}"))
 }
 
-/// Spec 872 — the disk kind a media format string names ("d64", "g64", "d81"; anything
+/// Spec 872 — the disk kind a media format string names ("d64", "g64", "d81", "d71", "g71"; anything
 /// else is the G64 the older paths defaulted to).
 fn disk_kind_from_format(fmt: &str) -> DiskKind {
     match fmt {
         "d64" => DiskKind::D64,
         "d81" => DiskKind::D81,
+        "d71" => DiskKind::D71,
+        "g71" => DiskKind::G71,
         _ => DiskKind::G64,
     }
 }
@@ -14548,10 +14595,22 @@ fn disk_format_of(name: &str, bytes: &[u8]) -> Result<&'static str, String> {
     if bytes.len() >= 8 && &bytes[..8] == b"GCR-1541" {
         return Ok("g64");
     }
+    if bytes.len() >= 8 && &bytes[..8] == b"GCR-1571" {
+        return Ok("g71");
+    }
+    if trx64_core::gcr::d71_has_error_info(bytes.len()).is_some() {
+        return Ok("d71");
+    }
     if trx64_core::fdd::d81_geometry(bytes.len()).is_some() {
         return Ok("d81");
     }
     let lower = name.to_lowercase();
+    if lower.ends_with(".d71") {
+        return Err(format!(
+            "{name}: {} bytes is not a D71 size (349696, or 351062 with error bytes)",
+            bytes.len()
+        ));
+    }
     if lower.ends_with(".d81") {
         return Err(format!(
             "{name}: {} bytes is not a D81 size (80-83 tracks, with or without error bytes)",
@@ -14562,7 +14621,7 @@ fn disk_format_of(name: &str, bytes: &[u8]) -> Result<&'static str, String> {
 }
 
 /// Spec 872 §5/§7 — the medium must fit the drive at that unit: a D81 into a 1581, a
-/// D64 or G64 into a 1541. The refusal names the drive's type.
+/// D64 or G64 into a 1541, 1570 or 1571, a D71 or G71 into a 1571. The refusal names the drive's type.
 fn medium_fits_at(st: &State, pos: DrivePosition, kind: &DiskKind) -> Result<(), String> {
     let unit = {
         let d = st.session.machine.drive(pos);
@@ -14582,7 +14641,7 @@ fn drives_json(st: &State) -> Value {
             json!({
                 "unit": if d.powered() { d.unit() } else { d.unit_jumpers() },
                 "powered": d.powered(),
-                "type": trx64_core::drive::board_name(d.board_type()),
+                "type": d.board().name(),
                 "disk": drive_disk_json(st, pos),
             })
         })
@@ -16977,6 +17036,35 @@ fn model_from_machine_name(name: &str) -> Result<&'static trx64_core::model::C64
             }
         }
         _ => trx64_core::model::resolve(name),
+    }
+}
+
+#[cfg(test)]
+mod media_kind_924_tests {
+    use super::*;
+
+    /// Spec 924 — a D71 by its length (bare, or with error bytes), a G71 by its magic,
+    /// and a `.d71` of any other length refused rather than taken for a PRG.
+    #[test]
+    fn a_d71_and_a_g71_are_told_by_content() {
+        assert_eq!(detect_media_kind(&vec![0u8; 349_696], "x").unwrap(), MediaKind::D71);
+        assert_eq!(detect_media_kind(&vec![0u8; 351_062], "x").unwrap(), MediaKind::D71);
+        let mut g = vec![0u8; 20_000];
+        g[..8].copy_from_slice(b"GCR-1571");
+        assert_eq!(detect_media_kind(&g, "x").unwrap(), MediaKind::G71);
+        g[..8].copy_from_slice(b"GCR-1541");
+        assert_eq!(detect_media_kind(&g, "x").unwrap(), MediaKind::G64);
+        let e = detect_media_kind(&vec![0u8; 1000], "disk.d71").unwrap_err();
+        assert!(e.contains("not a D71 size"), "{e}");
+        assert_eq!(disk_format_of("a", &vec![0u8; 349_696]).unwrap(), "d71");
+        assert_eq!(disk_format_of("a", &g).unwrap(), "g64");
+        g[..8].copy_from_slice(b"GCR-1571");
+        assert_eq!(disk_format_of("a", &g).unwrap(), "g71");
+        assert!(disk_format_of("disk.d71", &vec![0u8; 5]).is_err());
+        assert_eq!(disk_kind_from_format("d71"), DiskKind::D71);
+        assert_eq!(disk_kind_from_format("g71"), DiskKind::G71);
+        assert_eq!(MediaKind::D71.as_str(), "d71");
+        assert_eq!(MediaKind::G71.as_str(), "g71");
     }
 }
 
@@ -27223,6 +27311,112 @@ mod batch1_tests {
         assert!(m.drive8.powered() && m.drive8.unit() == 8, "and on at 8");
         assert_eq!(m.drive_b.board_type(), trx64_core::iec::DriveType::Drive1581, "B is still a 1581");
         assert_eq!(m.iec.unit_type[8], trx64_core::iec::DriveType::Drive1581);
+    }
+
+    // ── Spec 924 — a 1570/1571 on the wire ──────────────────────────────────────────
+
+    /// The 1571 and 1570 DOS, from the ROM directory or VICE's `data/DRIVES` (Commodore IP).
+    fn rom_1571(name: &str) -> Option<Vec<u8>> {
+        let vice = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../vice/vice/data/DRIVES");
+        [rom_dir(), PathBuf::from(vice)].iter().find_map(|d| std::fs::read(d.join(name)).ok())
+    }
+
+    #[test]
+    fn a_1571_and_a_1570_are_boards_a_position_can_hold_and_take_a_d71_as_vice_does() {
+        let Some(st) = booted_state() else { return };
+        if rom_1571("dos1571-310654-05.bin").is_none() || rom_1571("dos1570-315090-01.bin").is_none() {
+            trx64_core::elog!("[skip] 924 door test: no 1571/1570 DOS");
+            return;
+        }
+        // Powered: refused, naming the position. An unknown board lists the four.
+        let e = call_err(&st, "session/drive_type", json!({ "unit": 8, "type": "1571" }));
+        assert!(e.message.contains("position A") && e.message.contains("switch it off") && e.message.contains("1571"), "{}", e.message);
+        let e = call_err(&st, "session/drive_type", json!({ "unit": 9, "type": "1572" }));
+        assert!(e.message.contains("1541, 1570, 1571 or 1581"), "{}", e.message);
+        // B is off at 9: a 1570 first.
+        let r = call(&st, "session/drive_type", json!({ "unit": 9, "type": "1570" }));
+        assert_eq!(r["type"], json!("1570"));
+        let d71 = temp_file("blank.d71", &vec![0u8; 349_696]);
+        // A 1541 names the board a D71 belongs to; a 1570 refuses it as VICE does.
+        let e = call_err(&st, "media/mount", json!({ "path": d71.to_str().unwrap(), "unit": 8 }));
+        assert!(e.message.contains("D71") && e.message.contains("1541") && e.message.contains("1571"), "{}", e.message);
+        let e = call_err(&st, "media/mount", json!({ "path": d71.to_str().unwrap(), "unit": 9 }));
+        assert!(e.message.contains("D71 does not fit a 1570"), "{}", e.message);
+        // A 1571 takes it, and the panels name it.
+        call(&st, "session/drive_type", json!({ "unit": 9, "type": "1571" }));
+        let r = call(&st, "media/mount", json!({ "path": d71.to_str().unwrap(), "unit": 9 }));
+        assert_eq!(r["event"]["format"], json!("d71"), "{r}");
+        let state = call(&st, "session/state", json!({}));
+        assert_eq!(state["drives"][1]["type"], json!("1571"));
+        assert_eq!(state["drives"][1]["disk"]["format"], json!("d71"), "{state}");
+        call(&st, "session/drive_power", json!({ "unit": 9, "on": true }));
+        {
+            let mut g = st.lock().unwrap();
+            run_cycle_budget(&mut g.session, 2_000_000);
+        }
+        let d = call(&st, "session/drive_status", json!({ "unit": 9 }));
+        assert_eq!(d["type"], json!("1571"), "{d}");
+        assert_eq!((d["side"].as_u64(), d["clockFrequency"].as_u64()), (Some(0), Some(1)), "{d}");
+        assert_eq!(d["physicalTrack"], d["track"], "{d}");
+        assert!(d["drivePc"].as_u64().unwrap() >= 0x8000, "the 1571 runs its DOS: {d}");
+        assert!(d["wd"].is_object() && d["cia"].is_object(), "{d}");
+        // The monitor shows the board, and a read of its ROM reaches the 1571's map.
+        mon_exec(&st, "device drive9");
+        let r = mon_exec(&st, "r");
+        assert!(r.contains("1571 (drive 9)") && r.contains("MHz") && r.contains("wd track"), "{r}");
+        mon_exec(&st, "device c64");
+        // Back to a 1541, off: the D71 does not fit and comes out named.
+        call(&st, "session/drive_power", json!({ "unit": 9, "on": false }));
+        let r = call(&st, "session/drive_type", json!({ "unit": 9, "type": "1541" }));
+        assert_eq!(r["ejected"]["format"], json!("d71"), "{r}");
+    }
+
+    #[test]
+    fn a_1571_without_its_dos_is_refused_naming_the_file_and_the_directories() {
+        let src = rom_dir();
+        if !src.join("kernal-901227-03.bin").exists() {
+            trx64_core::elog!("SKIP: 924 test: ROMs absent at {}", src.display());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("trx64-924-daemon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["kernal-901227-03.bin", "basic-901226-01.bin", "chargen-901225-01.bin"] {
+            std::fs::copy(src.join(f), dir.join(f)).unwrap();
+        }
+        let mut session = Session::new_with_model("t924", trx64_core::model::default_model());
+        session.rom_dirs = vec![dir.clone()];
+        session.boot(&dir).expect("boot");
+        let st = Arc::new(Mutex::new(build_state(session, false)));
+        call(&st, "session/drive_power", json!({ "unit": 9, "on": false }));
+        for (t, file) in [("1571", "dos1571-310654-05.bin"), ("1570", "dos1570-315090-01.bin")] {
+            let e = call_err(&st, "session/drive_type", json!({ "unit": 9, "type": t }));
+            let want = format!(
+                "session/drive_type: drive position B cannot be a {t}: no {t} DOS ({file}) in {}",
+                dir.display()
+            );
+            assert_eq!(e.message, want);
+        }
+    }
+
+    #[test]
+    fn a_1571_survives_a_power_cycle_of_the_c64() {
+        let Some(st) = booted_state() else { return };
+        if rom_1571("dos1571-310654-05.bin").is_none() || rom_1571("dos1570-315090-01.bin").is_none() {
+            trx64_core::elog!("[skip] 924 power-cycle test: no 1571/1570 DOS");
+            return;
+        }
+        call(&st, "session/drive_power", json!({ "unit": 8, "on": false }));
+        call(&st, "session/drive_type", json!({ "unit": 8, "type": "1571" }));
+        call(&st, "session/drive_power", json!({ "unit": 8, "on": true }));
+        call(&st, "session/drive_type", json!({ "unit": 9, "type": "1570" }));
+        call(&st, "session/power", json!({ "op": "off" }));
+        call(&st, "session/power", json!({ "op": "on" }));
+        let g = st.lock().unwrap();
+        let m = &g.session.machine;
+        assert_eq!(m.drive8.board(), trx64_core::drive::Board::B1571, "A is still a 1571");
+        assert!(m.drive8.powered() && m.drive8.unit() == 8, "and on at 8");
+        assert_eq!(m.drive_b.board(), trx64_core::drive::Board::B1570, "B is still a 1570");
+        assert_eq!(m.iec.unit_type[8], trx64_core::iec::DriveType::Drive1541, "the IEC class of a 1571");
     }
 
     // ── Spec 873 — a folder on the bus, on the wire ──────────────────────────────────

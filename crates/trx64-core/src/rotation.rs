@@ -143,8 +143,19 @@ pub struct Rotation {
     pub gcr_head_offset: u32,
     /// drivetypes.ts:504 — current_half_track (2..=84). Power-on 36 (T18).
     pub current_half_track: u32,
+/// Spec 924 — `GCR_track_start_ptr` after a WD seek pulse (fdd.c:708): that assignment moves
+/// `current_half_track` and nothing else, so the data the engine reads stays the track of the
+/// last `drive_set_half_track`. TRX64 resolves the track on demand from `current_half_track`;
+/// this holds the slot the pointer still points at, `None` whenever the two agree (always, on
+/// a 1541). Cleared by [`Rotation::set_half_track_side`].
+stale_slot: Option<usize>,
     /// drivetypes.ts:511 — side.
     pub side: i32,
+    /// Spec 924 — `drive->image->type == DISK_IMAGE_TYPE_G71`: side 1 of the GCR slot
+    /// array then starts at slot 84, else at 70 (drive.c:719, "FIXME: why would the offset
+    /// be different for D71 and G71?"). Set at attach from the write-back kind, by a restore
+    /// from the checkpoint, cleared at detach.
+    pub image_g71: bool,
     /// drivetypes.ts:528 — GCR_current_track_size (bytes).
     pub gcr_current_track_size: usize,
     /// drivetypes.ts:585 — GCR_image_loaded.
@@ -219,7 +230,7 @@ pub struct Rotation {
     /// to it (see `writeback_gen`). `None` ⇒ no write-back target (the in-memory GCR is the only
     /// copy, e.g. a snapshot-restored disk before its bytes are wired).
     pub writeback_bytes: Option<Vec<u8>>,
-    /// Image format for the write-back dispatch (G64 byte serialization vs D64
+    /// Image format for the write-back dispatch (G64/G71 byte serialization vs D64/D71
     /// sector decode). `None` when `writeback_bytes` is `None`.
     pub writeback_kind: Option<WritebackKind>,
     /// The half-track currently marked dirty by [`write_next_bit`] — the head
@@ -343,7 +354,9 @@ impl Rotation {
             // drive_t — drive.ts:1819-1833 init subset.
             gcr_head_offset: 0,
             current_half_track: 36,
+            stale_slot: None,
             side: 0,
+            image_g71: false,
             gcr_current_track_size: 0,
             gcr_image_loaded: 0,
             complicated_image_loaded: 0,
@@ -423,7 +436,7 @@ impl Rotation {
 
     /// PORT OF: rotation.ts:361-389 (rotation.c:227-254 write_next_bit).
     /// C `inline static` → method here (the engine's only caller).
-    fn write_next_bit(&mut self, value: u8) {
+    pub(crate) fn write_next_bit(&mut self, value: u8) {
         let mut off = self.gcr_head_offset;
         let byte_offset = (off >> 3) as usize;
         let bit = (!off) & 7;
@@ -440,7 +453,7 @@ impl Rotation {
         self.gcr_head_offset = off;
 
         // track does not exist
-        let idx = (self.current_half_track as usize).wrapping_sub(2);
+        let idx = self.track_idx();
         let track_present = self
             .image
             .as_ref()
@@ -489,7 +502,7 @@ impl Rotation {
         self.gcr_head_offset = off;
 
         // track does not exist
-        let idx = (self.current_half_track as usize).wrapping_sub(2);
+        let idx = self.track_idx();
         match self.image.as_ref().and_then(|img| img.tracks.get(idx)) {
             None => 0,
             Some(trk) => {
@@ -542,12 +555,73 @@ impl Rotation {
             (0.5 + (sin_f * (self.wobble_amplitude * 32.0)) / 3.0).trunc() as i32;
     }
 
+    /// drive.c:719 — the slot-array offset of side 1: `DRIVE_HALFTRACKS_1571` (84) for a G71,
+    /// 70 for everything else, a D71 included.
+    #[inline]
+    pub fn side_stride(&self) -> usize {
+        if self.image_g71 {
+            84
+        } else {
+            70
+        }
+    }
+
+    /// The slot of the half-track under the head in `image.tracks`:
+    /// `current_half_track - 2 + side * tmp` (drive_set_half_track, drive.c:719-723). For
+    /// side 0 — every 1541 — it is `current_half_track - 2`, as it always was.
+    #[inline]
+    pub fn track_idx(&self) -> usize {
+        if let Some(slot) = self.stale_slot {
+            return slot;
+        }
+        (self.current_half_track as usize)
+            .wrapping_sub(2)
+            .wrapping_add(self.side as usize * self.side_stride())
+    }
+
+    /// The half-track as `drive_gcr_data_writeback` folds it (drive.c:763-765):
+    /// `half_track + side * tmp`, the number `disk_image_write_half_track` gets.
+    #[inline]
+    pub fn folded_half_track(&self, half_track: u32) -> u32 {
+        half_track.wrapping_add(self.side as u32 * self.side_stride() as u32)
+    }
+
+    /// PORT OF: rotation.c:93-109 `rotation_init(freq, dnr)` — what `drivesync_set_1571`
+    /// and `drive_init` call: the speed switch `frequency` (0 = 1 MHz, 1 = 2 MHz) and the
+    /// counters of the read/write circuit back to zero. NOT touched: `last_read_data`,
+    /// `last_write_data`, `bit_counter`, `seed`, `speed_zone`, `rotation_last_clk`
+    /// (`rotation_reset` owns those).
+    pub fn init(&mut self, freq: usize) {
+        self.frequency = freq;
+        self.accum = 0;
+        self.ue7_counter = 0;
+        self.uf4_counter = 0;
+        self.fr_randcount = 0;
+        self.xor_shift32 = 0x1234abcd;
+        self.filter_counter = 0;
+        self.filter_state = 0;
+        self.filter_last_state = 0;
+        self.write_flux = 0;
+        self.pulse_head_position = 0;
+        self.so_delay = 0;
+        self.cycle_index = 0;
+        self.ref_advance = 0;
+    }
+
+    /// The key the head-position caches go by: the slot of the track under the head plus 2
+    /// — `current_half_track` for side 0, so a 1541's key is what it always was, and a side
+    /// change is a different key.
+    #[inline]
+    fn cache_key(&self) -> u32 {
+        (self.track_idx().wrapping_add(2)) as u32
+    }
+
     /// Resolve the current track (= `dptr.GCR_track_start_ptr` / its size). The
     /// TS keeps this as a pointer set by `drive_set_half_track`; here it is
     /// resolved on demand at the same point the TS reads it.
     #[inline]
     fn current_track(&self) -> Option<&GcrTrack> {
-        let idx = (self.current_half_track as usize).wrapping_sub(2);
+        let idx = self.track_idx();
         self.image.as_ref().and_then(|img| img.tracks.get(idx))
     }
 
@@ -566,7 +640,7 @@ impl Rotation {
     pub fn sector_under_head(&self) -> i32 {
         use crate::gcr::{gcr_decode_block, gcr_find_sync};
         // ts:61-62 — ht = current_half_track; raw = gcr.tracks[ht - 2].
-        let idx = (self.current_half_track as usize).wrapping_sub(2);
+        let idx = self.track_idx();
         let raw = match self.image.as_ref().and_then(|img| img.tracks.get(idx)) {
             Some(t) => t,
             None => return -1,
@@ -620,13 +694,13 @@ impl Rotation {
     /// [`sector_under_head`]: Rotation::sector_under_head
     pub fn sector_under_head_cached(&mut self) -> i32 {
         use crate::gcr::gcr_decode_block;
-        let idx = (self.current_half_track as usize).wrapping_sub(2);
+        let idx = self.track_idx();
         let size = match self.image.as_ref().and_then(|img| img.tracks.get(idx)) {
             Some(t) if !t.data.is_empty() && t.size != 0 => t.size,
             _ => return -1,
         };
         let c = &self.sector_cache;
-        if !(c.valid && c.half_track == self.current_half_track && c.gen == self.track_gen && c.size == size) {
+        if !(c.valid && c.half_track == self.cache_key() && c.gen == self.track_gen && c.size == size) {
             let raw = &self.image.as_ref().unwrap().tracks[idx];
             let bits = (size as i64) * 8;
             let bit = |i: i64| (raw.data.get((i >> 3) as usize).copied().unwrap_or(0) >> (7 - (i & 7))) & 1;
@@ -669,7 +743,7 @@ impl Rotation {
                     -1
                 })
                 .collect();
-            self.sector_cache = SectorCache { valid: true, half_track: self.current_half_track, gen: self.track_gen, size, syncs, chain };
+            self.sector_cache = SectorCache { valid: true, half_track: self.cache_key(), gen: self.track_gen, size, syncs, chain };
         }
         let c = &self.sector_cache;
         let bits = (size as i64) * 8;
@@ -700,13 +774,13 @@ impl Rotation {
     /// [`sector_under_head`]: Rotation::sector_under_head
     pub fn block_region_at_head(&mut self) -> Option<(u8, bool)> {
         use crate::gcr::{gcr_decode_block, gcr_find_sync};
-        let idx = (self.current_half_track as usize).wrapping_sub(2);
+        let idx = self.track_idx();
         let size = match self.image.as_ref().and_then(|img| img.tracks.get(idx)) {
             Some(t) if !t.data.is_empty() && t.size != 0 => t.size,
             _ => return None,
         };
         let c = &self.region_cache;
-        if !(c.valid && c.half_track == self.current_half_track && c.gen == self.track_gen && c.size == size) {
+        if !(c.valid && c.half_track == self.cache_key() && c.gen == self.track_gen && c.size == size) {
             let raw = &self.image.as_ref().unwrap().tracks[idx];
             let bits = (size as i64) * 8;
             // (pos, header sector or None for a data block)
@@ -757,7 +831,7 @@ impl Rotation {
             }
             self.region_cache = BlockRegionCache {
                 valid: true,
-                half_track: self.current_half_track,
+                half_track: self.cache_key(),
                 gen: self.track_gen,
                 size,
                 blocks,
@@ -1216,11 +1290,18 @@ impl Rotation {
     // SECTION 6 — drive.c head helpers the engine + via2d wire to (drive.ts)
     // =========================================================================
 
-    /// PORT OF: drive.ts:1153-1225 (drive.c:689-733 drive_set_half_track) for a
-    /// side-0 1541. Clamp [2,84], select `gcr.tracks[num-2]`, rescale the head
+    /// [`Self::set_half_track_side`] on side 0 — the 1541's `drive_set_half_track(num, 0)`.
+    pub fn set_half_track(&mut self, num: u32) {
+        self.set_half_track_side(num, 0);
+    }
+
+    /// PORT OF: drive.ts:1153-1225 (drive.c:689-733 drive_set_half_track). Clamp [2,84]
+    /// (`DRIVE_HALFTRACKS_1541` for the 1541 and 1570, `DRIVE_HALFTRACKS_1571` for the 1571:
+    /// both 84), store the side, select `gcr.tracks[num - 2 + side * tmp]`, rescale the head
     /// offset by the new track size, update the active track size.
-    pub fn set_half_track(&mut self, mut num: u32) {
-        // 1541 family clamp (drive.ts:1161-1171).
+    pub fn set_half_track_side(&mut self, mut num: u32, side: i32) {
+        self.stale_slot = None;
+        // drive.ts:1161-1171.
         if num > DRIVE_HALFTRACKS_1541_U32 {
             num = DRIVE_HALFTRACKS_1541_U32;
         }
@@ -1228,15 +1309,14 @@ impl Rotation {
             num = 2;
         }
 
-        if self.current_half_track != num || self.side != 0 {
+        if self.current_half_track != num || self.side != side {
             self.current_half_track = num;
             // P64 pulse-stream reset is OoS (no-op).
         }
-        self.side = 0;
+        self.side = side;
 
-        // drive.ts:1200-1224. `tmp` (the side multiplier) is 0 for side 0, so
-        // the index is `current_half_track - 2`.
-        let idx = (self.current_half_track as usize).wrapping_sub(2);
+        // drive.ts:1200-1224, with drive.c:719-723's `side * tmp` in the slot.
+        let idx = self.track_idx();
         match self.image.as_ref().and_then(|img| img.tracks.get(idx)) {
             Some(trk) => {
                 let new_size = trk.size;
@@ -1256,6 +1336,17 @@ impl Rotation {
         }
     }
 
+    /// fdd.c:708 `drv->drive->current_half_track = (drv->track + 1) * 2`: the WD's seek pulse
+    /// assigns the half-track and nothing else — no `drive_set_half_track`, so the track the
+    /// engine reads (`GCR_track_start_ptr`, its size, the head offset) stays what the last
+    /// `drive_set_half_track` chose until the next one (a VIA2 step, a side select, an attach).
+    pub fn assign_half_track_raw(&mut self, half_track: u32) {
+        if self.stale_slot.is_none() {
+            self.stale_slot = Some(self.track_idx());
+        }
+        self.current_half_track = half_track;
+    }
+
     /// PORT OF: drive.ts:1231-1242 (drive.c:739-747 drive_move_head). Step the
     /// head by ±1/±2 half-tracks. VICE calls `drive_gcr_data_writeback(drive)`
     /// BEFORE stepping (drive.ts:1235) so any dirty track at the current head
@@ -1264,19 +1355,20 @@ impl Rotation {
     pub fn move_head(&mut self, step: i32) {
         self.drive_gcr_data_writeback();
         let new = (self.current_half_track as i32 + step).max(2) as u32;
-        self.set_half_track(new);
+        // drive.c:743 — the side is kept.
+        self.set_half_track_side(new, self.side);
     }
 
-    /// PORT OF: drive.ts:1253-1367 (drive.c:749-847 drive_gcr_data_writeback) for
-    /// the single-side 1541 G64/D64 path. If the current track is dirty,
-    /// serialize it back into the raw on-disk image bytes via
-    /// [`GcrImage::write_half_track`] and clear the dirty flag.
+    /// PORT OF: drive.ts:1253-1367 (drive.c:749-847 drive_gcr_data_writeback). If the
+    /// current track is dirty, serialize it back into the raw on-disk image bytes via
+    /// [`GcrImage::write_half_track_on_side`] and clear the dirty flag.
     ///
     /// VICE always writes the requested track for GCR images (no extend needed);
-    /// for D64 it writes the in-range track. TRX64 only mounts 35-track D64s and
-    /// fully-populated G64s, so the extend/ask-dialog branches (D71/D81 doubled
-    /// sides, beyond-image track extension) are never reached and are omitted —
-    /// the requested-track write is the live path. Returns whether a flush ran.
+    /// for D64 it writes the in-range track, and a track past the image is dropped under
+    /// the default extend policy (`DRIVE_EXTEND_NEVER`), which the D64 writer's refusal
+    /// of a track past its image amounts to. The one extension that does happen is the
+    /// side-2 write of a D64 in a 1570/1571 (drive.c:779-848; see
+    /// [`GcrImage::write_half_track_on_side`]). Returns whether a flush ran.
     pub fn drive_gcr_data_writeback(&mut self) -> bool {
         // drive.c:759 — `if (drive->image == NULL) return;`
         if self.image.is_none() {
@@ -1291,7 +1383,7 @@ impl Rotation {
         // side is 0 for the 1541, so it is `current_half_track`. We use the
         // recorded `dirty_half_track` (the head position at write time) which
         // equals `current_half_track` here (the flush precedes the step).
-        let half_track = self.dirty_half_track as usize;
+        let half_track = self.folded_half_track(self.dirty_half_track) as usize;
 
         // No write-back target wired (e.g. snapshot-restored disk): the in-memory
         // GCR already carries the write; nothing to serialize.
@@ -1317,7 +1409,7 @@ impl Rotation {
     fn fold_dirty_track(&self, bytes: &mut Vec<u8>, half_track: usize) -> bool {
         match (self.image.as_ref(), self.writeback_kind) {
             (Some(image), Some(kind)) => {
-                image.write_half_track(kind, bytes, half_track, self.read_only != 0);
+                image.write_half_track_on_side(kind, bytes, half_track, self.read_only != 0, self.side);
                 true
             }
             _ => false,
@@ -1331,7 +1423,7 @@ impl Rotation {
     pub fn writeback_image(&self) -> Option<Vec<u8>> {
         let mut bytes = self.writeback_bytes.clone()?;
         if self.image.is_some() && self.gcr_dirty_track != 0 {
-            self.fold_dirty_track(&mut bytes, self.dirty_half_track as usize);
+            self.fold_dirty_track(&mut bytes, self.folded_half_track(self.dirty_half_track) as usize);
         }
         Some(bytes)
     }
@@ -1388,9 +1480,11 @@ impl Rotation {
         // without one (a raw GcrImage, e.g. a synthesised fixture) keep the
         // conservative simple engine, which is what a dxx image gets.
         self.complicated_image_loaded = match writeback.as_ref().map(|(_, k, _)| k) {
-            Some(WritebackKind::G64) => 1,
+            Some(WritebackKind::G64) | Some(WritebackKind::G71) => 1,
             _ => 0,
         };
+        // drive.c:719 — the image type decides where side 1 starts.
+        self.image_g71 = matches!(writeback.as_ref().map(|(_, k, _)| k), Some(WritebackKind::G71));
         self.gcr_current_track_size = 0;
         self.gcr_head_offset = 0;
         match writeback {
@@ -1406,10 +1500,11 @@ impl Rotation {
         }
         self.gcr_dirty_track = 0;
         self.dirty_half_track = 0;
-        // Force track (re)selection at the current half-track.
+        // Force track (re)selection at the current half-track, on the side it is on
+        // (driveimage.c:186 `drive_set_half_track(current_half_track, side)`).
         let ht = self.current_half_track;
         self.current_half_track = 0; // force the != check in set_half_track
-        self.set_half_track(ht);
+        self.set_half_track_side(ht, self.side);
         self.attach_clk = if clk == 0 { 1 } else { clk };
         // driveimage.c:187 — an attach while the last detach is still on record opens
         // the attach-after-detach window too.
@@ -1468,6 +1563,7 @@ impl Rotation {
         self.gcr_head_offset = 0;
         self.writeback_bytes = None;
         self.writeback_kind = None;
+        self.image_g71 = false;
         self.gcr_dirty_track = 0;
         self.dirty_half_track = 0;
     }
@@ -1587,7 +1683,7 @@ mod tests {
     fn block_region_is_the_block_the_head_is_in() {
         let mut r = Rotation::new();
         r.attach(blank_image(), 0);
-        let idx = (r.current_half_track as usize) - 2;
+        let idx = r.track_idx();
         let raw = r.image.as_ref().unwrap().tracks[idx].clone();
         let bits = (raw.size as i64) * 8;
         let h0 = crate::gcr::gcr_find_sync(&raw, 0, bits);
@@ -1610,7 +1706,7 @@ mod tests {
     fn block_region_finds_a_sync_across_the_index() {
         let mut r = Rotation::new();
         r.attach(blank_image(), 0);
-        let idx = (r.current_half_track as usize) - 2;
+        let idx = r.track_idx();
         let (h0, n) = {
             let raw = &r.image.as_ref().unwrap().tracks[idx];
             let bits = (raw.size as i64) * 8;
@@ -1699,6 +1795,163 @@ mod tests {
         // module-doc comment was wrong; the helper itself returned 1_000_000).
         let r = Rotation::new();
         assert_eq!(r.rpmscale(), 1_000_000);
+    }
+
+
+    // ── Spec 924 step 3 — the side, the index, rotation_init, 2 MHz ──────────
+
+    /// A D71 of 1366 distinct blocks (block `n`, byte `k` = `(n * 7 + k) % 251`).
+    fn synthetic_d71() -> Vec<u8> {
+        let mut b = vec![0u8; crate::gcr::D71_FILE_SIZE];
+        for blk in 0..crate::gcr::NUM_BLOCKS_1571 {
+            for k in 0..256 {
+                b[blk * 256 + k] = ((blk * 7 + k) % 251) as u8;
+            }
+        }
+        b[crate::gcr::d71_linear_sector(18, 0).unwrap() * 256 + 3] = 0x80;
+        b
+    }
+
+    /// drive.c:689-733 — side 1 of a D71 starts at slot 70, of a G71 at slot 84, and the
+    /// head's active track size follows the slot it lands on. Side 0 is the 1541's index.
+    #[test]
+    fn the_track_index_follows_the_side_and_the_image_type() {
+        let d71 = synthetic_d71();
+        let mut r = Rotation::new();
+        r.attach_with_writeback(GcrImage::from_d71(&d71), 0, Some((d71.clone(), WritebackKind::D71, false)));
+        assert_eq!((r.side, r.track_idx()), (0, 34), "attach parks at half-track 36 on side 0");
+        r.set_half_track_side(2, 1);
+        assert_eq!(r.track_idx(), 70, "a D71's side 1 starts at slot 70");
+        assert_eq!(r.gcr_current_track_size, r.image.as_ref().unwrap().tracks[70].size);
+        assert_eq!(r.folded_half_track(2), 72);
+        r.set_half_track_side(36, 0);
+        assert_eq!(r.track_idx(), 34);
+        assert_eq!(r.folded_half_track(36), 36);
+        // move_head keeps the side (drive.c:743).
+        r.set_half_track_side(10, 1);
+        r.move_head(2);
+        assert_eq!((r.current_half_track, r.side, r.track_idx()), (12, 1, 80));
+
+        let mut hdr = vec![0u8; 12 + 168 * 8];
+        hdr[..8].copy_from_slice(b"GCR-1571");
+        hdr[9] = 168;
+        hdr[10] = 0x0c;
+        hdr[11] = 0x1e;
+        let mut g = Rotation::new();
+        g.attach_with_writeback(GcrImage::from_g71(&hdr), 0, Some((hdr.clone(), WritebackKind::G71, false)));
+        assert_eq!(g.complicated_image_loaded, 1, "a G71 runs the circuit (driveimage.c:222)");
+        g.set_half_track_side(2, 1);
+        assert_eq!(g.track_idx(), 84, "a G71's side 1 starts at slot 84");
+        g.detach();
+        g.set_half_track_side(2, 1);
+        assert_eq!(g.track_idx(), 70, "no image: 70");
+    }
+
+    /// A D71 is the simple engine (driveimage.c:222-224: G64, G71 and P64 only are complicated).
+    #[test]
+    fn a_d71_runs_the_simple_engine_and_a_g64_the_circuit() {
+        let d71 = synthetic_d71();
+        let mut r = Rotation::new();
+        r.attach_with_writeback(GcrImage::from_d71(&d71), 0, Some((d71, WritebackKind::D71, false)));
+        assert_eq!(r.complicated_image_loaded, 0);
+    }
+
+    /// A write on side 2 is folded into the D71 file at the sector index of track
+    /// `ht / 2 + 35` — and only there.
+    #[test]
+    fn a_write_on_side_two_lands_in_the_d71_file() {
+        let d71 = synthetic_d71();
+        let mut r = Rotation::new();
+        r.attach_with_writeback(GcrImage::from_d71(&d71), 0, Some((d71.clone(), WritebackKind::D71, false)));
+        r.attach_clk = 0;
+        r.set_half_track_side(36, 1); // side 2, track 18 → D71 track 53
+        assert_eq!(r.track_idx(), 34 + 70);
+        // Change a data byte of track 53 in the GCR the way a sector write would: re-encode
+        // sector 4 of track 53 with new content.
+        let slot = r.track_idx();
+        let mut sector = [0xa5u8; 256];
+        sector[0] = 0x42;
+        {
+            let img = r.image.as_mut().unwrap();
+            assert_eq!(crate::gcr::gcr_write_sector(&mut img.tracks[slot], &sector, 4), crate::gcr::CBMDOS_FDC_ERR_OK);
+        }
+        r.write_next_bit(0); // marks the track dirty (and rewrites one bit)
+        assert!(r.has_dirty_track());
+        assert_eq!(r.dirty_half_track, 36);
+        assert!(r.drive_gcr_data_writeback());
+        let out = r.writeback_bytes.as_ref().unwrap();
+        let lin = crate::gcr::d71_linear_sector(53, 4).unwrap();
+        assert_eq!(&out[lin * 256..lin * 256 + 256], &sector[..], "the sector is in the file");
+        // Every block outside track 53 is as it was.
+        let t53 = crate::gcr::d71_linear_sector(53, 0).unwrap();
+        for blk in 0..crate::gcr::NUM_BLOCKS_1571 {
+            if (t53..t53 + 19).contains(&blk) {
+                continue;
+            }
+            assert_eq!(&out[blk * 256..blk * 256 + 256], &d71[blk * 256..blk * 256 + 256], "block {blk}");
+        }
+        assert_eq!(r.writeback_gen, 1);
+    }
+
+    /// rotation.c:93-109 — `rotation_init` sets the speed switch and zeroes the circuit's
+    /// counters, and leaves what `rotation_reset` owns alone.
+    #[test]
+    fn rotation_init_sets_the_frequency_and_zeroes_the_counters() {
+        let mut r = Rotation::new();
+        r.accum = 7;
+        r.ue7_counter = 3;
+        r.uf4_counter = 5;
+        r.fr_randcount = 9;
+        r.filter_counter = 2;
+        r.filter_state = 1;
+        r.filter_last_state = 1;
+        r.write_flux = 1;
+        r.pulse_head_position = 11;
+        r.so_delay = 4;
+        r.cycle_index = 8;
+        r.ref_advance = 99;
+        r.xor_shift32 = 1;
+        r.last_read_data = 0x155;
+        r.bit_counter = 6;
+        r.seed = 77;
+        r.speed_zone = 2;
+        r.rotation_last_clk = 1234;
+        r.init(1);
+        assert_eq!(r.frequency, 1);
+        assert_eq!(
+            (r.accum, r.ue7_counter, r.uf4_counter, r.fr_randcount, r.filter_counter, r.filter_state, r.filter_last_state),
+            (0, 0, 0, 0, 0, 0, 0)
+        );
+        assert_eq!((r.write_flux, r.pulse_head_position, r.so_delay, r.cycle_index, r.ref_advance), (0, 0, 0, 0, 0));
+        assert_eq!(r.xor_shift32, 0x1234abcd);
+        assert_eq!((r.last_read_data, r.bit_counter, r.seed, r.speed_zone, r.rotation_last_clk), (0x155, 6, 77, 2, 1234));
+        r.init(0);
+        assert_eq!(r.frequency, 0);
+    }
+
+    /// rotation.c:572-613 and :1019-1100 — at `frequency = 1` the platter turns half as far
+    /// per drive cycle (the same time passes in twice the cycles): both engines.
+    #[test]
+    fn at_two_mhz_the_disk_turns_half_as_far_per_drive_cycle() {
+        let d64 = synthetic_d64();
+        let mk = |freq: usize, g64: bool| {
+            let mut r = Rotation::new();
+            let img = GcrImage::from_d64(&d64);
+            r.attach_with_writeback(img, 0, Some((d64.clone(), if g64 { WritebackKind::G64 } else { WritebackKind::D64 }, false)));
+            r.attach_clk = 0;
+            r.complicated_image_loaded = g64 as i32;
+            r.byte_ready_active |= BRA_MOTOR_ON;
+            r.init(freq);
+            r.rotation_last_clk = 0;
+            r.rotate_disk(80_000);
+            r.gcr_head_offset as i64
+        };
+        for g64 in [false, true] {
+            let full = mk(0, g64);
+            let half = mk(1, g64);
+            assert!(full > 1000, "the head moved (circuit={g64}): {full}");
+            assert!((full - 2 * half).abs() <= 16, "circuit={g64}: 1 MHz moved {full} bits, 2 MHz {half}");
+        }
     }
 
     // ── write-back wiring ────────────────────────────────────────────────────
@@ -1861,5 +2114,38 @@ mod tests {
         r.drive_gcr_data_writeback();
         // Read-only → write_dxx_half_track returned -1, bytes unchanged.
         assert_eq!(r.writeback_bytes.as_ref().unwrap(), &d64, "read-only image untouched");
+    }
+
+    /// Spec 924 open point 1 — fdd.c:708: a WD seek pulse moves `current_half_track` and nothing
+    /// else, so the engine keeps reading the track of the last `drive_set_half_track`, and its
+    /// size and head offset stay too, until the next `set_half_track` (a VIA2 step, a side select,
+    /// an attach) brings the pointer to where the number already is.
+    #[test]
+    fn a_wd_seek_pulse_leaves_the_track_pointer_where_it_was() {
+        let d64 = synthetic_d64();
+        let mut r = Rotation::new();
+        r.attach_with_writeback(GcrImage::from_d64(&d64), 0, Some((d64.clone(), WritebackKind::D64, false)));
+        r.set_half_track(36);
+        let idx = r.track_idx();
+        assert_eq!(idx, 34);
+        let size = r.gcr_current_track_size;
+        r.assign_half_track_raw(40);
+        assert_eq!(r.current_half_track, 40, "the number moved: PA0 and the write-back see it");
+        assert_eq!(r.track_idx(), idx, "the data under the head did not");
+        assert_eq!(r.gcr_current_track_size, size);
+        r.assign_half_track_raw(44);
+        assert_eq!(r.track_idx(), idx, "a second pulse keeps the first pointer");
+        // A write lands in the old track's data, and is recorded against the new number.
+        r.write_next_bit(1);
+        assert!(r.has_dirty_track());
+        assert_eq!(r.dirty_half_track, 44);
+        r.set_half_track(44);
+        assert_eq!(r.track_idx(), 42, "the next drive_set_half_track resolves it");
+        assert_ne!(r.gcr_current_track_size, 0);
+        // The 1541 never gets a stale slot: its number and its pointer always agree.
+        let mut q = Rotation::new();
+        q.attach_with_writeback(GcrImage::from_d64(&d64), 0, Some((d64.clone(), WritebackKind::D64, false)));
+        q.move_head(2);
+        assert_eq!(q.track_idx(), q.current_half_track as usize - 2);
     }
 }

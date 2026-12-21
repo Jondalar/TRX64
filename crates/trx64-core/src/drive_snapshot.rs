@@ -49,7 +49,7 @@
 //!     placeholder. The resume needs CLK + regs + RAM + VIA + GCR head, which IS
 //!     captured; the byte-exact gates are the guard (ADR-077).
 
-use crate::drive::{DiskImage, DiskKind, Drive1541};
+use crate::drive::{Board, DiskImage, DiskKind, Drive1541};
 use crate::gcr::GcrImage;
 use crate::vice_snapshot_stream::{snapshot_version_is_bigger, SnapshotT};
 use crate::viacore;
@@ -90,6 +90,9 @@ const MAX_TRACKS_1571: u32 = 70;
 /// VICE drive type for the 1541 (drivetypes.ts DRIVE_TYPE_1541). Stamped into the
 /// DRIVE module `type` dword so a c64re read re-enables the 1541 path.
 const DRIVE_TYPE_1541: u32 = 1541;
+/// The 1570's and 1571's (VICE `DRIVE_TYPE_1570` / `DRIVE_TYPE_1571`).
+const DRIVE_TYPE_1570: u32 = 1570;
+const DRIVE_TYPE_1571: u32 = 1571;
 
 /// VICE sync_factor for PAL (MachineVideoStandard → sync_factor in the DRIVE
 /// module). The c64re facade reports `MachineVideoStandard = MACHINE_SYNC_PAL = 0`.
@@ -136,6 +139,9 @@ pub fn capture_drive1541(drive: &mut Drive1541) -> Vec<u8> {
     // lag for the undump to rotate. It is the rotation any VIA2 access would do now;
     // the rotation is the same whether it runs in one stretch or two.
     drive.snapshot_catch_up_rotation();
+    if drive.board_1571().is_some() {
+        return capture_1571(drive);
+    }
     let mut s = SnapshotT::create_in_memory();
     write_drive_module(drive, &mut s);
     // VICE drive_snapshot_write_module walks ALL NUM_DISK_UNITS (drives 8..11) and
@@ -175,8 +181,14 @@ pub fn restore_drive1541(drive: &mut Drive1541, blob: &[u8]) -> Result<(), Strin
     if blob_drive_type(blob) == Some(DRIVE_TYPE_1581) {
         return restore_1581(drive, blob);
     }
-    if drive.board_1581().is_some() {
-        drive.force_board_type(crate::iec::DriveType::Drive1541);
+    // Spec 924 — a 1570/1571 blob puts that board in the position; anything else a 1541.
+    let board = match blob_drive_type(blob) {
+        Some(DRIVE_TYPE_1571) => Board::B1571,
+        Some(DRIVE_TYPE_1570) => Board::B1570,
+        _ => Board::B1541,
+    };
+    if drive.board() != board {
+        drive.force_board(board);
     }
     let mut s = SnapshotT::open_in_memory(blob);
     // VICE drive_snapshot_read_module order: the DRIVE module (GCR_head_offset read
@@ -193,10 +205,17 @@ pub fn restore_drive1541(drive: &mut Drive1541, blob: &[u8]) -> Result<(), Strin
     // track is set first too, so that rotate reads the captured track.
     let head = read_drive_module(drive, &mut s)?;
     if let Some((half_track, gcr_head_offset)) = head {
+        // drive-snapshot.c:607-616 — on a 1570/1571 a word past DRIVE_HALFTRACKS_1571 + 1 is
+        // side 1 (the writer's `current_half_track + side * 84`).
+        let (half_track, side) = if board.is_1571_board() && half_track > DRIVE_HALFTRACKS_1571 + 1 {
+            (half_track - DRIVE_HALFTRACKS_1571, 1)
+        } else {
+            (half_track, 0)
+        };
         // drive_set_half_track re-resolves the active track size + GCR_track_start_ptr
         // (and rescales the old offset, which the saved one then replaces).
-        drive.rotation.set_half_track(half_track);
-        drive.rotation.gcr_head_offset = gcr_head_offset;
+        drive.rotation_mut().set_half_track_side(half_track, side);
+        drive.rotation_mut().gcr_head_offset = gcr_head_offset;
     }
     let carried_int = read_drivecpu_module(drive, &mut s)?;
     read_via_modules(drive, &mut s)?;
@@ -269,14 +288,18 @@ fn write_drive_module(drive: &mut Drive1541, s: &mut SnapshotT) {
     // sync_factor (MachineVideoStandard) — the machine's standard.
     s.smw_dw(&mut m, machine_sync_of(drive));
 
-    let r = &drive.rotation;
+    let r = drive.rotation();
     let half_track_word =
         (r.current_half_track + (r.side as u32) * DRIVE_HALFTRACKS_1571) & 0xffff;
+    // `unit->clock_frequency`: 1 for the 1541, the board's field (1 or 2) for a 1570/1571.
+    let (clock_frequency, drive_type) = match drive.board_1571() {
+        Some(b) => (b.clock_frequency as u8, if b.is_1570() { DRIVE_TYPE_1570 } else { DRIVE_TYPE_1571 }),
+        None => (1, DRIVE_TYPE_1541),
+    };
 
     s.smw_clock(&mut m, r.attach_clk);
     s.smw_b(&mut m, r.byte_ready_level);
-    // clock_frequency = 1 for the 1541 (unit.clock_frequency).
-    s.smw_b(&mut m, 1);
+    s.smw_b(&mut m, clock_frequency);
     s.smw_w(&mut m, half_track_word as u16);
     s.smw_clock(&mut m, r.detach_clk);
     // extend_image_policy — TRX64 has no extend policy; emit 0.
@@ -296,7 +319,7 @@ fn write_drive_module(drive: &mut Drive1541, s: &mut SnapshotT) {
     // this field, then snap_speed_zone overwrites it — so this slot MUST be
     // speed_zone for byte-exact wire parity.)
     s.smw_dw(&mut m, r.speed_zone as u32);
-    s.smw_dw(&mut m, DRIVE_TYPE_1541);
+    s.smw_dw(&mut m, drive_type);
 
     // snap_* rotation fields.
     s.smw_dw(&mut m, r.accum);
@@ -379,7 +402,7 @@ fn read_drive_module(
 
     let attach_clk = rclk!();
     let byte_ready_level = rb!();
-    let _clock_frequency = rb!();
+    let clock_frequency = rb!();
     let half_track_word = rw!() as u32;
     let detach_clk = rclk!();
     let _extend_image_policy = rb!();
@@ -426,7 +449,12 @@ fn read_drive_module(
     // Apply every rotation field EXCEPT the head position (current_half_track +
     // gcr_head_offset), which the caller sets next, before the VIA read. side handling (drive-snapshot.c:607-616) is 1571
     // only; the 1541 keeps side 0, so half_track_word == current_half_track.
-    let r = &mut drive.rotation;
+    if let Some(b) = drive.board_1571_mut() {
+        // `unit->clock_frequency` is read straight into the unit (drive-snapshot.c:419);
+        // `rotation.frequency` follows through VIA1's undump_pra.
+        b.clock_frequency = clock_frequency as u32;
+    }
+    let r = drive.rotation_mut();
     r.attach_clk = attach_clk;
     r.attach_detach_clk = attach_detach_clk;
     r.detach_clk = detach_clk;
@@ -480,14 +508,17 @@ fn read_drive_module(
 fn write_drivecpu_module(drive: &mut Drive1541, s: &mut SnapshotT) {
     let mut m = s.module_create("DRIVECPU0", DRIVECPU_SNAP_MAJOR, DRIVECPU_SNAP_MINOR);
 
-    let clk = drive.core.clk;
-    let a = drive.core.reg_a;
-    let x = drive.core.reg_x;
-    let y = drive.core.reg_y;
-    let sp = drive.core.reg_sp;
-    let pc = drive.core.reg_pc;
-    let status = drive.core.status();
-    let last_opcode_info = drive.core.last_opcode_info;
+    let core = drive.snap_core();
+    let clk = core.clk;
+    let a = core.reg_a;
+    let x = core.reg_x;
+    let y = core.reg_y;
+    let sp = core.reg_sp;
+    let pc = core.reg_pc;
+    let status = core.status();
+    let last_opcode_info = core.last_opcode_info;
+    // The 1541 has no mirror of `cpu_last_data` and writes 0; a 1570/1571 carries its own.
+    let cpu_last_data = drive.board_1571().map(|b| b.cpu_last_data).unwrap_or(0);
     let cycle_accum = drive.snapshot_sync_accum() as u64;
     let stop_clk = drive.snapshot_stop_clk();
 
@@ -506,10 +537,9 @@ fn write_drivecpu_module(drive: &mut Drive1541, s: &mut SnapshotT) {
     // last_exc_cycles — VICE drivesync field; no TRX64 mirror, emit 0.
     s.smw_clock(&mut m, 0);
     s.smw_clock(&mut m, stop_clk);
-    // cpu_last_data — no TRX64 mirror, emit 0.
-    s.smw_b(&mut m, 0);
+    s.smw_b(&mut m, cpu_last_data);
 
-    // ARRAY drive RAM (0x800 for the 1541).
+    // ARRAY drive RAM (0x800 for the 1541 and the 1570/1571; the expansion is not carried).
     let ram = *drive.snapshot_ram();
     s.smw_ba(&mut m, &ram, 0x800);
 
@@ -517,7 +547,7 @@ fn write_drivecpu_module(drive: &mut Drive1541, s: &mut SnapshotT) {
     // so nothing ever steals its cycles: num_last_stolen_cycles and
     // last_stolen_cycles_clk keep interrupt_cpu_status_reset's 0 (only dma.c sets
     // them, for the main CPU) and TRX64's IntStatus has no field for them.
-    let int = &drive.int;
+    let int = drive.snap_int();
     s.smw_clock(&mut m, int.irq_clk);
     s.smw_clock(&mut m, int.nmi_clk);
     s.smw_clock(&mut m, int.irq_pending_clk);
@@ -579,7 +609,7 @@ fn read_drivecpu_module(drive: &mut Drive1541, s: &mut SnapshotT) -> Result<bool
     let cycle_accum = rclk!();
     let _last_exc_cycles = rclk!();
     let stop_clk = rclk!();
-    let _cpu_last_data = rb!();
+    let cpu_last_data = rb!();
 
     // ARRAY drive RAM (0x800).
     let mut ram = [0u8; 0x800];
@@ -609,29 +639,36 @@ fn read_drivecpu_module(drive: &mut Drive1541, s: &mut SnapshotT) -> Result<bool
 
     s.module_close(&m);
 
-    drive.core.clk = clk;
-    drive.core.reg_a = a;
-    drive.core.reg_x = x;
-    drive.core.reg_y = y;
-    drive.core.reg_sp = sp;
-    drive.core.reg_pc = pc;
-    drive.core.set_status_composite(status);
-    drive.core.last_opcode_info = last_opcode_info;
+    {
+        let core = drive.snap_core_mut();
+        core.clk = clk;
+        core.reg_a = a;
+        core.reg_x = x;
+        core.reg_y = y;
+        core.reg_sp = sp;
+        core.reg_pc = pc;
+        core.set_status_composite(status);
+        core.last_opcode_info = last_opcode_info;
+    }
+    if let Some(b) = drive.board_1571_mut() {
+        b.cpu_last_data = cpu_last_data;
+    }
     drive.snapshot_set_sync_accum((cycle_accum & 0xffff_ffff) as u32);
     drive.snapshot_set_stop_clk(stop_clk);
     *drive.snapshot_ram_mut() = ram;
 
     // interrupt_cpu_status_reset (IntStatus::new), keeping the opcode-info mirror
     // in step with the core as VICE keeps `last_opcode_info_ptr` across the reset.
-    drive.int = crate::drive_6510core::IntStatus::new();
-    drive.int.last_opcode_info_ptr = last_opcode_info;
+    let int = drive.snap_int_mut();
+    *int = crate::drive_6510core::IntStatus::new();
+    int.last_opcode_info_ptr = last_opcode_info;
     if let Some((irq_clk, nmi_clk, irq_pending_clk, nirq, nnmi, global_pending_int)) = int_block {
-        drive.int.irq_clk = irq_clk;
-        drive.int.nmi_clk = nmi_clk;
-        drive.int.irq_pending_clk = irq_pending_clk;
-        drive.int.nirq = nirq;
-        drive.int.nnmi = nnmi;
-        drive.int.global_pending_int = global_pending_int;
+        int.irq_clk = irq_clk;
+        int.nmi_clk = nmi_clk;
+        int.irq_pending_clk = irq_pending_clk;
+        int.nirq = nirq;
+        int.nnmi = nnmi;
+        int.global_pending_int = global_pending_int;
     }
 
     Ok(carried_int)
@@ -643,6 +680,34 @@ fn read_drivecpu_module(drive: &mut Drive1541, s: &mut SnapshotT) -> Result<bool
 //
 // drive_snapshot.c order (machine_drive_snapshot_write → iec_drive_snapshot_write
 // then iecieee_drive_snapshot_write): VIA1 (1541VIA1D0) first, then VIA2 (VIA2D0).
+
+/// Spec 924 — the blob of a 1570/1571: DRIVE8, the stub units, DRIVECPU0, then VIA1, the CIA and
+/// VIA2 in the order `iec_drive_snapshot_write` + `iecieee_drive_snapshot_write` write them
+/// (iec.c:271-290); the WD1770 is not a module of this board. The CIA module brings its timers
+/// and delay line up to the drive clock first, so it is taken before the CPU is written — the
+/// interrupt status the CPU module carries then includes what it raised — and placed between
+/// the VIAs.
+fn capture_1571(drive: &mut Drive1541) -> Vec<u8> {
+    let mut cia = SnapshotT::create_in_memory();
+    drive.board_1571_mut().expect("a 1570/1571 board").snapshot_write_cia(&mut cia);
+    let mut s = SnapshotT::create_in_memory();
+    write_drive_module(drive, &mut s);
+    write_drive_stub_module(&mut s, 9);
+    write_drive_stub_module(&mut s, 10);
+    write_drive_stub_module(&mut s, 11);
+    write_drivecpu_module(drive, &mut s);
+    drive.snapshot_via1(|ctx, b| {
+        viacore::viacore_snapshot_write_module(ctx, b, &mut s);
+    });
+    let cia_bytes = cia.to_bytes();
+    s.buf.truncate(s.pos);
+    s.buf.extend_from_slice(&cia_bytes);
+    s.pos = s.buf.len();
+    drive.snapshot_via2(|ctx, b| {
+        viacore::viacore_snapshot_write_module(ctx, b, &mut s);
+    });
+    s.to_bytes()
+}
 
 fn write_via_modules(drive: &mut Drive1541, s: &mut SnapshotT) {
     drive.snapshot_via1(|ctx, b| {
@@ -657,6 +722,10 @@ fn read_via_modules(drive: &mut Drive1541, s: &mut SnapshotT) -> Result<(), Stri
     let rc1 = drive.snapshot_via1(|ctx, b| viacore::viacore_snapshot_read_module(ctx, b, s));
     if rc1 < 0 {
         return Err("drive_snapshot: VIA1 (1541VIA1D0) read failed".into());
+    }
+    // iec.c:271-290 — a 1570/1571 has its CIA between the two VIAs.
+    if let Some(b) = drive.board_1571_mut() {
+        b.snapshot_read_cia(s)?;
     }
     let rc2 = drive.snapshot_via2(|ctx, b| viacore::viacore_snapshot_read_module(ctx, b, s));
     if rc2 < 0 {
@@ -678,17 +747,29 @@ fn read_via_modules(drive: &mut Drive1541, s: &mut SnapshotT) -> Result<(), Stri
 /// Build the `driveDiskImage` blob (= c64re `drive1541.snapshotDiskImage()`), or
 /// `None` when no GCR image is loaded.
 pub fn capture_drive_disk_image(drive: &Drive1541) -> Option<Vec<u8>> {
+    capture_drive_disk_image_slots(drive, None)
+}
+
+/// [`capture_drive_disk_image`] with the slot count the module carries. A 1541 carries 140 and
+/// ignores `slots`. A 1570/1571 carries all [`MAX_GCR_TRACKS`] (168) by default — a G71 has
+/// its second side in slots 84.. — and the VICE-format `.vsf` export passes `Some(140)`, the
+/// bound VICE's own reader allocates (`MAX_TRACKS_1571 * 2`, drive-snapshot.c:146).
+pub fn capture_drive_disk_image_slots(drive: &Drive1541, slots: Option<u32>) -> Option<Vec<u8>> {
     if drive.board_1581().is_some() {
         return capture_image_1581(drive);
     }
-    let img = drive.rotation.image.as_ref()?;
-    if drive.rotation.gcr_image_loaded == 0 {
+    let img = drive.rotation().image.as_ref()?;
+    if drive.rotation().gcr_image_loaded == 0 {
         return None;
     }
     let mut s = SnapshotT::create_in_memory();
     let mut m = s.module_create("GCRIMAGE0", GCRIMAGE_SNAP_MAJOR, GCRIMAGE_SNAP_MINOR);
 
-    let num_half_tracks = MAX_TRACKS_1571 * 2; // 140
+    let num_half_tracks = match (drive.board_1571(), slots) {
+        (Some(_), None) => MAX_GCR_TRACKS, // 168: a G71's side 2 sits at slot 84.
+        (Some(_), Some(n)) => n.min(MAX_GCR_TRACKS),
+        (None, _) => MAX_TRACKS_1571 * 2, // 140
+    };
 
     s.smw_dw(&mut m, num_half_tracks);
 
@@ -715,7 +796,7 @@ pub fn capture_drive_disk_image(drive: &Drive1541) -> Option<Vec<u8>> {
         }
     }
     // 3.2 — which rotation engine the drive runs, at the end of the module.
-    s.smw_b(&mut m, drive.rotation.complicated_image_loaded as u8);
+    s.smw_b(&mut m, drive.rotation().complicated_image_loaded as u8);
 
     s.module_close(&m);
     Some(s.to_bytes())
@@ -755,7 +836,7 @@ pub fn restore_drive_disk_image(drive: &mut Drive1541, blob: &[u8]) -> Result<()
     // IS the 0-based slot index (no offset — see capture_drive_disk_image): entry
     // `i` ↔ `image.tracks[i]`. Grow the slot vector to cover the written range.
     let img = drive
-        .rotation
+        .rotation_mut()
         .image
         .get_or_insert_with(|| GcrImage { tracks: Vec::new() });
     if img.tracks.len() < num_half_tracks as usize {
@@ -785,7 +866,7 @@ pub fn restore_drive_disk_image(drive: &mut Drive1541, blob: &[u8]) -> Result<()
             t.size = 0;
         }
     }
-    drive.rotation.invalidate_block_regions();
+    drive.rotation_mut().invalidate_block_regions();
     // Which rotation engine runs: a D64 starts on the simple one and switches to the
     // GCR circuit for good at its first write (rotation.c:1098); a G64 runs the
     // circuit from the attach. VICE's drive_snapshot_read_gcrimage_module sets 1
@@ -800,8 +881,8 @@ pub fn restore_drive_disk_image(drive: &mut Drive1541, blob: &[u8]) -> Result<()
     };
     s.module_close(&m);
 
-    drive.rotation.gcr_image_loaded = 1;
-    drive.rotation.complicated_image_loaded = complicated;
+    drive.rotation_mut().gcr_image_loaded = 1;
+    drive.rotation_mut().complicated_image_loaded = complicated;
     // Re-resolve the active track size for the current head WITHOUT rescaling the
     // head offset. The drive1541 blob already restored `current_half_track` +
     // `gcr_head_offset` via its own drive_set_half_track + the explicit head value;
@@ -809,15 +890,15 @@ pub fn restore_drive_disk_image(drive: &mut Drive1541, blob: &[u8]) -> Result<()
     // track-size ratio and corrupt it. VICE's drive_snapshot_read_gcrimage_module
     // likewise only swaps the track buffers — the head is set elsewhere. So just
     // point `gcr_current_track_size` at the current track's overlaid size.
-    let slot = (drive.rotation.current_half_track as usize).wrapping_sub(2);
+    let slot = drive.rotation().track_idx();
     let cur_size = drive
-        .rotation
+        .rotation()
         .image
         .as_ref()
         .and_then(|img| img.tracks.get(slot))
         .map(|t| t.size)
         .unwrap_or(0);
-    drive.rotation.gcr_current_track_size = cur_size;
+    drive.rotation_mut().gcr_current_track_size = cur_size;
 
     Ok(())
 }

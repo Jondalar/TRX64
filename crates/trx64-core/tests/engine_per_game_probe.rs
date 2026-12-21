@@ -39,8 +39,8 @@ fn engine(m: &Machine) -> &'static str {
 /// What VICE would be on for this image type, per driveimage.c:222.
 fn vice_engine(kind: &DiskKind) -> &'static str {
     match kind {
-        DiskKind::G64 => "rotation_1541_gcr (circuit)",
-        DiskKind::D64 => "rotation_1541_simple",
+        DiskKind::G64 | DiskKind::G71 => "rotation_1541_gcr (circuit)",
+        DiskKind::D64 | DiskKind::D71 => "rotation_1541_simple",
         DiskKind::D81 => "no rotation (a 1581)",
     }
 }

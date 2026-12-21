@@ -310,7 +310,7 @@ fn a_drivecpu_1_3_blob_restores_with_the_interrupt_status_reset() {
     assert_eq!(d.ram(), m.drive8.ram());
     let int = &d.int;
     assert_eq!(int.nirq, 0, "reset: no source counted");
-    assert_eq!(int.pending_int, [0, 0], "reset: no source pending");
+    assert_eq!(int.pending_int, [0, 0, 0], "reset: no source pending (VIA1, VIA2, and the 1570/1571 CIA's slot)");
     assert_eq!(int.nnmi, 0);
     assert_eq!(int.irq_pending_clk, u64::MAX, "reset: no IRQ tail armed");
 

@@ -93,10 +93,13 @@ pub fn rom_dirs_for(rom_dir: &Path) -> Vec<std::path::PathBuf> {
     std::iter::once(rom_dir.to_path_buf()).chain(rom_dir_candidates()).collect()
 }
 
-/// Boot `m` from `rom_dir`, then find the 1581 DOS per file in every ROM directory.
+/// Boot `m` from `rom_dir`, then find the 1581, 1571 and 1570 DOS per file in every ROM directory.
 pub fn boot_machine(m: &mut trx64_core::Machine, rom_dir: &Path) -> Result<(), trx64_core::RomError> {
     m.boot_from_dir(rom_dir)?;
-    m.find_1581_dos(&rom_dirs_for(rom_dir));
+    let dirs = rom_dirs_for(rom_dir);
+    m.find_1581_dos(&dirs);
+    m.find_1571_dos(&dirs);
+    m.find_1570_dos(&dirs);
     Ok(())
 }
 
@@ -118,6 +121,8 @@ pub fn rom_missing_help(tried: &Path, err: &dyn std::fmt::Display) -> String {
            dos1541-325302-01+901229-05.bin   (or the alias 1541.bin)\n\
          Optional — a drive switched to a 1581 needs it; looked up in every directory below:\n  \
            dos1581-318045-02.bin   (or 1581.bin / 1581.rom)\n\
+         Optional — a drive switched to a 1571 or a 1570 needs its own:\n  \
+           dos1571-310654-05.bin   dos1570-315090-01.bin\n\
          \n\
          Point trx64cli at them, either way:\n  \
            trx64cli --rom-dir /path/to/roms ...\n  \
