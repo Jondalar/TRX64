@@ -1616,7 +1616,7 @@ impl Drive1541 {
             DiskKind::D64 => (Some(GcrImage::from_d64(&image.bytes)), WritebackKind::D64),
             DiskKind::G64 => (Some(GcrImage::from_g64(&image.bytes)), WritebackKind::G64),
             DiskKind::D81 => (None, WritebackKind::D64),
-            DiskKind::D71 | DiskKind::G71 => unreachable!("a D71/G71 fits a 1571 board only, and none is built yet"),
+            DiskKind::D71 | DiskKind::G71 => unreachable!("a D71/G71 fits a 1571 board only, and the 1571 board attaches it itself"),
         };
         if let Some(gcr) = gcr {
             // Wire the raw on-disk image bytes as the write-back target so a
