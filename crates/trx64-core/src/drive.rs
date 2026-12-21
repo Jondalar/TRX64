@@ -248,6 +248,7 @@ impl<'a> DriveBus<'a> {
             number: self.number,
             iecbus: self.via1_iecbus,
             irq: self.via1_irq,
+            board: None,
         };
         f(self.via1, &mut backend)
     }
@@ -634,7 +635,7 @@ pub const DOS1581_FILES: [&str; 3] = ["dos1581-318045-02.bin", "1581.bin", "1581
 /// alarms). Sets `int_num = 0` (the drive VIA1 is interrupt source 0; VIA2 is 1)
 /// and the VICE names. The VIA1 is then cold-reset by `cold_reset()` via
 /// `viacore_reset`. The `v_iecbus` pointer is the drive's owned `IecbusT`.
-fn new_via1_ctx() -> ViaContext {
+pub(crate) fn new_via1_ctx() -> ViaContext {
     let mut via = ViaContext::new();
     // via1d1541.ts:904-905 — myname / my_module_name (drive unit 8 → number 0).
     via.myname = Some("1541Drive0Via1".to_string());
@@ -1305,6 +1306,7 @@ impl Drive1541 {
                 number: dnr,
                 iecbus: &mut self.via1_iecbus,
                 irq: &mut self.via1_irq,
+                board: None,
             };
             viacore::viacore_reset(&mut self.via1, &mut backend);
         }
@@ -1449,6 +1451,7 @@ impl Drive1541 {
             number: dnr,
             iecbus: &mut self.via1_iecbus,
             irq: &mut self.via1_irq,
+            board: None,
         };
         viacore::run_pending_alarms(&mut self.via1, &mut backend, clk, 0);
         viacore::viacore_signal(&mut self.via1, &mut backend, crate::iec::VIA_SIG_CA1, sig);
@@ -1745,6 +1748,7 @@ impl Drive1541 {
             number: dnr,
             iecbus: &mut self.via1_iecbus,
             irq: &mut self.via1_irq,
+            board: None,
         };
         f(&mut self.via1, &mut backend)
     }

@@ -429,7 +429,7 @@ impl Rotation {
 
     /// PORT OF: rotation.ts:361-389 (rotation.c:227-254 write_next_bit).
     /// C `inline static` → method here (the engine's only caller).
-    fn write_next_bit(&mut self, value: u8) {
+    pub(crate) fn write_next_bit(&mut self, value: u8) {
         let mut off = self.gcr_head_offset;
         let byte_offset = (off >> 3) as usize;
         let bit = (!off) & 7;

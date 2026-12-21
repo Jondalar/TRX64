@@ -177,6 +177,170 @@ mod tests {
         }
     }
 
+    // ── Spec 924 step 6 — the 1570/1571 branches of VIA1 ─────────────────────
+
+    use crate::drive::new_via1_ctx;
+    use crate::gcr::{GcrImage, WritebackKind};
+    use crate::iec::IecbusT;
+    use crate::rotation::Rotation;
+    use crate::viacore::{viacore_read, viacore_store, Board1571Link, Via1Irq, Via1dBackend, ViaBackend, ViaContext};
+
+    const V_PRB: u16 = 0;
+    const V_PRA: u16 = 1;
+    const V_DDRA: u16 = 3;
+
+    struct Via1Rig {
+        via: ViaContext,
+        iec: IecbusT,
+        irq: Via1Irq,
+        rot: Rotation,
+        freq: u32,
+        dir: bool,
+        log: FastSerialLog,
+    }
+
+    impl Via1Rig {
+        fn new() -> Self {
+            let mut r = Via1Rig {
+                via: new_via1_ctx(),
+                iec: IecbusT::new_power_on(),
+                irq: Via1Irq::new(),
+                rot: Rotation::new(),
+                freq: 1,
+                dir: false,
+                log: FastSerialLog::default(),
+            };
+            r.via.clk = 1000;
+            r
+        }
+        fn with<R>(&mut self, f: impl FnOnce(&mut ViaContext, &mut Via1dBackend) -> R) -> R {
+            let mut b = Via1dBackend {
+                number: 0,
+                iecbus: &mut self.iec,
+                irq: &mut self.irq,
+                board: Some(Board1571Link {
+                    rotation: &mut self.rot,
+                    clock_frequency: &mut self.freq,
+                    fast_dir: &mut self.dir,
+                    fast_log: &mut self.log,
+                }),
+            };
+            f(&mut self.via, &mut b)
+        }
+        fn store(&mut self, addr: u16, v: u8) {
+            self.with(|c, b| viacore_store(c, b, addr, v));
+        }
+        fn read(&mut self, addr: u16) -> u8 {
+            self.with(|c, b| viacore_read(c, b, addr))
+        }
+    }
+
+    /// via1d1541.c:290-306 — PA0 is the track-0 sensor (low at half-track 2), PA7 is byte-ready
+    /// (low while the level is set), PA1-PA6 read 0 as inputs — the 1541 reads them 1.
+    #[test]
+    fn pa0_follows_half_track_two_and_pa7_follows_byte_ready() {
+        let mut r = Via1Rig::new();
+        r.store(V_DDRA, 0x00);
+        r.rot.byte_ready_level = 1;
+        assert_eq!(r.read(V_PRA), 0x01, "half-track 36: PA0 high, byte-ready set: PA7 low, PA1-6 low");
+        r.rot.current_half_track = 2;
+        assert_eq!(r.read(V_PRA), 0x00, "track-0 stop: PA0 low");
+        r.rot.byte_ready_level = 0;
+        assert_eq!(r.read(V_PRA), 0x80, "byte-ready clear: PA7 high");
+        // An output bit reads its latch: DDRA = 0xff reads PRA.
+        r.store(V_DDRA, 0xff);
+        r.store(V_PRA, 0x5a);
+        assert_eq!(r.read(V_PRA), 0x5a);
+        // The 1541's backend (no board) reads PA1-PA6 as 1.
+        r.via.via[V_DDRA as usize] = 0;
+        let mut b = Via1dBackend { number: 0, iecbus: &mut r.iec, irq: &mut r.irq, board: None };
+        assert_eq!(viacore_read(&mut r.via, &mut b, V_PRA), 0xff);
+    }
+
+    /// via1d1541.c:141-150, drivesync.c:64-76 — a PA5 change switches to 2 MHz: the platter
+    /// is caught up, the circuit is re-initialised, `clock_frequency` follows; a store that
+    /// leaves PA5 alone does nothing.
+    #[test]
+    fn pa5_switches_the_drive_to_two_megahertz() {
+        let mut r = Via1Rig::new();
+        r.store(V_DDRA, 0xff);
+        r.rot.accum = 7;
+        r.rot.xor_shift32 = 3;
+        r.store(V_PRA, 0x20);
+        assert_eq!((r.freq, r.rot.frequency), (2, 1));
+        assert_eq!((r.rot.accum, r.rot.xor_shift32), (0, 0x1234abcd), "rotation_init ran");
+        r.rot.accum = 9;
+        r.store(V_PRA, 0x21); // PA0 changed, PA5 did not
+        assert_eq!((r.freq, r.rot.frequency, r.rot.accum), (2, 1, 9), "no re-init without a PA5 change");
+        r.store(V_PRA, 0x01);
+        assert_eq!((r.freq, r.rot.frequency), (1, 0));
+    }
+
+    /// glue1571.c:34-41 — a PA2 change rotates, writes the dirty track back, then moves the
+    /// head to the same half-track on the other side: the track written is the OLD side's.
+    #[test]
+    fn pa2_selects_the_side_after_writing_the_old_track_back() {
+        let mut d71 = vec![0u8; crate::gcr::D71_FILE_SIZE];
+        for (i, b) in d71.iter_mut().enumerate() {
+            *b = (i % 249) as u8;
+        }
+        d71[crate::gcr::d71_linear_sector(18, 0).unwrap() * 256 + 3] = 0x80;
+        let mut r = Via1Rig::new();
+        r.rot.attach_with_writeback(GcrImage::from_d71(&d71), 0, Some((d71.clone(), WritebackKind::D71, false)));
+        r.rot.attach_clk = 0;
+        r.store(V_DDRA, 0xff);
+        // A new sector 6 on side 1's track 18 (the head is at half-track 36).
+        let mut sector = [0x3cu8; 256];
+        sector[0] = 0x99;
+        let slot = r.rot.track_idx();
+        assert_eq!(crate::gcr::gcr_write_sector(&mut r.rot.image.as_mut().unwrap().tracks[slot], &sector, 6), 1);
+        r.rot.write_next_bit(0);
+        assert!(r.rot.has_dirty_track());
+        r.store(V_PRA, 0x04);
+        assert_eq!(r.rot.side, 1);
+        assert_eq!(r.rot.track_idx(), 34 + 70, "the same half-track, other side");
+        assert!(!r.rot.has_dirty_track(), "the old track was written back first");
+        let out = r.rot.writeback_bytes.as_ref().unwrap();
+        let lin = crate::gcr::d71_linear_sector(18, 6).unwrap();
+        assert_eq!(&out[lin * 256..lin * 256 + 256], &sector[..], "into side 1's track 18, not track 53");
+        r.store(V_PRA, 0x00);
+        assert_eq!((r.rot.side, r.rot.track_idx()), (0, 34));
+    }
+
+    /// via1d1541.c:151-153 — PA1 is the fast-serial direction: the log gets the change.
+    #[test]
+    fn pa1_sets_the_fast_serial_direction() {
+        let mut r = Via1Rig::new();
+        r.store(V_DDRA, 0xff);
+        r.via.clk = 2000;
+        r.store(V_PRA, 0x02);
+        assert!(r.dir);
+        r.via.clk = 3000;
+        r.store(V_PRA, 0x00);
+        assert!(!r.dir);
+        assert_eq!(r.log.pb5_changes, vec![(2000, true), (3000, false)]);
+    }
+
+    /// via1d1541.c:112-124 — a restore puts the speed and the side back from the PA byte.
+    #[test]
+    fn undump_pra_restores_the_speed_and_the_side() {
+        let mut r = Via1Rig::new();
+        r.with(|c, b| b.undump_pra(c, 0x24));
+        assert_eq!((r.freq, r.rot.frequency, r.rot.side), (2, 1, 1));
+        r.with(|c, b| b.undump_pra(c, 0x00));
+        assert_eq!((r.freq, r.rot.frequency, r.rot.side), (1, 0, 0));
+    }
+
+    /// The IEC half of VIA1 is the 1541's and unchanged: a PB write folds the drive's line into
+    /// the bus (`drv_data` holds `~byte`).
+    #[test]
+    fn port_b_still_folds_into_the_iec_bus() {
+        let mut r = Via1Rig::new();
+        r.store(2, 0xff); // DDRB
+        r.store(V_PRB, 0x02); // DATA out
+        assert_eq!(r.iec.drv_data[8], !0x02u8);
+    }
+
     /// Spec 924 D3 — the drive's interrupt status carries three sources and the CIA's is
     /// the third: a raise on it holds the IRQ line like VIA1 and VIA2.
     #[test]
