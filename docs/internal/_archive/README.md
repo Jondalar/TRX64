@@ -403,6 +403,19 @@ pointer, never the folder's contents. Ultimate timing and refusal codes by defau
 protocols, REL and partitions out of scope. Merged 2026-09-23.
 Spec: [873-a-folder-on-the-bus.md](873-a-folder-on-the-bus.md).
 
+## The 1570 and 1571 drives — 924
+
+**Decision:** the 1570/1571 is a board of its own beside the 1581 (`Drive1571`; the 1570 is the
+same board with one head), so the 1541's path stays bit-identical; a board enum names it, and
+`iec::DriveType` stays the IEC line class. Ported from VICE exactly: 6502, two VIAs, CIA 6526,
+WD1770, 2 MHz, side select, D71/G71 on both sides with write-back, a D64 in a 1571; where VICE
+is odd TRX64 follows it (a 1570 refuses D71/G71, the unit-8 check for the D64 side-2 fill). A
+1571 on a C64 starts in 1541 mode; side 2 after `U0>M1`, as the ROM decides. A D71 mount is
+refused by a 1541 naming the 1571, as a D81 is; C64RE fits the board. `.c64re` carries all 168
+G71 half-tracks; format 2's board section stays a 1541. Burst: drive side in, the C64 mod out;
+1571CR out. Built 2026-12-21, TRX64 0.14.10. Spec: [924-1570-1571-drives.md](924-1570-1571-drives.md),
+mapping: [mapping-924-1570-1571.md](mapping-924-1570-1571.md).
+
 ## An SD2IEC on the bus — 891
 
 **Decision:** an SD2IEC is its own line module next to the folder device, not a timing profile:
