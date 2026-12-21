@@ -41,7 +41,7 @@ shared session:
 | `convert-vsf` | a VICE `.vsf` snapshot into a `.c64re` |
 | `convert-c64re` | a `.c64re` into a `.vsf` VICE x64sc loads |
 
-`--rom-dir <dir>` overrides the ROM directory (KERNAL/BASIC/CHARGEN + 1541). Without it,
+`--rom-dir <dir>` overrides the ROM directory (KERNAL/BASIC/CHARGEN + 1541; optionally the 1581, 1571 and 1570 DOS: `dos1581-318045-02.bin`, `dos1571-310654-05.bin`, `dos1570-315090-01.bin`). Without it,
 these are tried in order — the same list, in the same order, as the daemon uses:
 
 1. `$C64RE_ROOT/resources/roms`
@@ -77,7 +77,7 @@ it into `~/.cargo/bin` (`%USERPROFILE%\.cargo\bin\trx64cli.exe` on Windows), whi
 already put on your `PATH`.
 
 > **ROMs are not bundled.** `trx64cli` needs `resources/roms` (KERNAL/BASIC/CHARGEN +
-> 1541) — Commodore IP, never shipped in the binary or a release. Install them separately
+> 1541; a drive switched to a 1581, 1571 or 1570 also needs its own DOS file) — Commodore IP, never shipped in the binary or a release. Install them separately
 > (the ROM script) and point `--rom-dir` at them (or keep them under
 > `$C64RE_ROOT/resources/roms`).
 
