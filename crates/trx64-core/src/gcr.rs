@@ -133,6 +133,66 @@ pub fn d64_speed_zone(track: u8) -> usize {
     ((t < 31) as usize) + ((t < 25) as usize) + ((t < 18) as usize)
 }
 
+/// `diskimage.h` `D71_FILE_SIZE` — a D71 of 70 tracks, 1366 blocks.
+pub const D71_FILE_SIZE: usize = 349696;
+/// `diskimage.h` `D71_FILE_SIZE_E` — the same with one error byte per block.
+pub const D71_FILE_SIZE_E: usize = 349696 + 1366;
+/// `diskconstants.h` `NUM_TRACKS_1571` / `NUM_BLOCKS_1571` / `NUM_BLOCKS_1541`.
+pub const NUM_TRACKS_1571: u8 = 70;
+pub const NUM_BLOCKS_1571: usize = 1366;
+pub const NUM_BLOCKS_1541: usize = 683;
+
+/// `IS_D71_LEN` + `disk_image_check_for_d71` (fsimage-probe.c:195-241): `Some(has_error_info)`
+/// when `len` is a D71's, `None` otherwise.
+pub fn d71_has_error_info(len: usize) -> Option<bool> {
+    match len {
+        D71_FILE_SIZE => Some(false),
+        D71_FILE_SIZE_E => Some(true),
+        _ => None,
+    }
+}
+
+/// `disk_image_speed_map`, D71 branch (diskimage.c:107-112): tracks above 35 are the
+/// second side and fold onto the first side's zones.
+#[inline]
+pub fn d71_speed_zone(mut track: u8) -> usize {
+    if track > 35 {
+        track -= 35;
+    }
+    d64_speed_zone(track)
+}
+
+/// `disk_image_speed_map`, G71 branch (diskimage.c:113-118): `track > 42 → track -= 42`
+/// ("FIXME: is this correct?" — it matters only for the size of an empty track).
+#[inline]
+pub fn g71_speed_zone(mut track: u8) -> usize {
+    if track > 42 {
+        track -= 42;
+    }
+    d64_speed_zone(track)
+}
+
+/// Linear sector index (0-based) of (track, sector) in a D71 file, or `None` when out
+/// of range — `fsimage_check_sector`, D71 branch (fsimage-check.c:87-102): tracks above
+/// 35 are the second side, which starts at block 683, and both sides use the D64 table.
+pub fn d71_linear_sector(mut track: u8, sector: u8) -> Option<usize> {
+    if track < 1 || track > NUM_TRACKS_1571 {
+        return None;
+    }
+    let mut sectors = 0usize;
+    if track > D64_TRACKS {
+        track -= D64_TRACKS;
+        sectors = NUM_BLOCKS_1541;
+    }
+    if sector >= d64_sectors_per_track(track) {
+        return None;
+    }
+    for t in 1..track {
+        sectors += d64_sectors_per_track(t) as usize;
+    }
+    Some(sectors + sector as usize)
+}
+
 /// Sectors per 1-based D64 track.
 #[inline]
 pub fn d64_sectors_per_track(track: u8) -> u8 {
@@ -1167,6 +1227,35 @@ const CBMDOS_FDC_ERR_OK_AS_ZERO: u8 = CBMDOS_FDC_ERR_OK;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 924 step 1 — the D71 probe, the speed maps and the sector index of VICE
+    /// (fsimage-probe.c:195-241, diskimage.c:107-118, fsimage-check.c:87-102).
+    #[test]
+    fn d71_probe_speed_map_and_sector_index() {
+        assert_eq!(d71_has_error_info(349_696), Some(false));
+        assert_eq!(d71_has_error_info(351_062), Some(true));
+        assert_eq!(d71_has_error_info(174_848), None, "a D64 is not a D71");
+        assert_eq!(d64_tracks_for_len(349_696), None, "and a D71 is no D64");
+        // Side 2 folds onto side 1's zones: 36 = 1, 53 = 18, 60 = 25, 66 = 31.
+        for (t, z) in [(1u8, 3usize), (35, 0), (36, 3), (52, 3), (53, 2), (59, 2), (60, 1), (65, 1), (66, 0), (70, 0)] {
+            assert_eq!(d71_speed_zone(t), z, "D71 track {t}");
+        }
+        // G71 folds at 42: track 43 is zone 3, track 36 is zone 0 (the FIXME in VICE).
+        assert_eq!(g71_speed_zone(36), 0);
+        assert_eq!(g71_speed_zone(43), 3);
+        assert_eq!(g71_speed_zone(60), 2);
+        // Sector index: side 2 starts at block 683, both sides use the D64 table.
+        assert_eq!(d71_linear_sector(1, 0), Some(0));
+        assert_eq!(d71_linear_sector(35, 16), Some(682));
+        assert_eq!(d71_linear_sector(36, 0), Some(683));
+        assert_eq!(d71_linear_sector(53, 0), Some(683 + 17 * 21));
+        assert_eq!(d71_linear_sector(70, 16), Some(1365));
+        assert_eq!(d71_linear_sector(70, 17), None);
+        assert_eq!(d71_linear_sector(71, 0), None);
+        assert_eq!(d71_linear_sector(0, 0), None);
+        let total = (1..=70u8).map(|t| (0..30u8).filter(|&s| d71_linear_sector(t, s).is_some()).count()).sum::<usize>();
+        assert_eq!(total, NUM_BLOCKS_1571);
+    }
 
     #[test]
     fn geometry_683_sectors() {

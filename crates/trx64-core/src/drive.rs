@@ -26,35 +26,103 @@ use crate::{
     RomError,
 };
 
-/// Disk image kind — D64 (standard 1541 format), G64 (GCR nibble dump), or D81 (the
-/// 1581's sector image, Spec 872 D3: 80-83 tracks, with or without error bytes).
+/// Disk image kind — D64 (standard 1541 format), G64 (GCR nibble dump), D81 (the
+/// 1581's sector image, Spec 872 D3: 80-83 tracks, with or without error bytes), and
+/// the 1571's two: D71 (349 696 bytes, or 351 062 with one error byte per block) and
+/// G71 (a G64 with the `GCR-1571` header, both sides in one file; Spec 924).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiskKind {
     D64,
     G64,
     D81,
+    D71,
+    G71,
 }
 
-impl DiskKind {
-    /// The board a medium of this kind goes into.
-    pub fn board(&self) -> crate::iec::DriveType {
+/// The board a position holds (Spec 924 D11): what chooses and names it. The 1570 is
+/// the 1571's board with one head. `iec::DriveType` stays the IEC line class VICE splits
+/// (`iecbus.c` lists only the 1581 apart) — see [`Board::iec_class`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Board {
+    B1541,
+    B1570,
+    B1571,
+    B1581,
+}
+
+impl Board {
+    /// "1541" / "1570" / "1571" / "1581" — the name a refusal and the wire use.
+    pub fn name(self) -> &'static str {
         match self {
-            DiskKind::D64 | DiskKind::G64 => crate::iec::DriveType::Drive1541,
-            DiskKind::D81 => crate::iec::DriveType::Drive1581,
+            Board::B1541 => "1541",
+            Board::B1570 => "1570",
+            Board::B1571 => "1571",
+            Board::B1581 => "1581",
         }
     }
 
-    /// "d64" / "g64" / "d81".
+    /// The board a wire name stands for.
+    pub fn from_name(s: &str) -> Option<Board> {
+        match s {
+            "1541" => Some(Board::B1541),
+            "1570" => Some(Board::B1570),
+            "1571" => Some(Board::B1571),
+            "1581" => Some(Board::B1581),
+            _ => None,
+        }
+    }
+
+    /// The IEC line class: every `switch (unit->type)` of `iecbus.c` names only the
+    /// 1581 apart, so the 1541, 1570 and 1571 all take its `Drive1541` branch.
+    pub fn iec_class(self) -> crate::iec::DriveType {
+        match self {
+            Board::B1581 => crate::iec::DriveType::Drive1581,
+            _ => crate::iec::DriveType::Drive1541,
+        }
+    }
+
+    /// The 1570 and 1571 are one board (`Drive1571`).
+    pub fn is_1571_board(self) -> bool {
+        matches!(self, Board::B1570 | Board::B1571)
+    }
+}
+
+impl DiskKind {
+    /// The board a medium of this kind goes into when a mount has to pick one
+    /// (`driveimage.c:45-74` `drive_image_type_to_drive_type`: D71/G71 → 1571).
+    pub fn home_board(&self) -> Board {
+        match self {
+            DiskKind::D64 | DiskKind::G64 => Board::B1541,
+            DiskKind::D71 | DiskKind::G71 => Board::B1571,
+            DiskKind::D81 => Board::B1581,
+        }
+    }
+
+    /// Whether a medium of this kind fits `board` (`driveimage.c:76-166`
+    /// `drive_check_image_format`): D64 and G64 go into a 1541, a 1570 or a 1571;
+    /// D71 and G71 into a 1571 only — a 1570 refuses them; a D81 into a 1581.
+    pub fn fits(&self, board: Board) -> bool {
+        match self {
+            DiskKind::D64 | DiskKind::G64 => board != Board::B1581,
+            DiskKind::D71 | DiskKind::G71 => board == Board::B1571,
+            DiskKind::D81 => board == Board::B1581,
+        }
+    }
+
+    /// "d64" / "g64" / "d81" / "d71" / "g71".
     pub fn name(&self) -> &'static str {
         match self {
             DiskKind::D64 => "d64",
             DiskKind::G64 => "g64",
             DiskKind::D81 => "d81",
+            DiskKind::D71 => "d71",
+            DiskKind::G71 => "g71",
         }
     }
 }
 
-/// "1541" / "1581" — the name a refusal and the wire use for a board type.
+/// "1541" / "1581" — the name a refusal and the wire use for an IEC class. A 1570 or
+/// 1571 is told apart by [`Board::name`].
 pub fn board_name(t: crate::iec::DriveType) -> &'static str {
     match t {
         crate::iec::DriveType::Drive1581 => "1581",
@@ -665,6 +733,15 @@ impl Drive1541 {
         }
     }
 
+    /// The board this position holds, by name (Spec 924 D11).
+    pub fn board(&self) -> Board {
+        if self.board_1581.is_some() {
+            Board::B1581
+        } else {
+            Board::B1541
+        }
+    }
+
     /// The 1581 board, when the position holds one.
     pub fn board_1581(&self) -> Option<&crate::drive1581::Drive1581> {
         self.board_1581.as_deref()
@@ -735,7 +812,7 @@ impl Drive1541 {
         // Fresh electronics at their reset state; nothing runs while the drive is off.
         self.cold_reset();
         match medium {
-            Some(img) if img.kind.board() == t => {
+            Some(img) if img.kind.fits(self.board()) => {
                 self.attach_disk_with_unreported_write(img, unreported);
                 None
             }
@@ -777,19 +854,20 @@ impl Drive1541 {
         self.rom_1581.is_some()
     }
 
-    /// Whether a medium of `kind` fits the board in this position (§5): a D81 goes into
-    /// a 1581, a D64 or G64 into a 1541. The refusal names the board.
+    /// Whether a medium of `kind` fits the board in this position (§5, `DiskKind::fits`): a D81
+    /// goes into a 1581, a D64 or G64 into a 1541, 1570 or 1571, a D71 or G71 into a 1571 only.
+    /// The refusal names the board.
     pub fn medium_fits(&self, kind: &DiskKind) -> Result<(), String> {
-        let t = self.board_type();
-        if kind.board() == t {
+        let b = self.board();
+        if kind.fits(b) {
             Ok(())
         } else {
             Err(format!(
                 "a {} does not fit a {}: {} media go into a {}",
                 kind.name().to_uppercase(),
-                board_name(t),
+                b.name(),
                 kind.name().to_uppercase(),
-                board_name(kind.board())
+                kind.home_board().name()
             ))
         }
     }
@@ -1538,6 +1616,7 @@ impl Drive1541 {
             DiskKind::D64 => (Some(GcrImage::from_d64(&image.bytes)), WritebackKind::D64),
             DiskKind::G64 => (Some(GcrImage::from_g64(&image.bytes)), WritebackKind::G64),
             DiskKind::D81 => (None, WritebackKind::D64),
+            DiskKind::D71 | DiskKind::G71 => unreachable!("a D71/G71 fits a 1571 board only, and none is built yet"),
         };
         if let Some(gcr) = gcr {
             // Wire the raw on-disk image bytes as the write-back target so a
@@ -2185,6 +2264,36 @@ impl Default for Drive1541 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 924 D12 / driveimage.c:76-166 — which medium goes into which board.
+    #[test]
+    fn a_medium_fits_the_boards_vice_lets_it_into() {
+        use Board::*;
+        let boards = [B1541, B1570, B1571, B1581];
+        let fits = |k: DiskKind| boards.map(|b| k.fits(b));
+        assert_eq!(fits(DiskKind::D64), [true, true, true, false]);
+        assert_eq!(fits(DiskKind::G64), [true, true, true, false]);
+        assert_eq!(fits(DiskKind::D71), [false, false, true, false], "a 1570 refuses a D71");
+        assert_eq!(fits(DiskKind::G71), [false, false, true, false], "and a G71");
+        assert_eq!(fits(DiskKind::D81), [false, false, false, true]);
+        assert_eq!(DiskKind::D71.home_board(), B1571);
+        assert_eq!(DiskKind::G71.home_board(), B1571);
+        assert_eq!(B1570.iec_class(), crate::iec::DriveType::Drive1541);
+        assert_eq!(B1571.iec_class(), crate::iec::DriveType::Drive1541);
+        assert_eq!(B1581.iec_class(), crate::iec::DriveType::Drive1581);
+        for b in boards {
+            assert_eq!(Board::from_name(b.name()), Some(b));
+        }
+    }
+
+    /// The refusal names the board and where the medium belongs.
+    #[test]
+    fn a_1541_refuses_a_d71_and_says_where_it_goes() {
+        let d = Drive1541::new();
+        let err = d.medium_fits(&DiskKind::D71).unwrap_err();
+        assert_eq!(err, "a D71 does not fit a 1541: D71 media go into a 1571");
+        assert!(d.medium_fits(&DiskKind::D64).is_ok());
+    }
 
     /// BUG-045 follow-up — the drive's activity LED is the LED, not the motor.
     ///

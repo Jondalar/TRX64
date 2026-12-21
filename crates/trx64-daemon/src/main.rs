@@ -8143,7 +8143,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 .machine
                 .drive(pos)
                 .get_attached_disk()
-                .map(|d| d.kind.board() == t)
+                .map(|d| d.kind.fits(if t == trx64_core::iec::DriveType::Drive1581 { trx64_core::drive::Board::B1581 } else { trx64_core::drive::Board::B1541 }))
                 .unwrap_or(true);
             let persisted = if fits { None } else { persist_outgoing_disk_at(&mut st, pos) };
             let ejected = match st.session.machine.set_drive_type(pos, t) {
@@ -9455,6 +9455,8 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 Ok(MediaKind::G64) => "g64",
                 Ok(MediaKind::D64) => "d64",
                 Ok(MediaKind::D81) => "d81",
+                Ok(MediaKind::D71) => "d71",
+                Ok(MediaKind::G71) => "g71",
                 Ok(other) => return Response::err(id, -32602, format!("{V}: {} is not a disk image", other.as_str())),
                 Err(e) => return Response::err(id, -32602, format!("{V}: {e}")),
             };
@@ -10147,7 +10149,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                     "c64re",
                     &format!("UNDUMP {path_str} \u{2014} the machine is now this snapshot."),
                 ),
-                MediaKind::Cartridge | MediaKind::G64 | MediaKind::D64 | MediaKind::D81 => delegate_media_open(
+                MediaKind::Cartridge | MediaKind::G64 | MediaKind::D64 | MediaKind::D81 | MediaKind::D71 | MediaKind::G71 => delegate_media_open(
                     state, &req, "media/mount", &path_str,
                     kind.as_str(),
                     &format!("MOUNT {path_str} ({})", kind.as_str()),
@@ -10305,6 +10307,8 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             let format_str = match kind {
                 MediaKind::G64 => "g64",
                 MediaKind::D81 => "d81",
+                MediaKind::D71 => "d71",
+                MediaKind::G71 => "g71",
                 _ => "d64",
             };
             let sha256 = sha256_hex(&bytes);
@@ -13728,6 +13732,10 @@ pub(crate) enum MediaKind {
     /// Spec 872 — a 1581 image: one of the eight D81 sizes (80-83 tracks, with or
     /// without error bytes).
     D81,
+    /// Spec 924 — a 1571 image: a D71 (349 696 bytes, or 351 062 with error bytes).
+    D71,
+    /// Spec 924 — a 1571 GCR image (`GCR-1571` header, both sides).
+    G71,
     /// A program. `autostart` is true when it loads at $0801 behind a valid BASIC line.
     Prg { autostart: bool },
 }
@@ -13740,6 +13748,8 @@ impl MediaKind {
             MediaKind::G64 => "g64",
             MediaKind::D64 => "d64",
             MediaKind::D81 => "d81",
+            MediaKind::D71 => "d71",
+            MediaKind::G71 => "g71",
             MediaKind::Prg { .. } => "prg",
         }
     }
@@ -13800,6 +13810,9 @@ pub(crate) fn detect_media_kind(bytes: &[u8], name: &str) -> Result<MediaKind, S
     if bytes.len() >= 8 && &bytes[..8] == b"GCR-1541" {
         return Ok(MediaKind::G64);
     }
+    if bytes.len() >= 8 && &bytes[..8] == b"GCR-1571" {
+        return Ok(MediaKind::G71);
+    }
     if bytes.len() >= 16 && &bytes[..16] == b"C64 CARTRIDGE   " {
         return Ok(MediaKind::Cartridge);
     }
@@ -13810,11 +13823,21 @@ pub(crate) fn detect_media_kind(bytes: &[u8], name: &str) -> Result<MediaKind, S
     if trx64_core::gcr::d64_tracks_for_len(bytes.len()).is_some() {
         return Ok(MediaKind::D64);
     }
+    // Spec 924 — a .d71 neither: 349 696 bytes, or 351 062 with one error byte per block.
+    if trx64_core::gcr::d71_has_error_info(bytes.len()).is_some() {
+        return Ok(MediaKind::D71);
+    }
     // Spec 872 — a .d81 neither: its length is one of eight (80-83 tracks, with or
     // without error bytes), none of which a D64, a G64 or a PRG can have. A name that
     // says .d81 on a length that is none of them is refused rather than guessed.
     if trx64_core::fdd::d81_geometry(bytes.len()).is_some() {
         return Ok(MediaKind::D81);
+    }
+    if name.to_lowercase().ends_with(".d71") {
+        return Err(format!(
+            "{name}: {} bytes is not a D71 size (349696, or 351062 with error bytes)",
+            bytes.len()
+        ));
     }
     if name.to_lowercase().ends_with(".d81") {
         return Err(format!(
@@ -14531,12 +14554,14 @@ fn drive_position(st: &State, unit: u8) -> Result<DrivePosition, String> {
         .ok_or_else(|| format!("no drive at unit {unit}"))
 }
 
-/// Spec 872 — the disk kind a media format string names ("d64", "g64", "d81"; anything
+/// Spec 872 — the disk kind a media format string names ("d64", "g64", "d81", "d71", "g71"; anything
 /// else is the G64 the older paths defaulted to).
 fn disk_kind_from_format(fmt: &str) -> DiskKind {
     match fmt {
         "d64" => DiskKind::D64,
         "d81" => DiskKind::D81,
+        "d71" => DiskKind::D71,
+        "g71" => DiskKind::G71,
         _ => DiskKind::G64,
     }
 }
@@ -14548,10 +14573,22 @@ fn disk_format_of(name: &str, bytes: &[u8]) -> Result<&'static str, String> {
     if bytes.len() >= 8 && &bytes[..8] == b"GCR-1541" {
         return Ok("g64");
     }
+    if bytes.len() >= 8 && &bytes[..8] == b"GCR-1571" {
+        return Ok("g71");
+    }
+    if trx64_core::gcr::d71_has_error_info(bytes.len()).is_some() {
+        return Ok("d71");
+    }
     if trx64_core::fdd::d81_geometry(bytes.len()).is_some() {
         return Ok("d81");
     }
     let lower = name.to_lowercase();
+    if lower.ends_with(".d71") {
+        return Err(format!(
+            "{name}: {} bytes is not a D71 size (349696, or 351062 with error bytes)",
+            bytes.len()
+        ));
+    }
     if lower.ends_with(".d81") {
         return Err(format!(
             "{name}: {} bytes is not a D81 size (80-83 tracks, with or without error bytes)",
@@ -14562,7 +14599,7 @@ fn disk_format_of(name: &str, bytes: &[u8]) -> Result<&'static str, String> {
 }
 
 /// Spec 872 §5/§7 — the medium must fit the drive at that unit: a D81 into a 1581, a
-/// D64 or G64 into a 1541. The refusal names the drive's type.
+/// D64 or G64 into a 1541, 1570 or 1571, a D71 or G71 into a 1571. The refusal names the drive's type.
 fn medium_fits_at(st: &State, pos: DrivePosition, kind: &DiskKind) -> Result<(), String> {
     let unit = {
         let d = st.session.machine.drive(pos);
@@ -16977,6 +17014,35 @@ fn model_from_machine_name(name: &str) -> Result<&'static trx64_core::model::C64
             }
         }
         _ => trx64_core::model::resolve(name),
+    }
+}
+
+#[cfg(test)]
+mod media_kind_924_tests {
+    use super::*;
+
+    /// Spec 924 — a D71 by its length (bare, or with error bytes), a G71 by its magic,
+    /// and a `.d71` of any other length refused rather than taken for a PRG.
+    #[test]
+    fn a_d71_and_a_g71_are_told_by_content() {
+        assert_eq!(detect_media_kind(&vec![0u8; 349_696], "x").unwrap(), MediaKind::D71);
+        assert_eq!(detect_media_kind(&vec![0u8; 351_062], "x").unwrap(), MediaKind::D71);
+        let mut g = vec![0u8; 20_000];
+        g[..8].copy_from_slice(b"GCR-1571");
+        assert_eq!(detect_media_kind(&g, "x").unwrap(), MediaKind::G71);
+        g[..8].copy_from_slice(b"GCR-1541");
+        assert_eq!(detect_media_kind(&g, "x").unwrap(), MediaKind::G64);
+        let e = detect_media_kind(&vec![0u8; 1000], "disk.d71").unwrap_err();
+        assert!(e.contains("not a D71 size"), "{e}");
+        assert_eq!(disk_format_of("a", &vec![0u8; 349_696]).unwrap(), "d71");
+        assert_eq!(disk_format_of("a", &g).unwrap(), "g64");
+        g[..8].copy_from_slice(b"GCR-1571");
+        assert_eq!(disk_format_of("a", &g).unwrap(), "g71");
+        assert!(disk_format_of("disk.d71", &vec![0u8; 5]).is_err());
+        assert_eq!(disk_kind_from_format("d71"), DiskKind::D71);
+        assert_eq!(disk_kind_from_format("g71"), DiskKind::G71);
+        assert_eq!(MediaKind::D71.as_str(), "d71");
+        assert_eq!(MediaKind::G71.as_str(), "g71");
     }
 }
 
