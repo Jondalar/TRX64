@@ -40,6 +40,7 @@ pub mod cpu_history;
 pub mod crash_triage;
 pub mod delta_ring;
 pub mod drive;
+pub mod drive1571;
 pub mod drive1581;
 pub mod drive_6510core;
 pub mod drive_snapshot;
