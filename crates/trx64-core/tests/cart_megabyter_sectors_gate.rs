@@ -98,3 +98,22 @@ fn erased_boot_sector_can_be_programmed_again() {
     assert_eq!(m.read(0x9234, &bi(), ERASE_DONE + 100), Some(0x5a));
     assert_eq!(m.read(0x9235, &bi(), ERASE_DONE + 100), Some(0xff));
 }
+
+/// Autoselect in byte mode: manufacturer at X00, device id at X02 (Macronix MX29F800C T/B,
+/// PM1493 rev. 1.3, command table; X01 is the word-mode address).
+#[test]
+fn autoselect_reports_c2_and_58_at_the_byte_mode_addresses() {
+    let mut m = megabyter();
+    m.write(0xde00, 0, &bi(), 0);
+    m.write(0xde02, 0x03, &bi(), 0);
+    for (a, v) in [(0x8aaa, 0xaa), (0x8555, 0x55), (0x8aaa, 0x90)] {
+        m.write(a, v, &bi(), 0);
+    }
+    m.write(0xde02, 0x00, &bi(), 0);
+    assert_eq!(m.read(0x8000, &bi(), 0), Some(0xc2), "manufacturer");
+    assert_eq!(m.read(0x8002, &bi(), 0), Some(0x58), "device");
+    m.write(0xde02, 0x03, &bi(), 0);
+    m.write(0x8000, 0xf0, &bi(), 0); // reset to read
+    m.write(0xde02, 0x00, &bi(), 0);
+    assert_eq!(m.read(0x8000, &bi(), 0), Some(0x00), "array byte after the reset");
+}
