@@ -181,10 +181,12 @@ pub const FLASH040_160: Flash040Type = Flash040Type {
 /// a different device row. 1MB, mfg 0xc2 / dev 0x58, magic 0xaaa/0x555 mask 0xfff.
 /// Sectors: the Macronix MX29F800CB "Bottom Boot Sector Address Table" (byte mode) has
 /// SA0 16K, SA1 8K, SA2 8K, SA3 32K, then SA4-SA18 of 64K.
+/// Device id at X02: the byte-mode address in the MX29F800C T/B command table (PM1493 rev. 1.3).
+/// VICE flash800core.c has 1 here, which is the word-mode address.
 pub const FLASH800_CB: Flash040Type = Flash040Type {
     manufacturer_id: 0xc2,
     device_id: 0x58,
-    device_id_addr: 1,
+    device_id_addr: 2,
     size: 0x100000,
     sector_mask: 0x0f0000,
     sector_size: 0x10000,
