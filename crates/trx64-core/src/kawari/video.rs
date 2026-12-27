@@ -442,15 +442,10 @@ impl KawariVideo {
             self.pixel_data[phase] = k.vram[p as usize];
         }
         if let Some(w) = k.vram_load_watch() {
-            let col = match mode {
-                0 | 1 => Some(((k.hires_color_base as usize) << 11) | vc as usize),
-                2 | 3 => Some((((mb & 1) << 15) | fvc) as usize),
-                _ => None,
-            };
-            let chr = (mode == 0).then_some(char_addr as usize);
-            for a in [col, chr, pix_addr].into_iter().flatten() {
-                if w[a] & super::debug::WATCH_LOAD != 0 {
-                    self.watch_hits.push((a as u16, vram[a]));
+            let chr = (k.hires_mode == 0).then_some(a.char_ptr);
+            for x in [a.color, chr, a.pixel].into_iter().flatten() {
+                if w[x as usize] & super::debug::WATCH_LOAD != 0 {
+                    self.watch_hits.push((x, k.vram[x as usize]));
                 }
             }
         }
