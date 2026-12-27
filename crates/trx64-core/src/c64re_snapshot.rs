@@ -1843,6 +1843,15 @@ pub fn capture_runtime_checkpoint_with(
         "media": { "diskPath": disk_path, "imageFormat": image_format },
         "audio": serde_json::Value::Null,
     });
+    // The type of a cartridge that was attached from a raw `.bin`: the bytes do not say it.
+    // Only for a `.bin`, so every checkpoint of a `.crt` is the one it was.
+    if let (Some(bytes), Some(c)) = (cart_bytes, m.cartridge.as_ref()) {
+        if !crate::cart::is_crt(bytes) {
+            if let Some(name) = crate::cart::cart_type_name(c.mapper_type()) {
+                tree["cartType"] = json!(name);
+            }
+        }
+    }
     // Spec 876 D6 — the POT lines: what is set on each port, the latch and the boundary
     // it reflects. Omitted while nothing is set and the latch reads open, so every
     // checkpoint of a machine without POT input is the one it was. The `paddles` node
@@ -2538,11 +2547,15 @@ pub fn restore_runtime_checkpoint(
     // empty-name fallback (parse_crt name handling).
     match cp.get("cartBytes").and_then(ta_u8_decode) {
         Some(cart_bytes) if !cart_bytes.is_empty() => {
-            // A raw `.bin` carries no type in-band. A freezer cartridge's continuation does
-            // name one: the bytes are an Action Replay's and only that reads them right.
+            // A raw `.bin` carries no type in-band: `cartType` names it. A checkpoint from
+            // before that field has a name only for a freezer cartridge, by its continuation:
+            // the bytes are an Action Replay's and only that reads them right.
             let freezer_bin = !crate::cart::is_crt(&cart_bytes)
                 && cp.get("cartState").is_some_and(|cs| cs.get("freezerState").is_some_and(|f| !f.is_null()));
-            let ty = if freezer_bin {
+            let named = cp.get("cartType").and_then(|v| v.as_str());
+            let ty = if let Some(name) = named {
+                crate::cart::resolve_cart_type(name).map_err(|e| format!("restore cart: {e}"))?
+            } else if freezer_bin {
                 crate::cart::CartType::Forced(crate::cart::MapperType::ActionReplay)
             } else {
                 crate::cart::CartType::Auto
