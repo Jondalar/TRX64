@@ -137,7 +137,10 @@ the inventory's §11.1 (A–N) is built or decided against here.
    How:
    - The flash reuses TRX64's SPI flash device (`spi_flash.rs`, the GMod4's, ported from VICE's
      `spi-flash.c`), with W25Q16 as a further type and the commands the RTL and the updater need.
-   - Both images persist like a cartridge's flash and EEPROM.
+   - Both images persist like a cartridge's flash and EEPROM. Owner, 2026-12-27: with no file
+     bound they live at a fixed place, `~/.trx64/kawari/eeprom.bin` and `flash.bin` (next to
+     `~/.trx64/roms`), so Kawari's settings survive a restart as on the board; an explicit bind
+     wins, and a sandbox writes only scratch copies.
    - An updater runs as on a board; what it writes changes nothing but the image.
 7. **Turbo registers — DECIDED (owner, 2026-12-27): one dispatcher.**
    - **Where:** one place in TRX64 decodes `$D02F-$D03F` (every mirror in `$D000-$D3FF`) and
