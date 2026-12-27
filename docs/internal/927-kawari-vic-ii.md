@@ -1,7 +1,9 @@
 # 927 — Kawari VIC-II
 
 **Status:** READY (2026-12-27) — assessed and refined with the owner, every decision in §5 taken;
-not built.
+not built as a feature. Part A2 (the two SPI devices behind `$D034`, standalone: W25Q16JV in
+`spi_flash.rs`, M95160 in `m95160.rs`, gate `tests/kawari_spi_gate.rs`) is built; their wiring into
+the registers is a later part.
 **Source:** owner, 2026-12-27: "Ich möchte, dass wir Kawari in vollem Umfang supporten … Neuer
 Bildpfad dazu, I/O register, Coprozessor".
 **Kawari is a TRX64 feature:** a setting of the machine in TRX64 itself, not a separate build or

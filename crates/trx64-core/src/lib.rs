@@ -59,6 +59,8 @@ pub mod iec;
 pub mod iec_device;
 pub mod keyboard;
 pub mod m93c86;
+/// Spec 927 — the Kawari VIC-II's 2 KiB SPI settings EEPROM (M95160).
+pub mod m95160;
 pub mod model;
 pub mod pot;
 pub mod native_snapshot;
