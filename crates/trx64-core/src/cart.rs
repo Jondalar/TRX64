@@ -63,10 +63,14 @@ pub enum MapperType {
     /// Protovision TwoMegabyter (hw 89, shared id) — 2 MiB MX29F016 flash, 128 banks of
     /// 16 KiB (ROML + ROMH), a bank register at $DE00 and a mode register at $DE02.
     TwoMegabyter,
-    /// CARTRIDGE_GMOD4 (hw 91, shared id) — 8 MiB SPI flash, dual banking contexts, three
-    /// independently disableable ROM windows. The first cartridge here that is a
-    /// *serial*-flash family (`spi_flash`), not a parallel one (`flash040`).
+    /// GMod4, first hardware generation (hw 91, CRT revision 0; shared id) — 4/8/16 MiB SPI
+    /// flash, one set of bank registers, three independently disableable ROM windows. The
+    /// first cartridge here that is a *serial*-flash family (`spi_flash`), not a parallel
+    /// one (`flash040`).
     Gmod4,
+    /// GMod4, the 2026 hardware (hw 91, CRT revision 1) — 8 MiB, dual banking contexts,
+    /// other register addresses. Software for one generation does not run on the other.
+    Gmod4Rev1,
     /// CARTRIDGE_EASYFLASH3 (hw 90, shared id) — skoe's EasyFlash 3: one 8 MB MX29LV640EB,
     /// eight slots of 64 banks, three buttons. See `ef3.rs`.
     EasyFlash3,
@@ -726,6 +730,7 @@ fn normalize_bank_data(data: &[u8]) -> [u8; 0x2000] {
 /// flash/serial type maps to `Unsupported`.
 fn infer_mapper_type(
     hardware_type: u16,
+    revision: u8,
     exrom: u8,
     game: u8,
     profiles: &std::collections::BTreeSet<u8>,
@@ -758,10 +763,16 @@ fn infer_mapper_type(
         // CARTRIDGE_GMOD4 — unofficial: VICE has not merged a GMod4 (patch #368), and the
         // number in that patch has been 83, 84, 85, 87 and 88. 83-87 are other
         // cartridges in VICE 3.11 and 88 is the C64MegaCart below.
-        91 => Some(MapperType::Gmod4),
+        // The CRT revision tells the two hardware generations apart (`cartconv -s 1`).
+        91 => match revision {
+            0 => Some(MapperType::Gmod4),
+            1 => Some(MapperType::Gmod4Rev1),
+            _ => None,
+        },
         // The GMod4 number here before 91. VICE 3.11 gives 87 to Magic Desk Plus, which has
         // EXROM 0 / GAME 1 in the header; only the GMod4 lines are read as a GMod4.
-        87 if exrom == 1 && game == 0 => Some(MapperType::Gmod4),
+        // Those images were made for the only layout there was here then, the 2026 one.
+        87 if exrom == 1 && game == 0 => Some(MapperType::Gmod4Rev1),
         // Shared with TRX64-Ultimate, TRX_CRT_cli and C64RE: 88 C64MegaCart,
         // 89 TwoMegabyter, 90 EasyFlash3, 91 GMod4.
         89 => Some(MapperType::TwoMegabyter),
@@ -830,7 +841,7 @@ impl std::fmt::Display for CrtError {
                 write!(
                     f,
                     "Unknown cart type '{s}'. Valid: a VICE numeric id (1, 5, 19, 32, 60, 85, 86, -2, -3, -6, 0), the shared ids 88 (C64MegaCart), 89 (TwoMegabyter), 90 (EasyFlash 3) and 91 (GMod4), the TRX64 id 232, \
-                     or a mnemonic (ar/action-replay, ef/easyflash, ef3/easyflash3, efxl, gmod2, megabyter/mb, twomegabyter/tmb, c64megacart/c64mc, magicdesk/md, md16, ocean, 8k, 16k, ultimax, crt/auto)."
+                     or a mnemonic (ar/action-replay, ef/easyflash, ef3/easyflash3, efxl, gmod2, gmod4, gmod4-rev1 (the 2026 hardware), megabyter/mb, twomegabyter/tmb, c64megacart/c64mc, magicdesk/md, md16, ocean, 8k, 16k, ultimax, crt/auto)."
                 )
             }
             CrtError::BankOutOfRange { bank, limit } => {
@@ -867,6 +878,8 @@ pub fn parse_crt(
     let hardware_type = read_u16_be(data, 0x16);
     let exrom = *data.get(0x18).unwrap_or(&0);
     let game = *data.get(0x19).unwrap_or(&0);
+    // The hardware revision exists since CRT 1.1; the byte is reserved in 1.0.
+    let revision = if read_u16_be(data, 0x14) >= 0x0101 { *data.get(0x1a).unwrap_or(&0) } else { 0 };
     let name = {
         let raw = data.get(0x20..0x40).unwrap_or(&[]);
         let zero = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
@@ -921,7 +934,7 @@ pub fn parse_crt(
     // ts:199-202
     let inferred = mapper_type
         .map(Some)
-        .unwrap_or_else(|| infer_mapper_type(hardware_type, exrom, game, &profiles))
+        .unwrap_or_else(|| infer_mapper_type(hardware_type, revision, exrom, game, &profiles))
         .ok_or(CrtError::UnknownHardware(hardware_type))?;
 
     Ok(ParsedCartridgeImage {
@@ -2558,7 +2571,7 @@ pub fn mapper_from_image(
         MapperType::MegaByter => Ok(Box::new(MegabyterMapper::new(image))),
         MapperType::C64MegaCart => Ok(Box::new(C64MegaCartMapper::new(image))),
         MapperType::TwoMegabyter => Ok(Box::new(TwoMegabyterMapper::new(image)?)),
-        MapperType::Gmod4 => Ok(Box::new(Gmod4Mapper::new(image))),
+        MapperType::Gmod4 | MapperType::Gmod4Rev1 => Ok(Box::new(Gmod4Mapper::new(image))),
         MapperType::EasyFlash3 => Ok(Box::new(crate::ef3::Ef3Mapper::new(image)?)),
         MapperType::ActionReplay => Ok(Box::new(crate::action_replay::ActionReplayMapper::new(image)?)),
         // The self-config harness is constructed directly (SelfConfigCartMapper::new
@@ -2569,8 +2582,24 @@ pub fn mapper_from_image(
 }
 
 /// GMod4 (iComp / individual Computers; VICE patch #368 `c64/cart/gmod4.c`, CRT hw 91).
-/// 8 MiB **SPI** flash — the first serial-flash family here, so it uses `spi_flash`
-/// rather than `flash040`. Register map (`$DE00-$DE0F`, mirrored 16× across `$DExx`):
+/// **SPI** flash — the first serial-flash family here, so it uses `spi_flash` rather than
+/// `flash040`. There are two hardware generations with different registers.
+///
+/// ## First generation (CRT revision 0)
+///
+/// VICE patch #368 up to r45451. 4, 8 or 16 MiB. `$DE00-$DE07`, mirrored across `$DExx`:
+///
+/// ```text
+///   $DE00 both banks    $DE01 $A000 bank    $DE02 $8000 bank    $DE04-$07 CONTROL
+/// ```
+///
+/// CONTROL bits 0-4 are as below; bit 5 is flash address line A23 while bitbang is off. No
+/// contexts, no intrusive mode, and the bank registers always work. An address line a
+/// smaller chip does not have is ignored. RESET clears the bank registers.
+///
+/// ## 2026 hardware (CRT revision 1)
+///
+/// 8 MiB. Register map (`$DE00-$DE0F`, mirrored 16× across `$DExx`):
 ///
 /// ```text
 ///   $DE00 select context A            $DE08 select context B
@@ -2610,6 +2639,9 @@ pub fn mapper_from_image(
 /// hardware as the only oracle. That is a deliberate decision, recorded in Spec 803 §6.
 #[derive(Clone)]
 pub struct Gmod4Mapper {
+    /// First hardware generation (CRT revision 0). It keeps its banks in the context A
+    /// registers.
+    first_gen: bool,
     flash: crate::spi_flash::SpiFlash,
 
     // ── CONTROL register ──────────────────────────────────────────────────────
@@ -2618,6 +2650,8 @@ pub struct Gmod4Mapper {
     roma000_enabled: bool,
     rome000_enabled: bool,
     a22: u32,
+    /// First generation only.
+    a23: u32,
     intrusive: bool,
     banking_enabled: bool,
     /// Stored, never acted on. See the AGR note above.
@@ -2638,12 +2672,20 @@ pub struct Gmod4Mapper {
 
 impl Gmod4Mapper {
     pub fn new(image: &ParsedCartridgeImage) -> Self {
+        use crate::spi_flash::{SpiFlash, SpiFlashType};
+        let first_gen = image.mapper_type == MapperType::Gmod4;
+        let data = Self::linear_image(image);
+        // The first generation came with three chip sizes; the image says which one (the
+        // chips are VICE's `gmod4_set_flash_image`).
+        let chip = match data.len() {
+            _ if !first_gen => SpiFlashType::W25q64cv,
+            0..=0x40_0000 => SpiFlashType::Zd25q32c,
+            0x40_0001..=0x80_0000 => SpiFlashType::En25qh64a,
+            _ => SpiFlashType::En25qh128a,
+        };
         Gmod4Mapper {
-            // 8 MiB linear image; `spi_flash` pads to the device capacity.
-            flash: crate::spi_flash::SpiFlash::new(
-                Self::linear_image(image),
-                crate::spi_flash::SpiFlashType::W25q64cv,
-            ),
+            first_gen,
+            flash: SpiFlash::new(data, chip), // pads to the device capacity
             bitbang: false,
             // The ROM-enable bits are INVERTED in the register: 0 = enabled. After a
             // power-up the register reads as 0, so all three windows are live.
@@ -2651,6 +2693,7 @@ impl Gmod4Mapper {
             roma000_enabled: true,
             rome000_enabled: true,
             a22: 0,
+            a23: 0,
             intrusive: false,
             banking_enabled: false,
             agr: false,
@@ -2675,7 +2718,7 @@ impl Gmod4Mapper {
     /// A bank with an upper half can only come from the first one.
     fn linear_image(image: &ParsedCartridgeImage) -> Vec<u8> {
         if !image.banks.values().any(|b| b.romh_a000.is_some()) {
-            return build_linear_chip_data(image, |b| b.roml.as_ref(), 1024);
+            return build_linear_chip_data(image, |b| b.roml.as_ref(), 1);
         }
         let highest = image.banks.keys().copied().max().unwrap_or(0) as usize;
         let mut data = vec![0xffu8; (highest + 1) * 0x4000];
@@ -2720,21 +2763,32 @@ impl Gmod4Mapper {
         if self.context == 0 { self.roma000_bank_a as u32 } else { self.roma000_bank_b as u32 }
     }
 
+    /// The flash address lines above the bank registers.
+    fn high_lines(&self) -> u32 {
+        (self.a22 << 22) | (self.a23 << 23)
+    }
+
+    /// The bank registers take effect: always in the first generation, with CONTROL bit 6
+    /// in the 2026 hardware.
+    fn banks_live(&self) -> bool {
+        self.first_gen || self.banking_enabled
+    }
+
     /// `$8000` window offset. With banking off the bank bits drop out entirely — the
     /// window then shows the low half of bank 0.
     fn offset_8000(&self, address: u16) -> u32 {
-        let base = (address & 0x1fff) as u32 + (self.a22 << 22);
-        if self.banking_enabled { base + (self.bank_8000() << 14) } else { base }
+        let base = (address & 0x1fff) as u32 + self.high_lines();
+        if self.banks_live() { base + (self.bank_8000() << 14) } else { base }
     }
     /// `$A000` window — the ODD 8K half of the same 16K bank, hence `+ 0x2000`.
     fn offset_a000(&self, address: u16) -> u32 {
-        let base = (address & 0x1fff) as u32 + 0x2000 + (self.a22 << 22);
-        if self.banking_enabled { base + (self.bank_a000() << 14) } else { base }
+        let base = (address & 0x1fff) as u32 + 0x2000 + self.high_lines();
+        if self.banks_live() { base + (self.bank_a000() << 14) } else { base }
     }
     /// `$E000` — never banked. Always the odd half of bank 0 ("bank #1" in the wiki's
     /// numbering), so the cart's vectors survive any banking the running code does.
     fn offset_e000(&self, address: u16) -> u32 {
-        (address & 0x1fff) as u32 + 0x2000 + (self.a22 << 22)
+        (address & 0x1fff) as u32 + 0x2000 + self.high_lines()
     }
 
     /// The `$DE00` trampoline: 256 bytes from bank 0, at `$1E00` (context A) or `$1F00`
@@ -2742,7 +2796,7 @@ impl Gmod4Mapper {
     /// and stay reachable no matter what the banking registers currently point at.
     fn offset_io1(&self, address: u16) -> u32 {
         let page = if self.context == 0 { 0x1e00 } else { 0x1f00 };
-        (address & 0x00ff) as u32 + page + (self.a22 << 22)
+        (address & 0x00ff) as u32 + page + self.high_lines()
     }
 
     /// While bitbanging, a ROM window reads the SPI data line in bit 7 instead of flash
@@ -2756,8 +2810,9 @@ impl Gmod4Mapper {
     }
 
     fn flash_byte(&self, offset: u32) -> u8 {
+        // A chip ignores the address lines it does not have.
         let img = self.flash.image();
-        img.get(offset as usize).copied().unwrap_or(0xff)
+        img[offset as usize & (img.len() - 1)]
     }
 
     /// Shared by `read` and `peek`: which byte (if any) this window yields. `peek` must
@@ -2838,7 +2893,7 @@ impl CartMapper for Gmod4Mapper {
         Ok(self.flash.image()[off])
     }
     fn mapper_type(&self) -> MapperType {
-        MapperType::Gmod4
+        if self.first_gen { MapperType::Gmod4 } else { MapperType::Gmod4Rev1 }
     }
 
     /// `cart_config_changed_slotmain(CMODE_RAM, CMODE_ULTIMAX, CMODE_READ)` — GMod4 holds
@@ -2873,7 +2928,16 @@ impl CartMapper for Gmod4Mapper {
             return false;
         }
 
-        match address & 0x0f {
+        // The first generation decodes three address lines and has one set of registers.
+        let register = match (self.first_gen, address & 0x07) {
+            (false, _) => address & 0x0f,
+            (true, 0x00) => 0x03, // both banks
+            (true, 0x01) => 0x02, // $A000 bank
+            (true, 0x02) => 0x01, // $8000 bank
+            (true, 0x03) => return true, // read side only
+            (true, _) => 0x04,
+        };
+        match register {
             // Any banking write also selects its context.
             0x00 => self.context = 0,
             0x01 => {
@@ -2915,6 +2979,10 @@ impl CartMapper for Gmod4Mapper {
                     self.spi_cs = (value >> 5) & 1;
                     self.spi_data_in = (value >> 6) & 1;
                     self.spi_clock = (value >> 7) & 1;
+                    // Shares its bit with /CS; ROM is not visible in this mode.
+                    self.a23 = 0;
+                } else if self.first_gen {
+                    self.a23 = ((value >> 5) & 1) as u32;
                 } else {
                     self.intrusive = (value & 0x20) != 0;
                     self.banking_enabled = (value & 0x40) != 0;
@@ -2943,6 +3011,12 @@ impl CartMapper for Gmod4Mapper {
         self.roma000_enabled = true;
         self.rome000_enabled = true;
         self.a22 = 0;
+        self.a23 = 0;
+        if self.first_gen {
+            // VICE `gmod4_reset` (r45451) clears the banks of this generation.
+            self.rom8000_bank_a = 0;
+            self.roma000_bank_a = 0;
+        }
         self.intrusive = false;
         self.banking_enabled = false;
         self.agr = false;
@@ -2956,7 +3030,7 @@ impl CartMapper for Gmod4Mapper {
     /// bank 0's odd half so the cart's vectors survive whatever the running code
     /// banks in). With banking disabled every window shows bank 0.
     fn active_bank(&self, addr: u16) -> u16 {
-        if !self.banking_enabled {
+        if !self.banks_live() {
             return 0;
         }
         match addr {
@@ -2977,7 +3051,7 @@ impl CartMapper for Gmod4Mapper {
                     | ((!self.roma000_enabled as u8) << 2)
                     | ((!self.rome000_enabled as u8) << 3)
                     | ((self.a22 as u8) << 4)
-                    | ((self.intrusive as u8) << 5)
+                    | ((self.intrusive as u8 | self.a23 as u8) << 5)
                     | ((self.banking_enabled as u8) << 6)
                     | ((self.agr as u8) << 7),
             ),
@@ -2995,9 +3069,13 @@ impl CartMapper for Gmod4Mapper {
             self.roma000_enabled = (cr & 0x04) == 0;
             self.rome000_enabled = (cr & 0x08) == 0;
             self.a22 = ((cr >> 4) & 1) as u32;
-            self.intrusive = (cr & 0x20) != 0;
-            self.banking_enabled = (cr & 0x40) != 0;
-            self.agr = (cr & 0x80) != 0;
+            if self.first_gen {
+                self.a23 = ((cr >> 5) & 1) as u32;
+            } else {
+                self.intrusive = (cr & 0x20) != 0;
+                self.banking_enabled = (cr & 0x40) != 0;
+                self.agr = (cr & 0x80) != 0;
+            }
         }
         if let Some(f) = state.flash.as_ref() {
             if let Some(spi) = f.spi.as_ref() {
@@ -3104,10 +3182,11 @@ fn bin_geometry(mapper_type: MapperType) -> Result<BinGeometry, CrtError> {
         MapperType::C64MegaCart => BinGeometry { bank_unit: 0x2000, layout: Roml8k, exrom: 0, game: 1, max_banks: 256 },
         // TwoMegabyter: 128 banks of 16 KiB, ROML then ROMH per bank; boots in 16K.
         MapperType::TwoMegabyter => BinGeometry { bank_unit: 0x4000, layout: Roml16kRomhA000, exrom: 0, game: 0, max_banks: 128 },
-        // GMod4 holds 8 MiB. Banking is in 16K units (bank << 14) with the low 8K at
+        // The 2026 GMod4 holds 8 MiB, the first generation up to 16. Banking is in 16K units (bank << 14) with the low 8K at
         // $8000 and the high 8K at $A000, so a linear image is 1024 x 8K halves. The
         // cart asserts ULTIMAX permanently (see Gmod4Mapper::get_lines).
-        MapperType::Gmod4 => BinGeometry { bank_unit: 0x2000, layout: Roml8k, exrom: 1, game: 0, max_banks: 1024 },
+        MapperType::Gmod4 => BinGeometry { bank_unit: 0x2000, layout: Roml8k, exrom: 1, game: 0, max_banks: 2048 },
+        MapperType::Gmod4Rev1 => BinGeometry { bank_unit: 0x2000, layout: Roml8k, exrom: 1, game: 0, max_banks: 1024 },
         // EasyFlash 3: 8 MB = 512 banks of 16 KB, slot-major (`slot*64 + bank`), ROML half
         // then ROMH half per bank, as a CRT's packets number them.
         MapperType::EasyFlash3 => BinGeometry { bank_unit: 0x4000, layout: Roml16kRomhA000, exrom: 1, game: 0, max_banks: 512 },
@@ -3293,6 +3372,8 @@ pub fn resolve_cart_type(s: &str) -> Result<CartType, CrtError> {
         "efxl" | "easyflashxl" => MapperType::EasyFlashXl,
         "ef3" | "easyflash3" => MapperType::EasyFlash3,
         "gmod2" => MapperType::Gmod2,
+        "gmod4" => MapperType::Gmod4,
+        "gmod4-rev1" => MapperType::Gmod4Rev1,
         "megabyter" | "mb" => MapperType::MegaByter,
         "twomegabyter" | "tmb" => MapperType::TwoMegabyter,
         "c64megacart" | "c64mc" => MapperType::C64MegaCart,

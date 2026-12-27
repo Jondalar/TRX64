@@ -17,14 +17,20 @@ const HW_OLD_GMOD4: u16 = 87;
 
 /// A minimal valid CRT header + N CHIP packets.
 fn build_crt(hw: u16, exrom: u8, game: u8, name: &str, chips: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
+    build_crt_rev(hw, 0, exrom, game, name, chips)
+}
+
+/// The same with a hardware revision, which makes it a CRT 1.1 header.
+fn build_crt_rev(hw: u16, rev: u8, exrom: u8, game: u8, name: &str, chips: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
     let mut v = Vec::new();
     v.extend_from_slice(b"C64 CARTRIDGE   ");
     v.extend_from_slice(&0x40u32.to_be_bytes());
-    v.extend_from_slice(&0x0100u16.to_be_bytes());
+    v.extend_from_slice(&(if rev > 0 { 0x0101u16 } else { 0x0100 }).to_be_bytes());
     v.extend_from_slice(&hw.to_be_bytes());
     v.push(exrom);
     v.push(game);
-    v.extend_from_slice(&[0u8; 6]);
+    v.push(rev);
+    v.extend_from_slice(&[0u8; 5]);
     let mut nm = [0u8; 32];
     let nb = name.as_bytes();
     nm[..nb.len().min(32)].copy_from_slice(&nb[..nb.len().min(32)]);
@@ -42,13 +48,22 @@ fn build_crt(hw: u16, exrom: u8, game: u8, name: &str, chips: &[(u16, u16, Vec<u
 }
 
 /// Build a GMod4 mapper whose 8K half-bank `n` is filled with the byte `n as u8`, so a
-/// read tells you which half-bank answered.
+/// read tells you which half-bank answered. This is the 2026 hardware (CRT revision 1).
 fn mapper(half_banks: u16) -> Box<dyn CartMapper> {
+    mapper_rev(1, half_banks)
+}
+
+/// The same cartridge as first-generation hardware (CRT revision 0).
+fn first_gen(half_banks: u16) -> Box<dyn CartMapper> {
+    mapper_rev(0, half_banks)
+}
+
+fn mapper_rev(rev: u8, half_banks: u16) -> Box<dyn CartMapper> {
     let chips: Vec<(u16, u16, Vec<u8>)> =
         (0..half_banks).map(|b| (b, 0x8000, vec![b as u8; 0x2000])).collect();
-    let crt = build_crt(HW_GMOD4, 1, 0, "GMOD4 TEST", &chips);
+    let crt = build_crt_rev(HW_GMOD4, rev, 1, 0, "GMOD4 TEST", &chips);
     let img = parse_crt(&crt, "gmod4.crt", None).expect("parse gmod4 crt");
-    assert_eq!(img.mapper_type, MapperType::Gmod4);
+    assert_eq!(img.mapper_type, if rev == 0 { MapperType::Gmod4 } else { MapperType::Gmod4Rev1 });
     trx64_core::cart::mapper_from_image(&img).expect("build gmod4 mapper")
 }
 
@@ -91,7 +106,7 @@ fn cart_type_91_selects_gmod4_and_87_no_longer_does() {
 #[test]
 fn an_old_gmod4_image_with_type_87_still_loads() {
     let crt = build_crt(HW_OLD_GMOD4, 1, 0, "GMOD4", &[(0, 0x8000, vec![0xaa; 0x4000])]);
-    assert_eq!(parse_crt(&crt, "old.crt", None).expect("parse").mapper_type, MapperType::Gmod4);
+    assert_eq!(parse_crt(&crt, "old.crt", None).expect("parse").mapper_type, MapperType::Gmod4Rev1);
 }
 
 /// VICE 3.11 `cartconv -t mdp` writes 87 with EXROM 0 / GAME 1 and 8K chips.
@@ -112,7 +127,7 @@ fn an_image_with_16k_chips_keeps_both_halves_of_every_bank() {
             (b, 0x8000, d)
         })
         .collect();
-    let crt = build_crt(HW_GMOD4, 1, 0, "GMOD4 16K", &chips);
+    let crt = build_crt_rev(HW_GMOD4, 1, 1, 0, "GMOD4 16K", &chips);
     let img = parse_crt(&crt, "g16.crt", None).expect("parse");
     let mut m = trx64_core::cart::mapper_from_image(&img).expect("build gmod4 mapper");
     assert_eq!(m.read(0xe000, &bi(CFG7), 0), Some(1), "$E000 = odd half of bank 0, the reset vector");
@@ -129,7 +144,7 @@ fn an_image_with_16k_chips_keeps_both_halves_of_every_bank() {
 fn the_last_16k_chip_of_8_mib_is_reachable() {
     let mut last = vec![0x5a; 0x2000];
     last.extend(vec![0xa5; 0x2000]);
-    let crt = build_crt(HW_GMOD4, 1, 0, "GMOD4 16K", &[(0, 0x8000, vec![0x11; 0x4000]), (511, 0x8000, last)]);
+    let crt = build_crt_rev(HW_GMOD4, 1, 1, 0, "GMOD4 16K", &[(0, 0x8000, vec![0x11; 0x4000]), (511, 0x8000, last)]);
     let img = parse_crt(&crt, "g16.crt", None).expect("parse");
     let mut m = trx64_core::cart::mapper_from_image(&img).expect("build gmod4 mapper");
     m.write(CTRL, BANKING_ON | 0x10, &bi(CFG7), 0); // A22
@@ -323,4 +338,88 @@ fn io1_declines_outside_the_io_visible_configs() {
     let mut m = mapper(4);
     assert!(m.read(0xde00, &bi(7), 0).is_some());
     assert_eq!(m.read(0xde00, &bi(1), 0), None, "falls through to the memory underneath");
+}
+
+// ── first hardware generation (CRT revision 0) ───────────────────────────────────
+
+#[test]
+fn the_crt_revision_selects_the_hardware_generation() {
+    let chip = [(0u16, 0x8000u16, vec![0xaa; 0x2000])];
+    let ty = |crt: &[u8]| parse_crt(crt, "g.crt", None).map(|i| i.mapper_type);
+    assert_eq!(ty(&build_crt_rev(HW_GMOD4, 0, 1, 0, "G", &chip)).unwrap(), MapperType::Gmod4);
+    assert_eq!(ty(&build_crt_rev(HW_GMOD4, 1, 1, 0, "G", &chip)).unwrap(), MapperType::Gmod4Rev1);
+    assert!(matches!(ty(&build_crt_rev(HW_GMOD4, 2, 1, 0, "G", &chip)), Err(CrtError::UnknownHardware(91))));
+    // A CRT 1.0 header has no revision; the byte is reserved there.
+    let mut v10 = build_crt(HW_GMOD4, 1, 0, "G", &chip);
+    v10[0x1a] = 1;
+    assert_eq!(ty(&v10).unwrap(), MapperType::Gmod4);
+    assert_eq!(resolve_cart_type("gmod4").unwrap(), CartType::Forced(MapperType::Gmod4));
+    assert_eq!(resolve_cart_type("gmod4-rev1").unwrap(), CartType::Forced(MapperType::Gmod4Rev1));
+}
+
+#[test]
+fn first_gen_bank_registers_work_without_an_enable_bit() {
+    let mut m = first_gen(32);
+    m.write(0xde00, 3, &bi(CFG7), 0); // both
+    assert_eq!((m.read(0x8000, &bi(CFG7), 0), m.read(0xa000, &bi(CFG7), 0)), (Some(6), Some(7)));
+    m.write(0xde01, 5, &bi(CFG7), 0); // $A000 only
+    assert_eq!((m.read(0x8000, &bi(CFG7), 0), m.read(0xa000, &bi(CFG7), 0)), (Some(6), Some(11)));
+    m.write(0xde02, 9, &bi(CFG7), 0); // $8000 only
+    assert_eq!((m.read(0x8000, &bi(CFG7), 0), m.read(0xa000, &bi(CFG7), 0)), (Some(18), Some(11)));
+    assert_eq!((m.active_bank(0x8000), m.active_bank(0xa000)), (9, 5));
+    assert_eq!(m.read(0xe000, &bi(CFG7), 0), Some(1), "$E000 stays on bank 0");
+    // $DE03 is the read side of the serial line, and $DE08 is $DE00 again.
+    m.write(0xde03, 1, &bi(CFG7), 0);
+    assert_eq!(m.read(0x8000, &bi(CFG7), 0), Some(18));
+    m.write(0xde08, 2, &bi(CFG7), 0);
+    assert_eq!((m.read(0x8000, &bi(CFG7), 0), m.read(0xa000, &bi(CFG7), 0)), (Some(4), Some(5)));
+}
+
+#[test]
+fn first_gen_has_no_intrusive_mode_and_no_second_context() {
+    let mut m = first_gen(16);
+    m.write(CTRL, 0x20, &bi(CFG7), 0); // A23 here, not intrusive mode
+    assert_eq!(m.read(0x8000, &bi(1), 0), None);
+    m.write(CTRL, 0x00, &bi(CFG7), 0);
+    let before = m.read(0xde10, &bi(CFG7), 0);
+    m.write(0xde08, 0, &bi(CFG7), 0);
+    assert_eq!(m.read(0xde10, &bi(CFG7), 0), before, "the I/O page is always $1E00");
+}
+
+#[test]
+fn first_gen_a22_and_a23_reach_16_mib_and_a_smaller_chip_ignores_them() {
+    // 16 MiB: mark one byte in each 4 MiB quarter.
+    let chips: Vec<(u16, u16, Vec<u8>)> = (0..4u16).map(|q| (q * 256, 0x8000, vec![q as u8 + 1; 0x4000])).collect();
+    let quarter = |chips: &[(u16, u16, Vec<u8>)], ctrl: u8| {
+        let img = parse_crt(&build_crt(HW_GMOD4, 1, 0, "G", chips), "g.crt", None).unwrap();
+        let mut m = trx64_core::cart::mapper_from_image(&img).unwrap();
+        m.write(CTRL, ctrl, &bi(CFG7), 0);
+        m.read(0x8000, &bi(CFG7), 0).unwrap()
+    };
+    assert_eq!([0x00, 0x10, 0x20, 0x30].map(|c| quarter(&chips, c)), [1, 2, 3, 4]);
+    assert_eq!([0x00, 0x10, 0x20, 0x30].map(|c| quarter(&chips[..2], c)), [1, 2, 1, 2], "8 MiB has no A23");
+    assert_eq!([0x00, 0x10, 0x20, 0x30].map(|c| quarter(&chips[..1], c)), [1, 1, 1, 1], "4 MiB has neither");
+}
+
+#[test]
+fn first_gen_flash_chip_follows_the_image_size() {
+    for (chips, id) in [(1u16, [0xba, 0x15]), (2, [0x1c, 0x16]), (4, [0x1c, 0x17])] {
+        let list: Vec<(u16, u16, Vec<u8>)> = (0..chips).map(|q| (q * 256, 0x8000, vec![0; 0x4000])).collect();
+        let img = parse_crt(&build_crt(HW_GMOD4, 1, 0, "G", &list), "g.crt", None).unwrap();
+        let mut m = trx64_core::cart::mapper_from_image(&img).unwrap();
+        m.write(CTRL, 0x01 | 0x20, &bi(CFG7), 0); // deselect
+        for b in [0x90, 0, 0, 0] {
+            spi_xfer(&mut m, b);
+        }
+        assert_eq!([(); 2].map(|_| spi_xfer(&mut m, 0)), id, "{} MiB", chips * 4);
+    }
+}
+
+#[test]
+fn first_gen_reset_clears_the_banks() {
+    let mut m = first_gen(16);
+    m.write(0xde00, 3, &bi(CFG7), 0);
+    m.write(CTRL, 0x10, &bi(CFG7), 0);
+    m.reset();
+    assert_eq!((m.read(0x8000, &bi(CFG7), 0), m.read(0xa000, &bi(CFG7), 0)), (Some(0), Some(1)));
 }
