@@ -7037,8 +7037,9 @@ fn monitor_text(req: &Request, text: &str) -> Response {
 }
 
 pub fn dispatch(req: Request, state: &SharedState) -> Response {
-    // Spec 887 — every request, `ping` included, is activity: the idle window restarts.
-    idle::touch();
+    // Spec 887 — every request, `ping` included, is activity: it holds the idle clock until
+    // it is answered, and the window restarts then.
+    let _busy = idle::request();
     let r = dispatch_request(req, state);
     // Spec 863 — whatever the request did (a model switch, a rewind across one, an undump
     // or a VSF of another model), the session and every client learn the machine's model
@@ -15565,8 +15566,9 @@ fn kawari_reinstall_after_power_on(st: &mut State) {
 }
 
 /// Spec 927 — after a restore onto a fresh machine (an undump): the checkpoint carries the
-/// EEPROM but not the 2 MiB flash, which stays with the machine (spec 927 B3) — its file,
-/// or the one the torn-down machine held.
+/// EEPROM but not the 2 MiB flash, which stays with the machine (spec 927 B3) — the one the
+/// torn-down machine held, else its file. The held chip wins over the file: a clean load
+/// (`flash_data` without `persist`) is in the chip and not in the file.
 fn kawari_after_power_cycle_restore(st: &mut State) {
     let held = st.kawari.held_flash.take();
     st.kawari.held_eeprom = None;
@@ -15574,7 +15576,7 @@ fn kawari_after_power_cycle_restore(st: &mut State) {
         return;
     }
     let (_, fp) = kawari_image_paths(st);
-    if let Some(f) = kawari_image_bytes(fp.as_deref(), held.as_deref()) {
+    if let Some(f) = held.or_else(|| kawari_image_bytes(fp.as_deref(), None)) {
         if let Err(e) = st.session.machine.kawari_load_flash(&f) {
             trx64_core::elog!("[trx64] kawari: the flash did not come back after the restore: {e}");
         }

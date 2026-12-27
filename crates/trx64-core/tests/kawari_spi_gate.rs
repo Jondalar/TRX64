@@ -10,7 +10,6 @@ use trx64_core::spi_flash::{
 trait Spi {
     fn lines(&mut self, cs: u8, clk: u8, di: u8);
     fn dout(&self) -> u8;
-    fn tick(&mut self, cycles: u64);
 }
 impl Spi for SpiFlash {
     fn lines(&mut self, cs: u8, clk: u8, di: u8) {
@@ -19,9 +18,6 @@ impl Spi for SpiFlash {
     fn dout(&self) -> u8 {
         self.read_data()
     }
-    fn tick(&mut self, c: u64) {
-        self.advance(c)
-    }
 }
 impl Spi for M95160 {
     fn lines(&mut self, cs: u8, clk: u8, di: u8) {
@@ -29,9 +25,6 @@ impl Spi for M95160 {
     }
     fn dout(&self) -> u8 {
         self.read_data()
-    }
-    fn tick(&mut self, c: u64) {
-        self.advance(c)
     }
 }
 

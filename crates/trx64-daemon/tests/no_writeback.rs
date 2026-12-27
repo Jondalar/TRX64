@@ -81,6 +81,8 @@ const PATH_DOORS: &[(&str, &str, Class)] = &[
     ("dispatch_request::session/load_prg", "param:prg_path", ReadOnce),
     ("dispatch_request::session/load_prg", "resolve:resolve_fs_path_with_state", ReadOnce),
     ("dispatch_request::device/folder_attach", "param:path", Medium),
+    // Resolved against the cockpit cwd, then opened through `scratch::open_folder`.
+    ("dispatch_request::device/folder_attach", "resolve:resolve_fs_path_with_state", Medium),
     ("dispatch_request::session/kawari_images", "param:eeprom_path", Medium),
     ("dispatch_request::session/kawari_images", "param:flash_path", Medium),
     ("dispatch_request::fs/complete", "resolve:resolve_fs_path_with_state", Dir),
