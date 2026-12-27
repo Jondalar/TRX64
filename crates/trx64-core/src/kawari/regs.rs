@@ -63,7 +63,7 @@ impl Kawari {
     }
 
     /// `$D037`: `{hires_mode[2:0], hires_enabled, allow_bad, char_pixel_base[2:0]}`.
-    pub(super) fn video_mode1(&self) -> u8 {
+    pub fn video_mode1(&self) -> u8 {
         self.hires_mode << 5
             | (self.hires_enabled as u8) << 4
             | (self.hires_allow_bad as u8) << 3
@@ -71,7 +71,7 @@ impl Kawari {
     }
 
     /// `$D038`: `{color_base[3:0], matrix_base[3:0]}`.
-    pub(super) fn video_mode2(&self) -> u8 {
+    pub fn video_mode2(&self) -> u8 {
         self.hires_color_base << 4 | self.hires_matrix_base
     }
 

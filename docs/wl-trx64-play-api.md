@@ -131,6 +131,44 @@ mounting a cart power-cycles, so a consumer that guesses reboots someone else's 
   shared machine a viewer must be able to see that *someone else* engaged warp, otherwise the
   game merely looks broken-fast.
 
+### 3.2 The VIC tools — what drew a pixel
+
+Read-only: they answer from a frozen checkpoint (`vic/inspect/open` captures and pins one) or
+from the live machine (`vic/inspect`), and never move the machine.
+
+| method | params | returns |
+|---|---|---|
+| `vic/inspect` | `{ x?, y? }` (display pixel) | the live VIC: `{ mode, modeName, bank, screen, charset, bitmap, border, background, width, height, pixel }`, `pixel.rgba` the colour at the pixel |
+| `vic/inspect/open` | — | captures and pins a checkpoint: `{ checkpointId, frame, provenance, runState, geometry:{ visible, displayOrigin, cell } }` |
+| `vic/inspect/at` · `vic/inspect/at_capture` | `{ checkpoint_id, x, y }` | `{ node }` — what drew the pixel: `type`, `mode`, `cell`, `colorIndex`, `refs` (each `{ kind, addr, length, value?, bytes?, note? }`). `at` takes a visible-frame pixel, `at_capture` a display pixel (and captures a checkpoint without `checkpoint_id`) |
+| `vic/inspect/region` | `{ checkpoint_id, region:{ x, y, width, height } }` | `{ nodes, ranges }` — the nodes the rectangle shows and the memory ranges they come from |
+| `vic/inspect/origin` | `{ checkpoint_id, x, y }` | `{ node, classification, result, knowledge, medium, search }` — the pixel's bytes matched against the disk in drive 8 |
+| `vic/line_trace` | `{ checkpoint_id, from?, to? }` (raster lines, at most 32) | `{ frame, lines }` — each line cycle by cycle: the VIC's two accesses, BA/AEC, the CPU's access, where the cycle's pixels land in the frame (`fbX`, `fbLine`) |
+| `vic/frame_map` | `{ checkpoint_id, include_cells? }` | the whole frame: `cells` (a bit set per line × cycle, `cellBits` names them), `lines`, `writes` (stores to the VIC), `objects` (what the screen shows, with its memory ranges), `techniques` |
+
+With a Kawari VIC-II (`session/kawari`) every coordinate is the 768-wide frame's: the display
+is 640 × 200, a lores pixel two frame pixels wide (`frame.displayWidth` 640, `frame.kawari`
+names the registers; `vic/inspect` `width` 768, `x` up to 639 and `kawari`; `vic/inspect/open`
+`geometry.canvasScale` 2, `geometry.display`, and `cell` 8 × 8 in 80 columns for the text and
+640 × 200 modes, 16 × 8 in a lores mode, `null` in the other hires modes). Every node carries
+`rgb`, the colour the frame shows there, and a `kawari` block (`unlocked`, `hires`,
+`rgbSource: "frame"|"palette"`). Where a hires mode draws, a node names the mode
+(`kawari_text_80`, `kawari_640x200`, `kawari_320x200x16`, `kawari_640x200x4`,
+`kawari_160x200x16`), its `type` is `kawari_text_cell` or `kawari_bitmap_cell`, and its refs
+carry `space: "vram"` for the VRAM bytes (`vram_matrix`, `vram_attr`, `vram_charset`,
+`vram_bitmap`, `vram_colour`, `vram_sprite_plane`) beside `$D037`/`$D038` and the palette entry
+(`kawari_palette`, `space: "overlay"`); `kawari.data` is the picture's whole VRAM range, the one
+`vic/inspect/origin` hashes (its `memoryRange` then has `space: "vram"`). The live `vic/inspect`
+gives a hires pixel's node as `pixel.node`. A locked Kawari or a lores mode answers as the stock VIC
+does, at x / 2. `vic/line_trace` adds a `kawari` block to each cycle (the hires counters, the
+badline gate, the phi1 and phi2 hires fetches as `{ a, v }` VRAM address and byte, a DMA slot
+with its C64 and VRAM address) and `hiresBadLine` to each line; a DMA slot's phi1 access is
+`kdma`, and `frame.verified` also compares Kawari's RGB frame. `vic/frame_map` adds the cell
+bits `kawariDma`, `hiresFetch`, `hiresBadLine`, per line `hiresBadLine` and `kawariDma`, and an
+object `kind: "kawari"` per run of hires lines with its VRAM ranges (`space: "vram"`); a stock
+display object a hires mode draws over has `hiddenByHires`. With Kawari off every reply is the
+one above.
+
 ---
 
 ## 4. Binary frame formats (byte-exact)

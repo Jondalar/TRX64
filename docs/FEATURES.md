@@ -26,7 +26,7 @@ One line per feature, as of 0.14.12. Details: [`README.md`](../README.md), monit
 - Canvas 384×272 PAL, 384×247 NTSC; PNG screenshots (`session/screenshot`).
 - Colour registers (`$D020`-`$D02E`: border, background, multicolour, sprite colours) change per VIC pixel under U64 turbo, sampled once per pixel on the grid measured on a C64 Ultimate.
 - Native window (`trx64cli --window`, `/window`), aspect-locked resizing.
-- `vic/inspect`, `vic/line_trace` (one raster line cycle by cycle, replayed in a clone), `vic/frame_map`.
+- `vic/inspect`, `vic/line_trace` (one raster line cycle by cycle, replayed in a clone), `vic/frame_map`. With a Kawari they work in the 768-wide frame: a pixel of a hires mode names the VRAM bytes that drew it and its RGB, the line trace shows the hires fetches with their VRAM addresses, the hires badline and the DMA slots, the frame map the hires pictures with their VRAM ranges.
 - `bitmap` renders a RAM range as hires, charset or sprites.
 
 ## Sound

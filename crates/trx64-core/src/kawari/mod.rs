@@ -35,6 +35,8 @@
 //! The hires fetch and counters, the badline gate, modes 0-4, the enhanced MC chars and
 //! sprites, the hires collisions and the RGB palette resolved per pixel are in
 //! [`video`]; the VIC runs them from its tick and draw on the state `attach` gives it.
+//! What the VIC tools (`vic_inspect`, `vic_line_trace`) see of the picture — a pixel
+//! resolved to the VRAM bytes that drew it — is [`inspect`].
 //!
 //! # Clocking of B3
 //!
@@ -48,6 +50,7 @@
 mod checkpoint;
 mod coproc;
 mod engines;
+pub mod inspect;
 mod regs;
 mod spi;
 #[cfg(test)]

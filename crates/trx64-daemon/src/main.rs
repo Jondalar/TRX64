@@ -11824,35 +11824,38 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             let screen = bank_base + (((d018 >> 4) & 0xf) as u64) << 10;
             let charset = bank_base + (((d018 >> 1) & 7) as u64) << 11;
             let bitmap = bank_base + if d018 & 8 != 0 { 0x2000u64 } else { 0 };
-            // Optional pixel resolve (display coords 0..319 × 0..199).
+            // Spec 927 — with Kawari on the client sees the 768-wide frame: the display is
+            // 640 × 200 (a lores pixel two of them, a hires pixel one), and a pixel of a
+            // hires mode names the VRAM bytes that drew it.
+            let kf = trx64_core::kawari::inspect::KawariFrozen::from_machine(m);
+            let scale = if kf.is_some() { trx64_core::kawari::inspect::CANVAS_SCALE as u64 } else { 1 };
+            // Optional pixel resolve (display coords 0..319 × 0..199; 0..639 with Kawari).
             let pixel = match (
                 req.params.get("x").and_then(|v| v.as_u64()),
                 req.params.get("y").and_then(|v| v.as_u64()),
             ) {
-                (Some(x), Some(y)) if x < 320 && y < 200 => {
+                (Some(x), Some(y)) if x < 320 * scale && y < 200 => {
                     let (cw, _h, rgba) = m.render_canvas_rgba();
                     // Display origin in the canvas: the left border's width, and display
                     // row 0 (raster 51) below the window's first line — (32, 35) on PAL,
-                    // (32, 23) on NTSC.
+                    // (32, 23) on NTSC; x doubled with Kawari.
                     let win = &m.model().window;
-                    // Spec 927 — with Kawari on the canvas is twice as wide: a display pixel
-                    // is two canvas pixels, `rgba` the left one and `rgbaRight` the right one
-                    // (a hires picture can make them differ). The rest of this reply is the
-                    // VIC's lores layer.
-                    let xs = (cw / win.width().max(1)).max(1);
-                    let cx = (win.border_left as usize + x as usize) * xs;
+                    let cx = win.border_left as usize * scale as usize + x as usize;
                     let cy = (51 - win.first_line as usize) + y as usize;
                     let off = (cy * cw + cx) * 4;
                     let mut px = json!({ "x": x, "y": y, "rgba": [rgba[off], rgba[off+1], rgba[off+2], rgba[off+3]] });
-                    if xs > 1 {
-                        let o = off + 4;
-                        px["rgbaRight"] = json!([rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]);
+                    if let Some(k) = kf.as_ref() {
+                        let vic = [d011, d016, d018, v(0x21)];
+                        if let Some(mut n) = trx64_core::vic_inspect::hires_node_at(k, x as i64, y as i64, vic) {
+                            trx64_core::vic_inspect::kawari_finish_node(&mut n, k, x as i64, y as i64, win);
+                            px["node"] = n.to_json();
+                        }
                     }
                     px
                 }
                 _ => serde_json::Value::Null,
             };
-            Response::ok(id, json!({
+            let mut out = json!({
                 "mode": mode_bits,
                 "modeName": mode_name,
                 "bank": bank_base,
@@ -11861,10 +11864,14 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 "bitmap": bitmap,
                 "border": (v(0x20) & 0xf) as u64,
                 "background": (v(0x21) & 0xf) as u64,
-                "width": m.model().window.width(),
+                "width": m.model().window.width() * scale as usize,
                 "height": m.model().window.height(),
                 "pixel": pixel
-            }))
+            });
+            if let Some(k) = kf.as_ref() {
+                out["kawari"] = k.regs.snapshot_json();
+            }
+            Response::ok(id, out)
         }
 
         // ── Spec 710 — granular vic/inspect/* (rides the 705.B checkpoint ring) ──
@@ -11929,16 +11936,33 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             let vis = trx64_core::vic_inspect::visible_frame(&snapshot);
             let provenance = snapshot.get("vicProvenance").cloned().filter(|p| !p.is_null());
             let run_state = if st.session.running { "running" } else { "paused" };
+            let mut geometry = json!({
+                "visible": { "width": vis.0, "height": vis.1 },
+                "displayOrigin": { "x": vis.2, "y": vis.3 },
+                "cell": { "w": 8, "h": 8, "cols": 40, "rows": 25 },
+            });
+            // Spec 927 — with Kawari on the frame is 768 wide: the display is 640 wide, an
+            // 80-column text cell 8 pixels wide, a lores cell 16, a hires bitmap has no
+            // cells (the 8 × 8 grid is the colour cells of the 640 × 200 mode).
+            if let Some(k) = frame_snap.get("kawari") {
+                let text80 = k["mode"] == "kawari_text_80";
+                let cells80 = text80 || k["mode"] == "kawari_640x200";
+                geometry["display"] = json!({ "width": 640, "height": 200 });
+                geometry["cell"] = if cells80 {
+                    json!({ "w": 8, "h": 8, "cols": 80, "rows": 25 })
+                } else if k["hires"] == true {
+                    Value::Null
+                } else {
+                    json!({ "w": 16, "h": 8, "cols": 40, "rows": 25 })
+                };
+                geometry["canvasScale"] = json!(trx64_core::kawari::inspect::CANVAS_SCALE);
+            }
             Response::ok(id, json!({
                 "checkpointId": r.id,
                 "frame": frame_snap,
                 "provenance": provenance,
                 "runState": run_state,
-                "geometry": {
-                    "visible": { "width": vis.0, "height": vis.1 },
-                    "displayOrigin": { "x": vis.2, "y": vis.3 },
-                    "cell": { "w": 8, "h": 8, "cols": 40, "rows": 25 },
-                },
+                "geometry": geometry,
             }))
         }
 
@@ -17058,6 +17082,13 @@ fn line_trace_record(
         .and_then(|p| p.get("literalPortFbStable"))
         .and_then(trx64_core::native_snapshot::ta_u8_decode)
         .filter(|fb| fb.len() >= trx64_core::render::FB_W * trx64_core::render::FB_H);
+    // Spec 927 — with Kawari on the picture is Kawari's RGB frame; the replay is verified
+    // against it too.
+    let reference_rgb = frozen
+        .get("kawari")
+        .and_then(|k| k.get("fbStable"))
+        .and_then(trx64_core::native_snapshot::ta_u8_decode)
+        .filter(|fb| fb.len() == trx64_core::kawari::video::KW_FB_BYTES);
     let displayed_start = lt::displayed_frame_start(&scratch);
     let next_start = lt::next_frame_start(&scratch);
     let best = lt::replay_anchor(displayed_start, anchor.iter().map(|r| (r.id.clone(), r.cycles)));
@@ -17068,7 +17099,13 @@ fn line_trace_record(
     match anchor_cp {
         Some(a) => {
             restore_checkpoint_into(&mut scratch, &a)?;
-            lt::record_frame(&mut scratch, displayed_start, FrameWhich::Displayed, reference.as_deref())
+            lt::record_frame_kw(
+                &mut scratch,
+                displayed_start,
+                FrameWhich::Displayed,
+                reference.as_deref(),
+                reference_rgb.as_deref(),
+            )
         }
         // `scratch` already stands at the frozen checkpoint.
         None => lt::record_frame(&mut scratch, next_start, FrameWhich::Next, None),
@@ -30028,5 +30065,133 @@ mod kawari_c3_tests {
             assert_eq!(k.parent(), r.parent(), "next to ~/.trx64/roms");
             assert!(k.ends_with("kawari"));
         }
+    }
+}
+
+/// Spec 927 §5.10 — the VIC tools see Kawari, through the daemon's RPCs and the monitor.
+#[cfg(test)]
+mod kawari_vic_tools_tests {
+    use super::kawari_c1_tests::{call, on, state};
+    use super::*;
+
+    const FRAME: u64 = 312 * 63;
+
+    fn mon(st: &SharedState, cmd: &str) -> String {
+        let r = call(st, "monitor/exec", json!({ "command": cmd }));
+        r.get("output").or_else(|| r.get("error")).and_then(|v| v.as_str()).unwrap_or("").to_string()
+    }
+
+    fn palette(st: &SharedState, i: u8) -> [u8; 3] {
+        let g = st.lock().unwrap();
+        trx64_core::kawari::inspect::KawariRegs::from_kawari(g.session.machine.kawari.as_deref().unwrap(), 0).palette_rgb(i)
+    }
+
+    /// Kawari on, unlocked, in the 80-column text mode: matrix at VRAM $0000, attributes
+    /// at $0800, glyphs at $1000. Cell (5, 2) holds code 1 in colour 7, code 1's glyph only
+    /// its leftmost pixel. The CPU loops at $1000 with interrupts off.
+    fn text80(st: &SharedState) {
+        on(st);
+        let mut g = st.lock().unwrap();
+        {
+            let m = &mut g.session.machine;
+            m.poke(0x1000, &[0x78, 0x4c, 0x01, 0x10]);
+            m.c64_core.reg_pc = 0x1000;
+            m.poke_io(0xd011, &[0x1b]);
+            m.poke_io(0xd016, &[0x08]);
+            m.poke_io(0xd018, &[0x14]);
+            m.poke_io(0xd020, &[14, 6]);
+            for &b in b"VIC2" {
+                m.write_full(0xd03f, b);
+            }
+            m.write_full(0xd037, 0x11);
+            m.write_full(0xd038, 0x10);
+            let k = m.kawari.as_deref_mut().unwrap();
+            k.hires_cursor_hi = 0x7f;
+            k.hires_cursor_lo = 0xff;
+            m.kawari_write_vram(0x0800, &[3; 2000]).unwrap();
+            m.kawari_write_vram(2 * 80 + 5, &[1]).unwrap();
+            m.kawari_write_vram(0x0800 + 2 * 80 + 5, &[7]).unwrap();
+            m.kawari_write_vram(0x1008, &[0x80; 8]).unwrap();
+        }
+        run_inline(&mut g, 2 * FRAME);
+    }
+
+    #[test]
+    fn the_vic_rpcs_resolve_a_hires_pixel_to_its_vram_origin() {
+        let st = state();
+        text80(&st);
+        // The live inspect: display x 0..640, the node of the hires pixel, the RGB.
+        let live = call(&st, "vic/inspect", json!({ "x": 40, "y": 16 }));
+        assert_eq!(live["width"], 768);
+        assert_eq!(live["kawari"]["mode"], "kawari_text_80");
+        let n = &live["pixel"]["node"];
+        assert_eq!(n["type"], "kawari_text_cell", "{live}");
+        assert_eq!(n["cell"]["index"], 165);
+        assert_eq!(n["colorIndex"], 7);
+        assert_eq!(n["rgb"], json!(palette(&st, 7)));
+        let rgba = &live["pixel"]["rgba"];
+        assert_eq!(json!([rgba[0], rgba[1], rgba[2]]), n["rgb"], "the canvas pixel is the node's");
+
+        // An anchor, frames on, then the frozen frame.
+        call(&st, "checkpoint/capture", json!({}));
+        {
+            let mut g = st.lock().unwrap();
+            run_inline(&mut g, 3 * FRAME + 4_321);
+        }
+        let o = call(&st, "vic/inspect/open", json!({}));
+        assert_eq!(o["geometry"]["visible"]["width"], 768);
+        assert_eq!(o["geometry"]["displayOrigin"]["x"], 64);
+        assert_eq!(o["geometry"]["cell"], json!({ "w": 8, "h": 8, "cols": 80, "rows": 25 }));
+        assert_eq!(o["frame"]["displayWidth"], 640);
+        let cp = o["checkpointId"].as_str().unwrap().to_string();
+
+        let at = call(&st, "vic/inspect/at", json!({ "checkpoint_id": cp, "x": 104, "y": 51 }));
+        let refs = at["node"]["refs"].as_array().unwrap();
+        let mx = refs.iter().find(|r| r["kind"] == "vram_matrix").expect("matrix ref");
+        assert_eq!((mx["addr"].clone(), mx["space"].clone()), (json!(165), json!("vram")));
+        let ac = call(&st, "vic/inspect/at_capture", json!({ "checkpoint_id": cp, "x": 40, "y": 16 }));
+        assert_eq!(ac["node"]["cell"]["index"], 165);
+        assert_eq!(ac["node"]["rgb"], json!(palette(&st, 7)));
+        let rg = call(&st, "vic/inspect/region", json!({ "checkpoint_id": cp, "region": { "x": 104, "y": 51, "width": 8, "height": 8 } }));
+        assert!(rg["ranges"].as_array().unwrap().iter().any(|r| r["kind"] == "vram_charset" && r["space"] == "vram"));
+
+        // The origin join hashes the glyphs' VRAM half.
+        let org = call(&st, "vic/inspect/origin", json!({ "checkpoint_id": cp, "x": 104, "y": 51 }));
+        assert_eq!(org["result"]["memoryRange"], json!({ "addr": 0x1000, "length": 0x800, "space": "vram" }));
+        assert!(org["knowledge"]["finding"]["tags"].as_array().unwrap().contains(&json!("vram")));
+
+        // The line trace: verified against the RGB frame, the hires fetches per cycle.
+        let t = call(&st, "vic/line_trace", json!({ "checkpoint_id": cp, "from": 51, "to": 51 }));
+        assert_eq!(t["frame"]["verified"], true, "{}", t["frame"]);
+        assert_eq!(t["frame"]["kawari"]["canvasScale"], 2);
+        assert_eq!(t["lines"][0]["hiresBadLine"], true);
+        let fetched: Vec<u64> = t["lines"][0]["cycles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["kawari"]["phi2"]["matrix"]["a"].as_u64())
+            .collect();
+        assert_eq!(fetched, (0..80).step_by(2).collect::<Vec<u64>>(), "phi2 reads the even cells");
+
+        let fm = call(&st, "vic/frame_map", json!({ "checkpoint_id": cp, "include_cells": false }));
+        let kw = fm["objects"].as_array().unwrap().iter().find(|o| o["kind"] == "kawari").expect("the hires picture");
+        assert_eq!(kw["ranges"]["matrix"], json!([{ "addr": 0, "length": 2000 }]));
+        assert_eq!(kw["space"], "vram");
+    }
+
+    #[test]
+    fn kawari_off_keeps_the_vic_rpcs_as_they_were() {
+        let st = state();
+        let live = call(&st, "vic/inspect", json!({ "x": 40, "y": 16 }));
+        assert_eq!(live["width"], 384);
+        assert!(live.get("kawari").is_none());
+        assert!(live["pixel"].get("node").is_none());
+        let o = call(&st, "vic/inspect/open", json!({}));
+        assert_eq!(o["geometry"], json!({
+            "visible": { "width": 384, "height": 272 },
+            "displayOrigin": { "x": 32, "y": 35 },
+            "cell": { "w": 8, "h": 8, "cols": 40, "rows": 25 },
+        }));
+        assert!(o["frame"].get("kawari").is_none());
     }
 }

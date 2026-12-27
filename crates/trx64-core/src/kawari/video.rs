@@ -29,9 +29,10 @@
 //! unchanged. Kawari on: 16 pixels per 6510 cycle into a 1040-wide RGB frame
 //! (`KawariVideo::dbuf`/`displayed`, 3 bytes per pixel), each pixel resolved to RGB at
 //! draw time through the palette as it stands then (§5.4). The VIC keeps drawing its
-//! 520-wide index frame beside it — the lores layer as a stock VIC would show it — so
-//! the index-reading tools (inspect, line trace) keep working; [`FrameFormat`] says
-//! which frame is THE picture.
+//! 520-wide index frame beside it — the lores layer as a stock VIC would show it; the
+//! line trace's replay checks both frames. [`FrameFormat`] says which frame is THE
+//! picture. The inspect tools read the RGB frame and resolve hires pixels to VRAM
+//! (`kawari/inspect.rs`).
 
 use serde::{Deserialize, Serialize};
 
@@ -198,6 +199,19 @@ impl Kawari {
     fn cursor_addr(&self) -> u16 {
         ((self.hires_cursor_hi as u16 & 0x7f) << 8) | self.hires_cursor_lo as u16
     }
+}
+
+/// The VRAM addresses of one hires fetch ([`KawariVideo::fetch_addrs`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HiresFetchAddrs {
+    /// The colour byte (modes 0/1) or the first pixel byte (modes 2/3); `None` in mode 4
+    /// and the invalid modes, which read none.
+    pub color: Option<u16>,
+    /// The char pointer `{matrix_base, vc}`: read in mode 0, compared with the cursor in
+    /// every mode.
+    pub char_ptr: u16,
+    /// The pixel byte (the second byte in modes 2/3); `None` in the invalid modes.
+    pub pixel: Option<u16>,
 }
 
 fn fb_alloc() -> Vec<u8> {
@@ -414,39 +428,13 @@ impl KawariVideo {
     /// 54 phi1. Every fetch sees the same counter values either way.
     #[inline]
     pub(crate) fn fetch(&mut self, k: &Kawari, phase: usize, d018: u8) {
-        let vram = &k.vram;
-        let mode = k.hires_mode;
-        let mb = k.hires_matrix_base as u16;
-        let vc = self.hires_vc & 0x7ff;
-        let fvc = self.hires_fvc & 0x7fff;
-        // [2] → [4]: colour (modes 0/1) or the first pixel byte (modes 2/3). Mode 4 and
-        // the invalid modes leave the address as it was; their colour byte is unused.
-        match mode {
-            0 | 1 => self.color_data[phase] = vram[((k.hires_color_base as usize) << 11) | vc as usize],
-            2 | 3 => self.color_data[phase] = vram[(((mb & 1) << 15) | fvc) as usize],
-            _ => {}
+        let a = self.fetch_addrs(k, d018);
+        if let Some(c) = a.color {
+            self.color_data[phase] = k.vram[c as usize];
         }
-        // [4] → [6]: the char pointer `{1'b0, matrix_base, vc}`, and the cursor compare.
-        let char_addr = (mb << 11) | vc;
-        self.cursor[phase] = (char_addr == k.cursor_addr()) as u8;
-        // [6] → [8]: the pixel byte.
-        let pix_addr: Option<usize> = match mode {
-            0 => {
-                let char_case = (d018 >> 1) & 1;
-                let altc = self.color_data[phase] >> 7;
-                Some(
-                    ((k.hires_char_pixel_base as usize) << 12)
-                        | (((char_case | altc) as usize) << 11)
-                        | ((vram[char_addr as usize] as usize) << 3)
-                        | self.hires_rc as usize,
-                )
-            }
-            1 | 4 => Some((((mb & 3) << 14) | (fvc >> 1)) as usize),
-            2 | 3 => Some((((mb & 1) << 15) | fvc | 1) as usize),
-            _ => None,
-        };
-        if let Some(a) = pix_addr {
-            self.pixel_data[phase] = vram[a];
+        self.cursor[phase] = (a.char_ptr == k.cursor_addr()) as u8;
+        if let Some(p) = a.pixel {
+            self.pixel_data[phase] = k.vram[p as usize];
         }
         if !self.hires_idle {
             self.hires_vc = (self.hires_vc + 1) & 0x7ff;
@@ -454,6 +442,46 @@ impl KawariVideo {
         if self.badline_hist != 0 {
             self.hires_fvc = (self.hires_fvc + 2) & 0x7fff;
         }
+    }
+
+    /// The VRAM addresses the next [`fetch`](Self::fetch) reads, from the counters as they
+    /// stand (H/hires_addressgen.v). The fetch and the line-trace recorder both take them
+    /// from here, so what the trace names is what the fetch read.
+    ///
+    /// - [2] → [4]: the colour byte (modes 0/1) or the first pixel byte (modes 2/3). Mode 4
+    ///   and the invalid modes leave the address as it was; their colour byte is unused.
+    /// - [4] → [6]: the char pointer `{1'b0, matrix_base, vc}`, compared with the cursor
+    ///   in every mode; only mode 0 reads it.
+    /// - [6] → [8]: the pixel byte. Mode 0 forms it from the char code and the alternate
+    ///   charset bit of the colour byte just read, both VRAM bytes nothing writes between
+    ///   the three accesses.
+    #[inline]
+    pub fn fetch_addrs(&self, k: &Kawari, d018: u8) -> HiresFetchAddrs {
+        let mb = k.hires_matrix_base as u16;
+        let vc = self.hires_vc & 0x7ff;
+        let fvc = self.hires_fvc & 0x7fff;
+        let color = match k.hires_mode {
+            0 | 1 => Some(((k.hires_color_base as u16) << 11) | vc),
+            2 | 3 => Some(((mb & 1) << 15) | fvc),
+            _ => None,
+        };
+        let char_ptr = (mb << 11) | vc;
+        let pixel = match k.hires_mode {
+            0 => {
+                let char_case = (d018 >> 1) & 1;
+                let altc = color.map_or(0, |c| k.vram[c as usize] >> 7);
+                Some(
+                    ((k.hires_char_pixel_base as u16) << 12)
+                        | (((char_case | altc) as u16) << 11)
+                        | ((k.vram[char_ptr as usize] as u16) << 3)
+                        | self.hires_rc as u16,
+                )
+            }
+            1 | 4 => Some(((mb & 3) << 14) | (fvc >> 1)),
+            2 | 3 => Some(((mb & 1) << 15) | fvc | 1),
+            _ => None,
+        };
+        HiresFetchAddrs { color, char_ptr, pixel }
     }
 
     /// The extra planes of an enhanced sprite at a sprite data access
