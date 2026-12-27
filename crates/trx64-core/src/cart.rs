@@ -2638,10 +2638,12 @@ pub struct Gmod4Mapper {
 
 impl Gmod4Mapper {
     pub fn new(image: &ParsedCartridgeImage) -> Self {
-        // 8 MiB linear image; `spi_flash` pads to the device capacity.
-        let data = build_linear_chip_data(image, |b| b.roml.as_ref(), 1024);
         Gmod4Mapper {
-            flash: crate::spi_flash::SpiFlash::new(data, crate::spi_flash::SpiFlashType::W25q64cv),
+            // 8 MiB linear image; `spi_flash` pads to the device capacity.
+            flash: crate::spi_flash::SpiFlash::new(
+                Self::linear_image(image),
+                crate::spi_flash::SpiFlashType::W25q64cv,
+            ),
             bitbang: false,
             // The ROM-enable bits are INVERTED in the register: 0 = enabled. After a
             // power-up the register reads as 0, so all three windows are live.
@@ -2661,6 +2663,32 @@ impl Gmod4Mapper {
             rom8000_bank_b: 0,
             roma000_bank_b: 0,
         }
+    }
+
+    /// The flash contents in address order. Two CHIP layouts exist:
+    ///
+    /// - 16K CHIPs at `$8000`, numbered by 16K bank: what VICE and its cartconv write
+    ///   (`crt_read_chip(rawcart, chip.bank << 14, …)`). The parser splits one into
+    ///   `roml` + `romh_a000`.
+    /// - 8K CHIPs at `$8000`, numbered by 8K half-bank: what a raw `.bin` becomes here.
+    ///
+    /// A bank with an upper half can only come from the first one.
+    fn linear_image(image: &ParsedCartridgeImage) -> Vec<u8> {
+        if !image.banks.values().any(|b| b.romh_a000.is_some()) {
+            return build_linear_chip_data(image, |b| b.roml.as_ref(), 1024);
+        }
+        let highest = image.banks.keys().copied().max().unwrap_or(0) as usize;
+        let mut data = vec![0xffu8; (highest + 1) * 0x4000];
+        for (&bank, b) in &image.banks {
+            let base = bank as usize * 0x4000;
+            if let Some(roml) = b.roml.as_ref() {
+                data[base..base + 0x2000].copy_from_slice(roml);
+            }
+            if let Some(romh) = b.romh_a000.as_ref() {
+                data[base + 0x2000..base + 0x4000].copy_from_slice(romh);
+            }
+        }
+        data
     }
 
     /// `mem_config = ((~pport.dir | pport.data) & 7)` — the EFFECTIVE LORAM/HIRAM/CHAREN,

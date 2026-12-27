@@ -101,6 +101,43 @@ fn a_magic_desk_plus_image_is_not_taken_for_a_gmod4() {
     assert!(matches!(parse_crt(&crt, "mdp.crt", None), Err(CrtError::UnknownHardware(87))));
 }
 
+/// VICE `cartconv -t gmod4` writes one 16K CHIP at $8000 per 16K bank. Both halves must
+/// arrive, and the CHIP's bank number counts 16K banks, not 8K ones.
+#[test]
+fn an_image_with_16k_chips_keeps_both_halves_of_every_bank() {
+    let chips: Vec<(u16, u16, Vec<u8>)> = (0..8u16)
+        .map(|b| {
+            let mut d = vec![(b * 2) as u8; 0x2000];
+            d.extend(vec![(b * 2 + 1) as u8; 0x2000]);
+            (b, 0x8000, d)
+        })
+        .collect();
+    let crt = build_crt(HW_GMOD4, 1, 0, "GMOD4 16K", &chips);
+    let img = parse_crt(&crt, "g16.crt", None).expect("parse");
+    let mut m = trx64_core::cart::mapper_from_image(&img).expect("build gmod4 mapper");
+    assert_eq!(m.read(0xe000, &bi(CFG7), 0), Some(1), "$E000 = odd half of bank 0, the reset vector");
+    m.write(CTRL, BANKING_ON, &bi(CFG7), 0);
+    for b in 0..8u8 {
+        m.write(0xde03, b, &bi(CFG7), 0);
+        assert_eq!(m.read(0x8000, &bi(CFG7), 0), Some(b * 2), "bank {b} $8000");
+        assert_eq!(m.read(0xa000, &bi(CFG7), 0), Some(b * 2 + 1), "bank {b} $A000");
+    }
+}
+
+/// The last 16K CHIP of an 8 MiB image lands at the end of the flash (A22 half).
+#[test]
+fn the_last_16k_chip_of_8_mib_is_reachable() {
+    let mut last = vec![0x5a; 0x2000];
+    last.extend(vec![0xa5; 0x2000]);
+    let crt = build_crt(HW_GMOD4, 1, 0, "GMOD4 16K", &[(0, 0x8000, vec![0x11; 0x4000]), (511, 0x8000, last)]);
+    let img = parse_crt(&crt, "g16.crt", None).expect("parse");
+    let mut m = trx64_core::cart::mapper_from_image(&img).expect("build gmod4 mapper");
+    m.write(CTRL, BANKING_ON | 0x10, &bi(CFG7), 0); // A22
+    m.write(0xde03, 255, &bi(CFG7), 0);
+    assert_eq!(m.read(0x8000, &bi(CFG7), 0), Some(0x5a));
+    assert_eq!(m.read(0xa000, &bi(CFG7), 0), Some(0xa5));
+}
+
 #[test]
 fn holds_ultimax_and_declares_fake_ultimax() {
     let m = mapper(4);
