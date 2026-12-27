@@ -122,6 +122,8 @@ pub struct SpiFlash {
     /// Set once the image has been programmed or erased, so a caller can decide whether
     /// the backing file needs writing back.
     dirty: bool,
+    /// Counts the programs and erases, for the write-back debounce.
+    generation: u64,
     /// Opcodes seen that we do not implement. VICE logs and drops them; we count them so a
     /// test can assert the vendor examples never hit this path.
     pub unknown_commands: u32,
@@ -150,6 +152,7 @@ impl SpiFlash {
             write_enable_status: 0,
             ready_busy_status: 1,
             dirty: false,
+            generation: 0,
             unknown_commands: 0,
         }
     }
@@ -157,8 +160,21 @@ impl SpiFlash {
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
+    /// Monotonic count of programs and erases (the debounce of the write-back).
+    pub fn writable_generation(&self) -> u64 {
+        self.generation
+    }
+    fn mark_written(&mut self) {
+        self.dirty = true;
+        self.generation += 1;
+    }
     pub fn image(&self) -> &[u8] {
         &self.data
+    }
+    /// Load a saved image back into the array: the data only, not the command state.
+    pub fn load_data(&mut self, bytes: &[u8]) {
+        let n = bytes.len().min(self.data.len());
+        self.data[..n].copy_from_slice(&bytes[..n]);
     }
     /// Overlay one byte of the stored image: a what-if patch that is neither a program
     /// nor an erase, so it leaves the command FSM and the dirty flag alone.
@@ -200,7 +216,7 @@ impl SpiFlash {
                     let end = (addr as usize + 0x1_0000).min(self.data.len());
                     self.data[addr as usize..end].fill(0xff);
                     self.addr = addr;
-                    self.dirty = true;
+                    self.mark_written();
                     self.command = STATUS_BUSY;
                 }
                 CMD_WRITE_ENABLE => {
@@ -242,7 +258,7 @@ impl SpiFlash {
                 // Erasing (which sets them back to 1) is the only way to raise a bit.
                 self.data[self.addr as usize] &= self.input_shiftreg as u8;
                 self.addr = self.addr.wrapping_add(1);
-                self.dirty = true;
+                self.mark_written();
                 self.reset_input();
             }
             CMD_READ_DATA => {

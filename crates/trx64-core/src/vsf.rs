@@ -976,6 +976,7 @@ fn load_c64cart_easyflash(machine: &mut Machine, data: &[u8]) -> Result<bool, St
                 flash_hi: hi_fsm,
                 eeprom: None,
                 spi: None,
+                gmod4: None,
                 ef3: None,
                 easyflash_jumper: jumper,
                 easyflash_ram: ram,

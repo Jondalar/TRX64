@@ -478,6 +478,7 @@ impl CartMapper for Ef3Mapper {
                 flash_hi: None,
                 eeprom: None,
                 spi: None,
+                gmod4: None,
                 easyflash_jumper: 0,
                 easyflash_ram: self.io_ram.to_vec(),
                 ef3: Some(self.s.clone()),
