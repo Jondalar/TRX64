@@ -673,6 +673,7 @@ pub fn mapper_type_str(t: trx64_core::cart::MapperType) -> &'static str {
         TwoMegabyter => "twomegabyter",
         C64MegaCart => "c64megacart",
         Gmod4 => "gmod4",
+        Gmod4Rev1 => "gmod4_rev1",
         EasyFlash3 => "easyflash3",
         ActionReplay => "action-replay",
         // Spec 790 S2 — the self-configuring harness before it locks a concrete
