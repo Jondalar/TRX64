@@ -56,10 +56,11 @@ impl Device {
         offered.iter().find(|d| d.name() == name).copied()
     }
 
-    /// Only the C64 is fully driveable from the monitor: the write verbs, the stepping
-    /// and the debug gates are all about it. Every other device is read-inspect.
+    /// The drives and a host's own devices are read-inspect (`r`/`m`/`d`). The C64 is
+    /// fully driveable, and Kawari's co-processor is a debug target with its own verb set
+    /// (`coproc::VERBS`).
     pub fn is_read_inspect(&self) -> bool {
-        !matches!(self, Device::C64)
+        !matches!(self, Device::C64 | Device::Coproc)
     }
 }
 

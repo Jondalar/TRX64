@@ -44,10 +44,46 @@ trigger I/O side effects; the default (`off`) is a clean **peek**.
 `device c64` (default) targets the main CPU. `device drive8` (or `drive9` … `drive11`) points
 `r`/`m`/`d` at the **own 6502 of the drive at that unit**, 1541 or 1581, for read-inspection —
 each drive runs a separate core. Bare `device` lists what is there now: the C64 and every
-powered drive by its unit. A folder device has no CPU and is not a `device`. While the machine
-has a Kawari VIC-II, `device coproc` points `r`/`m`/`d` at its co-processor: a 6502 whose whole
-address space is the video RAM (with its start vector at `$FFFC/$FFFD`). Registers, memory and
-disassembly only — no stepping, no breakpoints, like the drives.
+powered drive by its unit. A folder device has no CPU and is not a `device`. The drives are
+read-inspect: registers, memory and disassembly, no stepping, no breakpoints.
+
+### `device coproc` — the Kawari co-processor
+While the machine has a Kawari VIC-II, `device coproc` makes its co-processor a debug target
+like the C64's CPU. It is a 6502 whose whole address space is the video RAM, with its start
+vector at `$FFFC/$FFFD`; every address the verbs take or show is a VRAM address.
+
+- `r` shows its registers, where it stands (the reset sequence, between instructions, inside
+  one) and the access it makes next. `r a=.. x=.. y=.. sp=.. fl=.. pc=..` sets them: between
+  instructions the next one sees them, inside one they land at its end.
+- `z`, `n`, `ret`, `until <a>` run the machine — the C64 and all that is clocked with it —
+  until the co-processor completes one instruction, steps over a `JSR`, returns from the
+  routine it is in, or reaches the address. `z` is exactly one instruction, interrupt entries
+  included; `n`, `ret` and `until` also stop at its breakpoints. `sd [n]` steps n of its
+  instructions, lists the path (each address once, loops folded as `xN`) and puts the machine
+  back. `sf`/`nf` step into/over until it is in the focused flow.
+- `bk <a>` and `del` keep its own numbered breakpoints. `obs <name> when exec|load|store <a>`
+  watches its PC and its own bus accesses, with conditions on its registers at that moment and
+  every action (`break`, `log`, `mark`, `cmd`, `trace`). A running machine (`g`) stops at the
+  co-processor's next instruction boundary after the hit; the stop names it (`device:
+  "coproc"`, its breakpoint number, its registers). `g` resumes it past the stop.
+- `d`, `df` and `sd` decode as the co-processor's core executes: an opcode its decode does not
+  match is a one-byte no-op, and the undocumented ones it does match show with a `*`.
+- `a`, `asm` and `asm-file` assemble into the video RAM.
+- `flow`, `focus`, `sf`, `nf` and `bt` follow its IRQ, NMI and stack; `chis` reads its own
+  live history ring; `whowrote <a>` is `whowrote vram <a>`.
+- A co-processor held in reset (CPU_CTRL bit 0) or held (bit 3) does not run: `z`, `n`, `ret`,
+  `until`, `sd`, `sf` and `nf` refuse and say which. `rstep` refuses: reverse-step undoes the
+  C64 only and does not put the co-processor's registers back. `g <addr>` refuses (an address
+  would be the co-processor's): `r pc=<addr>`, then `g`.
+
+The co-processor runs up to dozens of instructions inside one C64 instruction. When it stops,
+it stops at its boundary and the machine at the end of that C64 instruction; the clocks the
+co-processor did not take are replayed, with their own stalls, before it goes on. What the
+replay cannot give back: a VRAM byte another master changed in that window is read at its new
+value, and the bulk flash engine reads its own address there.
+
+**Watch conditions** see the registers of whoever made the access: the co-processor's for its
+own, the C64's (and its PC) for the C64's port and for the engines it started.
 
 ### The reverse-debug ring — always on, no pre-arming
 TRX64 continuously records the recent past into a **bounded in-memory ring**, so you can
@@ -132,7 +168,8 @@ you care about across interrupts.
 | `bk` | list breakpoints (`#num $addr`) |
 | `bk <a>` / `bk -<a>` | set / remove a breakpoint by address |
 | `del <n..>` / `del` | delete by `#num` / delete all |
-| `obs <name> when exec\|load\|store <a[..b]> [if <cond>] do <action>` | conditional observer (actions below) |
+| `obs <name> when exec\|load\|store <a[..b]> [if <cond>] do <action>` | conditional observer (actions below); on `device coproc` it watches the co-processor's PC and bus |
+| `obs <name> when load\|store vram <a[..b]> [if <cond>] do <action>` | a Kawari VRAM watch, on any device: every source that touches the byte — the C64's port, the copy, fill, DMA and blitter engines, the co-processor, the bulk flash, and for a load the VIC's own fetch. The log line and the stop name it (`vram store $2000=$05 by copy`) |
 | `obs` / `obs log` | list observers / show log lines |
 | `obs <name> on\|off\|del` | toggle/delete (name may glob: `obs * del`, `obs c* off`) |
 | `ignore <name> [n]` | ignore the next n hits |
@@ -143,7 +180,7 @@ you care about across interrupts.
 - `log [fields]` — append a log line (non-halting). Fields: `a x y sp pc fl` or `$addr[:w]` (`:w` = 16-bit). E.g. `do log $fd $fe $ff a x y`. An `exec` observer prints each `$addr` as the CPU would read it just before the instruction runs, peeked without side effects (I/O registers included: `obs r when exec 08c3 do log a $d012` shows the raster line at the `STA` at `$08C3`). A `load`/`store` observer fires inside the instruction, where no peek is taken: its `$addr` fields print `??` — log the raster line at a store with an `exec` observer on the storing instruction.
 - `mark ["label"]` — drop a trace bookmark on hit (default label = the observer name).
 - `cmd "<monitor command>"` — run any monitor command on each hit.
-- `trace [domains]\|off` — start / stop a scoped trace capture (**bracket model**). Domains: `c64-cpu drive8-cpu iec vic memory drive-mechanism cart-read` (default `c64-cpu memory`); `do trace off` stops. The last two are the armed-only READ-SET lanes — `drive-mechanism` records which physical block the 1541 latched bytes off (the sector whose header the head last passed, header and data bytes apart, with the C64 clock beside the drive clock), `cart-read` which cartridge bank served which reads. Neither runs unless its domain is named.
+- `trace [domains]\|off` — start / stop a scoped trace capture (**bracket model**). Domains: `c64-cpu drive8-cpu iec vic memory drive-mechanism cart-read kawari-coproc` (default `c64-cpu memory`); `do trace off` stops. The last two are the armed-only READ-SET lanes — `drive-mechanism` records which physical block the 1541 latched bytes off (the sector whose header the head last passed, header and data bytes apart, with the C64 clock beside the drive clock), `cart-read` which cartridge bank served which reads. Neither runs unless its domain is named. `kawari-coproc` records every instruction the Kawari co-processor completes (PC, opcode, operands, registers, on the C64 clock).
 
 **Trace-bracket example** — capture only the `$4000..$4100` region, driven by exec events:
 
@@ -160,7 +197,7 @@ obs cap_off when exec $4100 do trace off              # stop at $4100
 | `r` | registers (+ flow + IRQ/NMI vectors) |
 | `r a=$42 x=$10` | set registers (`a/x/y/sp/pc/fl`) |
 | `sidefx [on\|off]` | monitor-read side effects (default `off` = peek) |
-| `device [c64\|drive<unit>\|coproc]` | target the C64, or read-inspect the CPU of the drive at a unit (1541, 1570, 1571 or 1581) or the Kawari co-processor |
+| `device [c64\|drive<unit>\|coproc]` | target the C64, read-inspect the CPU of the drive at a unit (1541, 1570, 1571 or 1581), or debug the Kawari co-processor (see `device coproc` above) |
 
 ### State & trace
 | command | what it does |
@@ -235,8 +272,9 @@ run — cuts the future. A mark survives that cut.
 ### Reverse-debug  (the always-on ring — no pre-arming, inspect-backward)
 | command | what it does |
 |---|---|
-| `rstep [n]` / `reverse [n]` | **undo** the last n instructions: restore CPU+RAM+I/O bytes; report the landed regs + the writes rolled back |
+| `rstep [n]` / `reverse [n]` | **undo** the last n instructions: restore CPU+RAM+I/O bytes; report the landed regs + the writes rolled back. The C64 only: on `device coproc` it refuses |
 | `whowrote <addr> [n]` | last n writer(s) of an address (newest first): PC + cycle + `old → new` — the stack-crash shortcut |
+| `whowrote vram <addr> [n]` | the same for a Kawari VRAM byte: the source (c64 port, copy, fill, dma, blitter, the co-processor and its instruction, flash) and the C64 PC and cycle. A write through a host door (the monitor, the daemon's VRAM door) is not a bus cycle and is not recorded |
 | `triage [pc]` | guided crash-triage: the causal chain (crash → wild `RTS`/`JMP` → stack corruptor). Auto-printed on a JAM, confidence-tagged |
 | `revdepth [seconds]` | report / set the ring depth (1–600 s; rebuilds the rings, discards history) |
 | `diff <idA> <idB>` | typed by-ID diff of two checkpoint anchors (RAM runs + per-chip register changes). Read-only |

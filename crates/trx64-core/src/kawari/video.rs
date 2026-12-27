@@ -307,6 +307,10 @@ pub struct KawariVideo {
     /// The last completed RGB frame, swapped from `dbuf` where the VIC swaps its own.
     #[serde(skip, default = "fb_alloc")]
     pub displayed: Vec<u8>,
+    /// Spec 927 §5.10 — fetches that met the VRAM load watch, `(addr, byte)`: the fetch
+    /// sees `Kawari` shared, so they wait here for `Kawari::cycle` to take them.
+    #[serde(skip)]
+    pub watch_hits: Vec<(u16, u8)>,
 }
 
 impl Default for KawariVideo {
@@ -349,6 +353,7 @@ impl Default for KawariVideo {
             pal_next: pal,
             dbuf: fb_alloc(),
             displayed: fb_alloc(),
+            watch_hits: Vec::new(),
         }
     }
 }
@@ -436,6 +441,19 @@ impl KawariVideo {
         if let Some(p) = a.pixel {
             self.pixel_data[phase] = k.vram[p as usize];
         }
+        if let Some(w) = k.vram_load_watch() {
+            let col = match mode {
+                0 | 1 => Some(((k.hires_color_base as usize) << 11) | vc as usize),
+                2 | 3 => Some((((mb & 1) << 15) | fvc) as usize),
+                _ => None,
+            };
+            let chr = (mode == 0).then_some(char_addr as usize);
+            for a in [col, chr, pix_addr].into_iter().flatten() {
+                if w[a] & super::debug::WATCH_LOAD != 0 {
+                    self.watch_hits.push((a as u16, vram[a]));
+                }
+            }
+        }
         if !self.hires_idle {
             self.hires_vc = (self.hires_vc + 1) & 0x7ff;
         }
@@ -513,6 +531,13 @@ impl KawariVideo {
             let a = ((blk as usize) << 7) | (mc as usize & 0x3f);
             p1 = k.vram[a];
             p2 = k.vram[a | 0x40];
+            if let Some(w) = k.vram_load_watch() {
+                for a in [a, a | 0x40] {
+                    if w[a] & super::debug::WATCH_LOAD != 0 {
+                        self.watch_hits.push((a as u16, k.vram[a]));
+                    }
+                }
+            }
         }
         let keep = !(0xffu32 << shift);
         let pl = &mut self.sprite_plane[i];

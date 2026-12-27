@@ -2339,6 +2339,7 @@ pub fn restore_runtime_checkpoint(
                 None => crate::kawari::carry_flash(&mut k, m.kawari.as_deref()),
             }
             crate::kawari::restore_video(n, &mut m.vic)?;
+            crate::kawari::carry_debug(&mut k, m.kawari.as_deref_mut());
             Some(Box::new(k))
         }
         _ => None,

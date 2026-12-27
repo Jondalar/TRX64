@@ -316,6 +316,19 @@ pub const SPACE_CPU: u8 = 0;
 pub const SPACE_VRAM: u8 = 1;
 pub const SPACE_RAM: u8 = 2;
 
+/// The space of a mark: a VRAM mark carries its writer in the high nibble
+/// (`kawari::VramSource`, 0 = none named).
+#[inline]
+pub fn space_of(mark: u8) -> u8 {
+    mark & 0x0f
+}
+
+/// The writer of a VRAM mark (`kawari::VramSource` code, 0 = none named).
+#[inline]
+pub fn vram_source_of(mark: u8) -> u8 {
+    mark >> 4
+}
+
 impl DeltaRing {
     /// Build a ring sized from `TRX64_REVERSE_SECONDS` (default 10 s), honoring the
     /// shared `TRX64_CPUHISTORY` kill-switch (default-ON).
@@ -967,6 +980,37 @@ impl DeltaRing {
                         return hits;
                     }
                     break;
+                }
+            }
+        }
+        hits
+    }
+
+    /// Spec 927 §5.10 — [`who_wrote_with_callers`](Self::who_wrote_with_callers) for a VRAM
+    /// byte: the newest `limit` instructions in flight when a VRAM write to `addr` landed,
+    /// each with the write and its writer's code ([`vram_source_of`]).
+    pub fn who_wrote_vram(&self, addr: u16, limit: usize) -> Vec<(DeltaEntry, WriteRec, u8)> {
+        let mut hits = Vec::new();
+        let len = self.len();
+        if limit == 0 || len == 0 || self.marks.is_empty() {
+            return hits;
+        }
+        let cap = self.entries.len();
+        let wcap = self.writes.len();
+        for back in 0..len as u64 {
+            let logical = self.entry_head - 1 - back;
+            let e = self.entries[(logical % cap as u64) as usize];
+            if !self.writes_readable(&e) {
+                break;
+            }
+            for wk in (0..e.write_count as u64).rev() {
+                let wslot = ((e.write_start as u64 + wk) % wcap as u64) as usize;
+                let (w, m) = (self.writes[wslot], self.mark_at(wslot));
+                if w.addr == addr && space_of(m) == SPACE_VRAM {
+                    hits.push((e, w, vram_source_of(m)));
+                    if hits.len() >= limit {
+                        return hits;
+                    }
                 }
             }
         }

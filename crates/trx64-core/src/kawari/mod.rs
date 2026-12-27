@@ -49,6 +49,7 @@
 
 mod checkpoint;
 mod coproc;
+pub mod debug;
 mod engines;
 pub mod inspect;
 mod regs;
@@ -60,9 +61,17 @@ pub mod video;
 mod video_tests;
 #[cfg(test)]
 mod tests_b3;
+#[cfg(test)]
+mod tests_debug;
 
-pub use checkpoint::{capture_node, capture_video, carry_flash, restore_flash, restore_node, restore_video};
+pub use checkpoint::{
+    capture_node, capture_video, carry_debug, carry_flash, restore_flash, restore_node, restore_video,
+};
 pub use coproc::{CoprocStatus, CoprocWrapper};
+pub use debug::{
+    CoprocDebug, CoprocGoal, CoprocSet, CoprocStep, CoprocStop, CoprocStore, StepKind, VramSource, WatchHit,
+    WATCH_LOAD, WATCH_STORE,
+};
 pub use spi::{blank_flash, SpiMaster};
 
 use serde::{Deserialize, Serialize};
@@ -324,7 +333,8 @@ pub struct Kawari {
     pub blit: Blitter,
 
     /// Reverse-debug: the writes Kawari made during the instruction in flight, as
-    /// `(space, addr, old, new)` — space 0 C64 RAM (a VRAM→DRAM slot), 1 VRAM. Filled
+    /// `(mark, addr, old, new)` — `SPACE_RAM` a C64 RAM byte (a VRAM→DRAM slot),
+    /// `SPACE_VRAM | source << 4` a VRAM byte and its writer (`debug::VramSource`). Filled
     /// only while `log_writes` (the delta ring is on); drained into the ring at the
     /// instruction's commit (`full_sc::execute_one`).
     #[serde(skip)]
@@ -353,6 +363,45 @@ pub struct Kawari {
     /// `l_busy` on those clocks, bit `i` = clock `TAIL_START + i`, as the engines left it
     /// before the access.
     pub tail_busy: u16,
+
+    // ── Spec 927 §5.10: the co-processor as a debug target (debug.rs) ────────────────
+    /// The C64 cycle `cycle` runs (`Machine::kawari_attach` and each run set it to the
+    /// core's clock; `cycle` counts it on).
+    #[serde(skip)]
+    pub clk: u64,
+    /// The co-processor instruction in flight, as its DECODE edge started it.
+    pub cp_cur: Option<debug::CurInsn>,
+    /// Its instruction history (`chis`) and its stores (`whowrote vram`).
+    #[serde(skip)]
+    pub cp_hist: debug::CoprocHistory,
+    #[serde(skip)]
+    pub cp_stores: debug::CoprocStores,
+    /// What the monitor installed for an advance.
+    #[serde(skip)]
+    pub cp_dbg: Option<Box<debug::CoprocDebug>>,
+    /// Stopped at a boundary, with the clocks it owes (machine state).
+    pub cp_frozen: Option<debug::CoprocFreeze>,
+    /// A monitor register set not yet landed (machine state).
+    pub cp_set: Option<debug::CoprocSet>,
+    /// A stop or a watch hit: the run loop ends at the C64 instruction's end.
+    #[serde(skip)]
+    pub dbg_attention: bool,
+}
+
+/// Spec 927 §5.10 — one VRAM write `whowrote vram` reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VramWriter {
+    /// The C64 instruction in flight when it landed, and its cycle stamp.
+    pub c64_pc: u16,
+    pub cycle: u64,
+    pub addr: u16,
+    pub old_value: u8,
+    pub new_value: u8,
+    /// `None`: the ring did not name the writer (code 0).
+    pub source: Option<VramSource>,
+    /// The co-processor's instruction, for its own stores (when its store ring still
+    /// holds it).
+    pub coproc_pc: Option<u16>,
 }
 
 impl Default for Kawari {
@@ -494,6 +543,14 @@ impl Kawari {
             flash: blank_flash(),
             tail_done: false,
             tail_busy: 0,
+            clk: 0,
+            cp_cur: None,
+            cp_hist: debug::CoprocHistory::default(),
+            cp_stores: debug::CoprocStores::default(),
+            cp_dbg: None,
+            cp_frozen: None,
+            cp_set: None,
+            dbg_attention: false,
         }
     }
 
@@ -578,6 +635,10 @@ impl Kawari {
     pub fn cycle(&mut self, vic: &mut VicII, ram: &mut [u8; 0x10000]) {
         self.b3_tail();
         self.tail_done = false;
+        self.clk = self.clk.wrapping_add(1);
+        if self.cp_dbg.is_some() {
+            self.take_vic_hits(vic);
+        }
         let read_before = self.ram_r || self.ram_r2;
         let wrote = self.ram_aw;
         if self.ram_r || self.ram_r2 || self.ram_aw || self.col_r || self.col_r2 || self.col_aw
@@ -726,12 +787,27 @@ impl Kawari {
         }
     }
 
-    /// A VRAM write by the chip (port, engine, DMA), logged for reverse-step.
+    /// A VRAM write by the chip (port, engine, DMA, co-processor, flash), logged for
+    /// reverse-step with its source (`debug::VramSource`) in the space
+    /// mark, and offered to the VRAM watch.
     #[inline]
-    fn vram_store(&mut self, addr: u16, value: u8) {
+    fn vram_store(&mut self, addr: u16, value: u8, src: u8) {
         let old = self.vram[addr as usize];
         self.vram[addr as usize] = value;
-        self.log(1, addr, old, value);
+        self.log(crate::delta_ring::SPACE_VRAM | src << 4, addr, old, value);
+        if self.cp_dbg.is_some() {
+            self.vram_watch(true, addr, value, src);
+        }
+    }
+
+    /// A VRAM load by another master than the co-processor, offered to the VRAM watch.
+    #[inline]
+    fn vram_load(&mut self, addr: u16, src: u8) -> u8 {
+        let v = self.vram[addr as usize];
+        if self.cp_dbg.is_some() {
+            self.vram_watch(false, addr, v, src);
+        }
+        v
     }
 }
 
@@ -934,9 +1010,10 @@ impl crate::Machine {
     /// restore, the switch): the slot hook, and the delta ring's space records so a
     /// reverse step takes VRAM and DMA bytes back too.
     pub fn kawari_attach(&mut self) {
-        match self.kawari.as_deref() {
+        match self.kawari.as_deref_mut() {
             Some(k) => {
                 self.vic.kawari_dma.hit = false;
+                k.clk = self.c64_core.clk;
                 k.attach(&mut self.vic);
                 self.delta_ring.enable_space_records();
             }
@@ -982,6 +1059,81 @@ impl crate::Machine {
     /// The co-processor as a monitor device shows it, `None` with Kawari off.
     pub fn kawari_coproc_status(&self) -> Option<CoprocStatus> {
         self.kawari.as_deref().map(|k| k.coproc_status())
+    }
+
+    /// Spec 927 §5.10 — install (`Some`) or remove (`None`) the co-processor's debug state
+    /// for an advance; a removed one comes back with what it collected. `Err` with Kawari
+    /// off.
+    pub fn kawari_coproc_debug(&mut self, d: Option<CoprocDebug>) -> Result<Option<CoprocDebug>, String> {
+        let k = self.kawari.as_deref_mut().ok_or("Kawari is off")?;
+        k.clear_debug_attention();
+        Ok(k.coproc_debug_swap(d))
+    }
+
+    /// Replay the clocks a frozen co-processor owes; `true` when it reached the installed
+    /// stop again inside them (the C64 does not move). `false` with Kawari off.
+    pub fn kawari_coproc_catch_up(&mut self) -> bool {
+        self.kawari.as_deref_mut().is_some_and(|k| {
+            k.clk = self.c64_core.clk;
+            k.coproc_catch_up()
+        })
+    }
+
+    /// A monitor register set (see [`CoprocSet`]).
+    pub fn kawari_coproc_set(&mut self, set: CoprocSet) -> Result<(), String> {
+        self.kawari.as_deref_mut().ok_or("Kawari is off")?.coproc_set(set)
+    }
+
+    /// The co-processor's last `n` instructions, oldest first (empty with Kawari off).
+    pub fn kawari_coproc_history(&self, n: usize) -> Vec<crate::CpuHistEntry> {
+        let mut out = Vec::new();
+        if let Some(k) = self.kawari.as_deref() {
+            k.coproc_history(n, &mut out);
+        }
+        out
+    }
+
+    /// The co-processor's instructions completed in the C64 cycles `lo..=hi`, oldest first.
+    pub fn kawari_coproc_history_window(&self, lo: u64, hi: u64) -> Vec<crate::CpuHistEntry> {
+        let mut out = Vec::new();
+        if let Some(k) = self.kawari.as_deref() {
+            k.coproc_history_window(lo, hi, &mut out);
+        }
+        out
+    }
+
+    /// The C64 cycles the co-processor's history ring covers, `None` when it is empty.
+    pub fn kawari_coproc_history_span(&self) -> Option<(u64, u64)> {
+        self.kawari.as_deref().and_then(|k| k.coproc_history_span())
+    }
+
+    /// The writers of a VRAM byte the delta ring still holds, newest first: the C64
+    /// instruction in flight, the bytes, the source, and for the co-processor the
+    /// instruction that stored it.
+    pub fn kawari_who_wrote_vram(&self, addr: u16, limit: usize) -> Vec<VramWriter> {
+        let Some(k) = self.kawari.as_deref() else { return Vec::new() };
+        self.delta_ring
+            .who_wrote_vram(addr, limit)
+            .into_iter()
+            .map(|(e, w, code)| {
+                let source = VramSource::from_code(code);
+                // The store landed inside this C64 instruction: its cycles run from the
+                // entry's stamp to at most a stolen line past it.
+                let coproc_pc = (source == Some(VramSource::Coproc))
+                    .then(|| k.coproc_store_for(w.addr, w.old_value, w.new_value, e.cycle, e.cycle + 128))
+                    .flatten()
+                    .map(|s| s.pc);
+                VramWriter {
+                    c64_pc: e.pc,
+                    cycle: e.cycle,
+                    addr: w.addr,
+                    old_value: w.old_value,
+                    new_value: w.new_value,
+                    source,
+                    coproc_pc,
+                }
+            })
+            .collect()
     }
 
     /// The settings EEPROM's 2 KiB, `None` with Kawari off.

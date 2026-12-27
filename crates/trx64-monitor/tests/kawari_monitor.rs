@@ -10,6 +10,7 @@ use trx64_monitor::addr_spans::{self, Space};
 use trx64_monitor::host::{Device, MonitorHost};
 use trx64_monitor::session::MonitorSession;
 use trx64_monitor::verbs::{classify, coproc_state_name, monitor_help_text, try_exec};
+use trx64_monitor::observers::{ObsSpace, ObserverRegistry};
 use trx64_monitor::MachineEffect;
 
 struct KawariHost {
@@ -199,7 +200,7 @@ fn io_shows_the_kawari_block_and_its_lock_without_side_effects() {
 }
 
 #[test]
-fn the_coproc_device_shows_registers_memory_and_disassembly_read_only() {
+fn the_coproc_device_shows_registers_memory_and_disassembly_and_refuses_c64_verbs() {
     let mut mon = MonitorSession::new();
     let mut host = KawariHost::with_kawari();
     assert!(host.devices().contains(&Device::Coproc));
@@ -213,11 +214,12 @@ fn the_coproc_device_shows_registers_memory_and_disassembly_read_only() {
     let r = run(&mut mon, &mut host, "r").unwrap();
     assert!(r.starts_with("kawari co-processor"), "{r}");
     assert!(r.contains("ctrl reset") && r.contains("start $1000"), "power-on holds it in reset: {r}");
-    assert!(r.contains("ADDR AC XR YR SP NV-BDIZC  state"), "{r}");
+    assert!(r.contains("ADDR AC XR YR SP NV-BDIZC  flow"), "{r}");
+    assert!(r.contains("reset sequence"), "{r}");
     let marked = run_marked(&mut mon, &mut host, "r");
     let (_, spans) = addr_spans::strip(&marked);
     assert!(spans.iter().all(|s| s.space == Space::Vram), "{spans:?}");
-    assert!(run(&mut mon, &mut host, "r a=01").unwrap_err().contains("read-only"));
+    assert!(run(&mut mon, &mut host, "r a=01").unwrap_err().contains("held in reset"), "a set needs it running");
 
     // Its view: VRAM, with CPU_START at $FFFC/$FFFD.
     let m = run(&mut mon, &mut host, "m fffc fffd").unwrap();
@@ -225,9 +227,9 @@ fn the_coproc_device_shows_registers_memory_and_disassembly_read_only() {
     let d = run(&mut mon, &mut host, "d 1000 1002").unwrap();
     assert!(d.contains("LDA #$01"), "{d}");
 
-    // Read-inspect only.
-    assert!(run(&mut mon, &mut host, "wr 1000 00").unwrap_err().contains("read-inspect"));
-    assert!(run(&mut mon, &mut host, "kawari off").unwrap_err().contains("read-inspect"));
+    // What would act on the C64 is refused by name.
+    assert!(run(&mut mon, &mut host, "wr 1000 00").unwrap_err().contains("acts on the C64"));
+    assert!(run(&mut mon, &mut host, "kawari off").unwrap_err().contains("acts on the C64"));
 
     // Kawari gone: the device says so instead of answering for the C64.
     host.machine.set_kawari(false).unwrap();
@@ -353,7 +355,7 @@ fn the_switch_request_answers_only_where_the_verb_would_run() {
     assert_eq!(kawari_switch_request(&mon, &offered, "kawari"), None, "a report is not a switch");
     assert_eq!(kawari_switch_request(&mon, &offered, "kawari sideways"), None);
     assert_eq!(kawari_switch_request(&mon, &offered, "m 1000"), None);
-    // A read-inspect device refuses the verb, so the host must not switch.
+    // The co-processor device refuses the verb, so the host must not switch.
     run(&mut mon, &mut host, "device coproc").unwrap();
     assert_eq!(kawari_switch_request(&mon, &offered, "kawari off"), None);
     run(&mut mon, &mut host, "device c64").unwrap();
@@ -420,5 +422,262 @@ fn the_help_names_screen_vram_and_the_bitmap_layouts() {
     assert!(help.contains("bitmap [vram] <a>"));
     for l in ["640x200", "640x200x4", "320x200x16", "160x200x16"] {
         assert!(help.contains(l), "help names `{l}`");
+    }
+}
+
+// ---- Spec 927 §5.10 — the co-processor as a debug target --------------------------------
+
+/// ```text
+/// 1000 LDA #$05      1007 STA $2000     1010 INX
+/// 1002 LDX #$07      100A JMP $100A     1011 *ASL A   ($1A)
+/// 1004 JSR $1010                        1012 RTS
+/// ```
+/// The C64 waits in `JMP *` at $C000; the co-processor is started at $1000 (CPU_CTRL 0).
+fn coproc_host() -> KawariHost {
+    let mut h = KawariHost::with_kawari();
+    let m = &mut h.machine;
+    m.kawari_write_vram(0x1000, &[0xa9, 0x05, 0xa2, 0x07, 0x20, 0x10, 0x10, 0x8d, 0x00, 0x20, 0x4c, 0x0a, 0x10]).unwrap();
+    m.kawari_write_vram(0x1010, &[0xe8, 0x1a, 0x60]).unwrap();
+    m.poke(0xc000, &[0x4c, 0x00, 0xc0]);
+    m.c64_core.reg_pc = 0xc000;
+    m.cpu6510.reg_pc = 0xc000;
+    m.kawari_write_overlay(0x20, 0x00).unwrap();
+    m.kawari_write_overlay(0x21, 0x10).unwrap();
+    m.kawari_write_overlay(0x22, 0x00).unwrap();
+    h
+}
+
+/// Run the machine until the co-processor reaches `goal` (what a host's `z`/`until` does).
+fn coproc_run(m: &mut Machine, goal: trx64_core::kawari::CoprocGoal) {
+    use trx64_core::kawari::CoprocDebug;
+    m.kawari_coproc_debug(Some(CoprocDebug::with_goal(Some(goal)))).unwrap();
+    if !m.kawari_coproc_catch_up() {
+        let stop = m.run_for_full_capped_dbg(1_000_000, 1_000_000, None, None, None, &mut trx64_core::NullSink, |_, _, _, _, _, _, _| {});
+        assert_eq!(stop, trx64_core::RunStop::Coproc);
+    }
+    m.kawari_coproc_debug(None).unwrap();
+}
+
+#[test]
+fn r_sets_the_coproc_registers_at_its_instruction_boundary() {
+    use trx64_core::kawari::CoprocGoal;
+    let mut mon = MonitorSession::new();
+    let mut host = coproc_host();
+    run(&mut mon, &mut host, "device coproc").unwrap();
+    // The reset sequence is one step; then it stands at $1000.
+    coproc_run(&mut host.machine, CoprocGoal::Steps(1));
+    let c = host.machine.kawari_coproc_status().unwrap();
+    assert!(c.at_boundary && c.insn_pc == 0x1000, "{c:?}");
+    let out = run(&mut mon, &mut host, "r pc=1007 a=42").unwrap();
+    assert!(out.contains("between instructions"), "{out}");
+    let c = host.machine.kawari_coproc_status().unwrap();
+    assert_eq!((c.insn_pc, c.next[0]), (0x1007, 0x42), "the next instruction sees them");
+    let r = run(&mut mon, &mut host, "r").unwrap();
+    assert!(r.contains(".;1007 42 "), "{r}");
+    // STA $2000 runs with A = $42.
+    coproc_run(&mut host.machine, CoprocGoal::Steps(1));
+    assert_eq!(host.machine.kawari_read_vram(0x2000), Some(0x42));
+    assert!(run(&mut mon, &mut host, "r q=1").unwrap_err().contains("unknown register"));
+
+    // HOLD refuses by name.
+    host.machine.kawari_write_overlay(0x22, 0x08).unwrap();
+    assert!(run(&mut mon, &mut host, "r a=01").unwrap_err().contains("held (CPU_CTRL bit 3)"));
+}
+
+#[test]
+fn d_and_df_decode_as_the_coproc_core_executes() {
+    let mut mon = MonitorSession::new();
+    let mut host = coproc_host();
+    run(&mut mon, &mut host, "device coproc").unwrap();
+    // $1A is an accumulator shift in Arlet's core (a NOP on the NMOS 6510).
+    let d = run(&mut mon, &mut host, "d 1010 1012").unwrap();
+    assert!(d.contains("$1011  1a        *ASL"), "{d}");
+    // $0C matches no decode item there: a one-byte NOP (a three-byte NOP abs on the NMOS
+    // 6510). The listing and the walk take the core's length.
+    host.machine.kawari_write_vram(0x3000, &[0x0c, 0xe8, 0x60]).unwrap();
+    let d = run(&mut mon, &mut host, "d 3000 3002").unwrap();
+    assert!(d.contains("$3000  0c        NOP") && d.contains("$3001  e8        INX"), "{d}");
+    let df = run(&mut mon, &mut host, "df 3000 5").unwrap();
+    assert!(df.contains("$3001  e8        INX") && df.contains("rts, call stack empty"), "{df}");
+    let df = run(&mut mon, &mut host, "df 1000 20").unwrap();
+    assert!(df.contains("\n  $1011  1a        *ASL"), "the JSR's body, indented: {df}");
+    // The C64's view of the same bytes decodes as the 6510.
+    run(&mut mon, &mut host, "device c64").unwrap();
+    assert!(!run(&mut mon, &mut host, "d vram 1011 1011").unwrap().contains("ASL"));
+}
+
+/// Every documented NMOS opcode means the same to the co-processor's core, so the
+/// assembler's output runs as written there.
+#[test]
+fn the_coproc_decode_agrees_with_the_6502_on_every_documented_opcode() {
+    use trx64_core::kawari_cpu::op_info;
+    use trx64_core::tables::MICROCODE_TABLE;
+    for op in 0..=255u8 {
+        let Some(e) = MICROCODE_TABLE[op as usize] else { continue };
+        let i = op_info(op);
+        assert_eq!(
+            (i.mnemonic.to_string(), i.mode, i.len as usize),
+            (e.op.to_uppercase(), e.mode, trx64_static::disasm6502::instr_len(op)),
+            "opcode ${op:02x}"
+        );
+    }
+}
+
+#[test]
+fn a_and_asm_assemble_into_the_coproc_space() {
+    let mut mon = MonitorSession::new();
+    let mut host = coproc_host();
+    run(&mut mon, &mut host, "device coproc").unwrap();
+    let ram = host.machine.ram[0x3000];
+    let out = run(&mut mon, &mut host, "a 3000 lda #$01").unwrap();
+    assert!(out.contains("LDA #$01"), "{out}");
+    assert_eq!(
+        [host.machine.kawari_read_vram(0x3000), host.machine.kawari_read_vram(0x3001)],
+        [Some(0xa9), Some(0x01)]
+    );
+    assert_eq!(host.machine.ram[0x3000], ram, "C64 RAM untouched");
+    // The assemble mode goes on in VRAM.
+    run(&mut mon, &mut host, "inx").unwrap();
+    assert_eq!(host.machine.kawari_read_vram(0x3002), Some(0xe8));
+    run(&mut mon, &mut host, "").unwrap();
+    let out = run(&mut mon, &mut host, "asm 3100\nldx #$02\nloop: dex\nbne loop\nrts\nend").unwrap();
+    assert!(out.contains("$3100-$3105"), "{out}");
+    let got: Vec<u8> = (0x3100..0x3106).map(|a| host.machine.kawari_read_vram(a).unwrap()).collect();
+    assert_eq!(got, vec![0xa2, 0x02, 0xca, 0xd0, 0xfd, 0x60]);
+}
+
+#[test]
+fn bk_and_obs_on_the_coproc_arm_its_tables_not_the_c64s() {
+    use trx64_core::kawari::{WATCH_LOAD, WATCH_STORE};
+    let mut mon = MonitorSession::new();
+    let mut host = coproc_host();
+    assert!(mon.coproc_debug_tables().is_none(), "nothing armed: nothing installed");
+    run(&mut mon, &mut host, "device coproc").unwrap();
+    let out = run(&mut mon, &mut host, "bk 1007").unwrap();
+    assert!(out.starts_with("co-processor bk #1 set at $1007"), "{out}");
+    assert!(mon.breakpoints.entries.is_empty(), "the C64's breakpoints are untouched");
+    run(&mut mon, &mut host, "obs st when store 2000 if a==$05 do log").unwrap();
+    run(&mut mon, &mut host, "obs ex when exec 1010..1012 do mark").unwrap();
+    let d = mon.coproc_debug_tables().expect("armed");
+    let exec = d.exec.as_ref().unwrap();
+    assert!(exec[0x1007] && exec[0x1010] && exec[0x1012] && !exec[0x1000]);
+    assert_eq!(d.bus.as_ref().unwrap()[0x2000], WATCH_STORE);
+    assert!(d.vram.is_none());
+    assert!(mon.observers.list().is_empty(), "no C64 observer");
+    assert_eq!(mon.coproc_observers.list().len(), 3, "bp#1 + 2 observers");
+
+    // A VRAM watch from every source, from any device.
+    run(&mut mon, &mut host, "device c64").unwrap();
+    let out = run(&mut mon, &mut host, "obs v when load vram 4000..4001 do break").unwrap();
+    assert_eq!(out, "obs v: load vram $4000..$4001 do break");
+    assert!(run(&mut mon, &mut host, "obs bad when exec vram 1000 do break").unwrap_err().contains("device coproc"));
+    let d = mon.coproc_debug_tables().unwrap();
+    assert_eq!(d.vram.as_ref().unwrap()[0x4001], WATCH_LOAD);
+    assert_eq!(mon.registry(ObsSpace::Vram).list().len(), 1);
+    let list = run(&mut mon, &mut host, "obs").unwrap();
+    assert!(list.contains("st  coproc store $2000 if a==$05 do log") && list.contains("v  load vram $4000..$4001"), "{list}");
+    assert_eq!(run(&mut mon, &mut host, "bk").unwrap(), "no breakpoints (set: bk <addr>)");
+
+    // Off, delete.
+    run(&mut mon, &mut host, "obs v off").unwrap();
+    assert!(mon.coproc_debug_tables().unwrap().vram.is_none());
+    run(&mut mon, &mut host, "obs * del").unwrap();
+    run(&mut mon, &mut host, "device coproc").unwrap();
+    assert!(run(&mut mon, &mut host, "del 1").unwrap().contains("deleted #1"));
+    assert!(mon.coproc_debug_tables().is_none());
+
+    // Without Kawari a VRAM watch refuses.
+    host.machine.set_kawari(false).unwrap();
+    run(&mut mon, &mut host, "device c64").unwrap();
+    assert!(run(&mut mon, &mut host, "obs v when store vram 0 do break").unwrap_err().contains("kawari on"));
+}
+
+#[test]
+fn a_vram_watch_log_and_halt_name_the_source() {
+    use trx64_monitor::observers::{ObsAction, ObsSpec, ObsTrigger};
+    let mut reg = ObserverRegistry::with_prefix("vram ");
+    for (name, action) in [("l", ObsAction::Log), ("b", ObsAction::Break)] {
+        reg.add(ObsSpec {
+            space: ObsSpace::Vram,
+            name: name.into(),
+            trigger: ObsTrigger::Store,
+            lo: 0x2000,
+            hi: 0x2000,
+            cond_src: None,
+            action,
+            log_exprs: None,
+            cmd_src: None,
+            mark_label: None,
+            trace_scope: None,
+        })
+        .unwrap();
+    }
+    let cx = trx64_core::AccessCtx { pc: 0xc000, clk: 7, a: 1, x: 2, y: 3, sp: 0xff, p: 0x20 };
+    reg.on_access_from(trx64_core::BusKind::Write, 0x2000, 0x05, cx, "copy");
+    assert!(reg.logs[0].starts_with("obs l: vram store $2000=$05 by copy"), "{:?}", reg.logs);
+    assert!(reg.halt_requested);
+    assert_eq!(reg.last_halt.as_ref().unwrap().message, "vram store $2000=$05 by copy");
+}
+
+#[test]
+fn flow_focus_and_bt_follow_the_coproc() {
+    use trx64_core::kawari::{CoprocGoal, CoprocStep, StepKind};
+    use trx64_monitor::coproc::apply_steps;
+    let mut mon = MonitorSession::new();
+    let mut host = coproc_host();
+    run(&mut mon, &mut host, "device coproc").unwrap();
+    let step = |kind, pc, opcode, pc_after| CoprocStep { kind, pc, opcode, b1: 0, b2: 0, pc_after, a: 0, x: 0, y: 0, s: 0xfd, p: 0x24, clk: 9 };
+    apply_steps(&mut mon.coproc_flow, &[step(StepKind::Irq, 0x1000, 0, 0x4000)]);
+    let f = run(&mut mon, &mut host, "flow").unwrap();
+    assert!(f.contains("current=irq") && f.contains("enter=$4000 -> ret=$1000"), "{f}");
+    assert!(run(&mut mon, &mut host, "focus").unwrap().contains("current flow: irq"));
+    assert_eq!(run(&mut mon, &mut host, "focus main").unwrap(), "focus = main");
+    assert_eq!(mon.flow.focus, "auto", "the C64's focus is untouched");
+    apply_steps(&mut mon.coproc_flow, &[step(StepKind::Op, 0x4000, 0x40, 0x1000)]);
+    assert!(run(&mut mon, &mut host, "flow").unwrap().contains("current=main"));
+    run(&mut mon, &mut host, "device c64").unwrap();
+    assert!(run(&mut mon, &mut host, "flow").unwrap().starts_with("flow: current=main"));
+
+    // bt reads its stack page in VRAM: in the JSR at $1004, the return address $1006.
+    run(&mut mon, &mut host, "device coproc").unwrap();
+    coproc_run(&mut host.machine, CoprocGoal::Steps(1)); // reset sequence
+    coproc_run(&mut host.machine, CoprocGoal::Until(0x1010));
+    let bt = run(&mut mon, &mut host, "bt").unwrap();
+    assert!(bt.contains("-> $1007"), "{bt}");
+}
+
+#[test]
+fn whowrote_vram_names_the_source_and_the_coproc_instruction() {
+    use trx64_core::kawari::CoprocGoal;
+    let mut mon = MonitorSession::new();
+    let mut host = coproc_host();
+    host.machine.delta_ring.set_enabled(true);
+    coproc_run(&mut host.machine, CoprocGoal::Until(0x100a));
+    let w = run(&mut mon, &mut host, "whowrote vram 2000").unwrap();
+    assert!(w.contains("the co-processor at $1007") && w.contains("($00 -> $05)"), "{w}");
+    assert!(w.contains("during C64 $c000"), "{w}");
+    run(&mut mon, &mut host, "device coproc").unwrap();
+    assert_eq!(run(&mut mon, &mut host, "whowrote 2000").unwrap(), w, "its space is VRAM");
+    run(&mut mon, &mut host, "device c64").unwrap();
+    // The C64 through its port: unlock, port 1 at $2100, write $07.
+    let mut prog: Vec<u8> = Vec::new();
+    for (val, reg) in [(b'V', 0x3f), (b'I', 0x3f), (b'C', 0x3f), (b'2', 0x3f), (0x00, 0x39), (0x21, 0x3a), (0x07, 0x3b)] {
+        prog.extend_from_slice(&[0xa9, val, 0x8d, reg, 0xd0]);
+    }
+    prog.extend_from_slice(&[0x4c, 0x23, 0xc1]);
+    host.machine.poke(0xc100, &prog);
+    host.machine.c64_core.reg_pc = 0xc100;
+    host.machine.run_for_full_capped(2_000, 1_000, &mut trx64_core::NullSink, |_, _, _, _, _, _, _| {});
+    let w = run(&mut mon, &mut host, "whowrote vram 2100").unwrap();
+    assert!(w.contains("the c64 port during C64 $c120") && w.contains("($00 -> $07)"), "{w}");
+    assert!(run(&mut mon, &mut host, "whowrote vram 2200").unwrap().contains("no writer"));
+}
+
+#[test]
+fn the_help_names_the_coproc_debug_verbs() {
+    let help = monitor_help_text();
+    assert!(!help.contains("no stepping or breakpoints"), "the device line is current");
+    for want in ["whowrote [vram] <addr>", "when exec|load|store [vram]", "kawari-coproc"] {
+        assert!(help.contains(want), "help lacks `{want}`");
     }
 }

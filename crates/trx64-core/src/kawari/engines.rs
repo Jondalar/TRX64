@@ -113,6 +113,10 @@ impl Kawari {
             vic.kawari_dma.hit = false;
             let (data, abs, is_ram) = (vic.kawari_dma.data, vic.kawari_dma.abs, vic.kawari_dma.ram);
             if self.copy_dir {
+                // The byte came off VRAM at `copy_src` in the VIC's slot (`kawari_dma_slot`).
+                if self.cp_dbg.is_some() {
+                    self.vram_watch(false, self.copy_src, data, super::debug::VramSource::Dma as u8);
+                }
                 if is_ram {
                     let old = ram[abs as usize];
                     ram[abs as usize] = data;
@@ -122,7 +126,7 @@ impl Kawari {
                 self.copy_src = self.copy_src.wrapping_add(1);
             } else {
                 let dst = self.copy_dst;
-                self.vram_store(dst, data);
+                self.vram_store(dst, data, super::debug::VramSource::Dma as u8);
                 self.copy_dst = self.copy_dst.wrapping_add(1);
             }
             self.dma_addr = self.dma_addr.wrapping_add(1);
@@ -142,14 +146,14 @@ impl Kawari {
             if self.copy_state == 2 {
                 // The byte the read in state 0 addressed; no write lands on `src`
                 // between, so the source byte is read here.
-                let data = self.vram[self.copy_src as usize];
+                let data = self.vram_load(self.copy_src, super::debug::VramSource::Copy as u8);
                 if self.flag_regs_overlay {
                     // Into the overlay (since 1.16): `write_ram(1, dst[7:0], .., 1, 0)` —
                     // as a CPU write, never persisted [927 §6.1.6].
                     self.overlay_write(self.copy_dst as u8, data, true, false);
                 } else {
                     let dst = self.copy_dst;
-                    self.vram_store(dst, data);
+                    self.vram_store(dst, data, super::debug::VramSource::Copy as u8);
                 }
                 self.copy_num -= 1;
                 if self.copy_dir {
@@ -169,7 +173,7 @@ impl Kawari {
         if self.fill_num > 0 {
             let dst = self.fill_dst;
             let val = self.fill_val;
-            self.vram_store(dst, val);
+            self.vram_store(dst, val, super::debug::VramSource::Fill as u8);
             self.fill_dst = self.fill_dst.wrapping_add(1);
             self.fill_num -= 1;
         } else if !self.fill_done {
@@ -189,6 +193,8 @@ impl Kawari {
     /// 10 bits, the `avail` counters 3 bits.
     fn blit_clock(&mut self, vic: &mut VicII) {
         let ppb = self.ppb();
+        // A source or destination read, for the VRAM watch once `b` is done with.
+        let mut read: Option<(u16, u8)> = None;
         let b = &mut self.blit;
         let align_of = |x: u8| if ppb == 2 { x & 1 } else { x & 3 };
         match b.state {
@@ -211,13 +217,17 @@ impl Kawari {
             3 => {
                 if b.dst_avail == 0 {
                     b.dst_avail = ppb;
-                    b.d = self.vram[b.dst_cur.wrapping_add(b.dst_pos) as usize];
+                    let a = b.dst_cur.wrapping_add(b.dst_pos);
+                    b.d = self.vram[a as usize];
+                    read = Some((a, b.d));
                 }
             }
             5 => {
                 if b.src_avail == 0 {
                     b.src_avail = ppb;
-                    b.s = self.vram[b.src_cur.wrapping_add(b.src_pos) as usize];
+                    let a = b.src_cur.wrapping_add(b.src_pos);
+                    b.s = self.vram[a as usize];
+                    read = Some((a, b.s));
                     b.src_pos = (b.src_pos + 1) & 0x1ff;
                 }
                 if b.dst_align != 0 {
@@ -296,7 +306,7 @@ impl Kawari {
                     if finished {
                         b.done = true;
                     }
-                    self.vram_store(a, o);
+                    self.vram_store(a, o, super::debug::VramSource::Blitter as u8);
                     if finished {
                         // The done mark is `$D03D` = 0 (port_hi_2), not the indexes.
                         self.port_hi[1] = 0;
@@ -305,6 +315,11 @@ impl Kawari {
                 }
             }
             _ => {}
+        }
+        if let Some((a, v)) = read {
+            if self.cp_dbg.is_some() {
+                self.vram_watch(false, a, v, super::debug::VramSource::Blitter as u8);
+            }
         }
         self.blit.state = (self.blit.state + 1) & 7;
     }

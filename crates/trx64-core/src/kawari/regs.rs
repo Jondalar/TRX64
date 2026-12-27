@@ -147,7 +147,7 @@ impl Kawari {
     fn read_ram(&mut self, p: usize) -> u8 {
         if !self.flag_regs_overlay {
             self.ram_r = true;
-            return self.vram[self.port_addr(p) as usize];
+            return self.vram_load(self.port_addr(p), super::debug::VramSource::Port as u8);
         }
         let idx = self.port_lo[p];
         match idx {
@@ -239,7 +239,8 @@ impl Kawari {
             self.overlay_write(idx, v, cpu, persist);
         } else {
             let a = self.port_addr(p);
-            self.vram_store(a, v);
+            // A door's store (`cpu` false) is no bus cycle: source 0, no watch.
+            self.vram_store(a, v, if cpu { super::debug::VramSource::Port as u8 } else { 0 });
             // `video_ram_aw <= 1` has no from_cpu term in the RTL; a door's store is not
             // a bus cycle and moves no pointer.
             if cpu {

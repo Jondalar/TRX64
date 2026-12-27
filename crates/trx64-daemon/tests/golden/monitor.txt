@@ -41,10 +41,11 @@ monitor (VICE-superset):
     bk               list breakpoints (#num $addr)
     bk <a> | bk -<a> set / remove breakpoint (by addr)
     del <n..> | del  delete by #num / delete all
-    obs <name> when exec|load|store <a[..b]> [if <cond>] do <action> [fields]
+    obs <name> when exec|load|store [vram] <a[..b]> [if <cond>] do <action> [fields]
+      vram: Kawari's video RAM from every source (c64 port, copy, fill, dma, blitter, coproc, flash; a load also the vic fetch) — the log and the stop name it
       actions: break | log [fields] | mark ["label"] | cmd "<cmd>" | trace [domains]|off
       log fields: a/x/y/sp/pc/fl or $addr[:w]  e.g. `do log $fd $fe $ff a x y`
-      trace domains: c64-cpu|drive8-cpu|iec|vic|memory (default c64-cpu+memory)
+      trace domains: c64-cpu|drive8-cpu|iec|vic|memory|kawari-coproc (default c64-cpu+memory)
         bracket: `obs c when exec $4000 do trace` … `obs c2 when exec $4100 do trace off`
     obs | obs log    list observers / show log lines
     obs <name> on|off|del   (name may glob: `obs * del` = all, `obs c* off`)
@@ -54,7 +55,14 @@ monitor (VICE-superset):
     r                registers (+ flow + IRQ/NMI vectors)
     r a=$42 x=$10    set registers (a/x/y/sp/pc/fl)
     sidefx [on|off]  monitor read side effects (default off = peek)
-    device [c64|drive<unit>|coproc]  target the C64, the drive CPU at a unit, 1541, 1570, 1571 or 1581 (drive8 … drive11), or the Kawari co-processor with Kawari on (coproc: its 6502 over the video RAM) — all but c64 are read-inspect r/m/d, no stepping or breakpoints
+    device [c64|drive<unit>|coproc]  target the C64, the drive CPU at a unit, 1541, 1570, 1571 or 1581 (drive8 … drive11, read-inspect r/m/d), or the Kawari co-processor with Kawari on (coproc: its 6502 over the video RAM, a debug target — see CO-PROCESSOR)
+  CO-PROCESSOR (`device coproc`, Kawari on: these verbs act on Kawari's 6502, every other verb is refused there)
+    r [a=.. pc=..]   its registers and where it stands; a set lands at its next instruction boundary
+    z|n|ret|until <a>  the machine runs (the C64 and all clocked with it) until the co-processor reaches its next instruction, steps over a JSR, returns, or reaches a; sd [n] steps and lists
+    bk|del|obs       on its PC and bus (cond: its a/x/y/sp/fl); g runs on to the next stop
+    d|df|a|asm|asm-file  decode as its core executes (undocumented opcodes included); assemble into VRAM
+    flow|focus|sf|nf|bt|chis  its IRQ/NMI/BRK frames, its stack page in VRAM, its instruction history
+      refused: a co-processor in reset or held (CPU_CTRL) does not run; rstep undoes the C64 only
   STATE / TRACE
     dump|snapshot <p>  write a .c64re snapshot; undump|loadsnapshot <p>  restore it
     savecrt ["<p>"]  write live flash state to the mounted .crt (or to <p> as a copy)
@@ -72,6 +80,7 @@ monitor (VICE-superset):
   REVERSE-DEBUG (always-on full-delta ring — no pre-arming; inspect-backward only)
     rstep [n] | reverse [n]   UNDO the last n instructions (default 1): restore CPU+RAM+IO bytes to before them; reports the landed regs + writes rolled back
     whowrote <addr> [n]       last n writer(s) of <addr> from the ring (newest first): PC + cycle + old->new + caller chain (top return frames -> identifies the CALLER of a shared store). Emits `ring_exhausted: true` + a depth hint on a miss past a wrapped ring.
+    whowrote [vram] <addr> [n]  the VRAM writer(s): the source (c64 port, copy, fill, dma, blitter, coproc and its instruction, flash) and the C64 PC and cycle; plain `whowrote <addr>` on `device coproc`
     triage [pc]               guided crash-triage: causal chain (crash -> wild RTS/JMP transfer -> stack corruptor) from the rings; auto-printed on a JAM. Confidence-tagged. Surfaces a PINNED `loop entry: $SRC -> $DST` for a tight-loop/halt; `ring_exhausted` when the transfer is older than the ring.
     traprules <path> | traprules [clear]   load/list/clear project on-trap dump rules (JSON {pc,label,dump:[[name,addr,len]],decode}); auto-emits `label: name=$XX (decode)` on reaching that PC (JAM / breakpoint)
     revdepth [seconds]        report / set the always-on reverse-ring depth: rebuilds the delta+cpuhistory rings (DISCARDS history; future capture only; 1..=600s). TRX64_REVERSE_SECONDS = boot default
@@ -579,7 +588,7 @@ $fd04  bd 0f fd  LDA $fd0f,x
    machine: c64 port $2f/$37 exrom 1 game 1 bank -
 
 $ device
-device: c64   (c64 | drive8 — anything but c64 is read-inspect r/m/d)
+device: c64   (c64 | drive8 — the drives are read-inspect r/m/d)
    machine: c64 port $2f/$37 exrom 1 game 1 bank -
 
 $ device drive8
