@@ -33,6 +33,14 @@ pub fn user_rom_dir() -> Option<PathBuf> {
     trx64_home().map(|h| h.join("roms"))
 }
 
+/// `~/.trx64/kawari` — where the Kawari VIC-II's two images live when no file is bound to
+/// them: `eeprom.bin` (the 2 KiB settings EEPROM) and `flash.bin` (the 2 MiB bitstream
+/// flash), next to the ROMs (spec 927, owner decision 2026-12-27). The home is resolved as
+/// for the ROMs ([`trx64_home`]).
+pub fn user_kawari_dir() -> Option<PathBuf> {
+    trx64_home().map(|h| h.join("kawari"))
+}
+
 /// The file whose presence means "this directory is a ROM set".
 pub const KERNAL_FILE: &str = "kernal-901227-03.bin";
 

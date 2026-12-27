@@ -279,3 +279,85 @@ fn the_help_names_the_new_verb_lens_and_device_and_the_verb_answers() {
     let mut host = KawariHost::new();
     assert!(run(&mut mon, &mut host, "kawari").is_ok());
 }
+
+/// Spec 927 C3 — a host with its own switch (images, a journal, a stream format) takes the
+/// `kawari` verb through it: the verb asks the host, prints "already" when the host says
+/// nothing changed, and passes the host's refusal on by name.
+#[test]
+fn a_host_with_its_own_switch_takes_the_verb_through_it() {
+    struct OwnSwitch {
+        machine: Machine,
+        calls: Vec<bool>,
+        refuse: Option<String>,
+    }
+    impl MonitorHost for OwnSwitch {
+        fn machine(&mut self) -> &mut Machine {
+            &mut self.machine
+        }
+        fn switch_kawari(&mut self, on: bool) -> Result<bool, String> {
+            self.calls.push(on);
+            if let Some(e) = self.refuse.clone() {
+                return Err(e);
+            }
+            if self.machine.kawari_enabled() == on {
+                return Ok(false);
+            }
+            // The host's own path: here, its own advance stands in as line 0.
+            self.machine.vic.raster_line = 0;
+            self.machine.set_kawari(on)?;
+            Ok(true)
+        }
+    }
+    let mut mon = MonitorSession::new();
+    let mut host = OwnSwitch { machine: Machine::new(), calls: Vec::new(), refuse: None };
+    host.machine.vic.raster_line = 77;
+    let on = try_exec(&mut mon, &mut host, "kawari on").unwrap().map(|s| addr_spans::plain(&s)).unwrap();
+    assert!(on.starts_with("kawari: on at line 0"), "{on}");
+    assert_eq!(host.calls, vec![true], "the verb asked the host once, and did not run the default");
+    let again = try_exec(&mut mon, &mut host, "kawari on").unwrap().unwrap();
+    assert_eq!(again, "kawari: already on");
+    host.refuse = Some("stopped at $c000 before the raster wrapped".into());
+    let e = try_exec(&mut mon, &mut host, "kawari off").unwrap().unwrap_err();
+    assert_eq!(e, "kawari: stopped at $c000 before the raster wrapped");
+    assert!(host.machine.kawari_enabled(), "a refused switch changes nothing");
+}
+
+/// Spec 927 C3 — the file verbs' optional `vram` lens, as the host's parser sees it.
+#[test]
+fn the_file_verbs_take_an_optional_vram_lens() {
+    use trx64_monitor::verbs::file_verb_lens;
+    assert_eq!(file_verb_lens("bload vram \"x.bin\" 1000"), (true, "bload \"x.bin\" 1000".to_string()));
+    assert_eq!(file_verb_lens("bsave VRAM out.bin 0000 00ff"), (true, "bsave out.bin 0000 00ff".to_string()));
+    assert_eq!(file_verb_lens("load vram \"pic.prg\""), (true, "load \"pic.prg\"".to_string()));
+    assert_eq!(file_verb_lens("save vram"), (true, "save".to_string()));
+    assert_eq!(file_verb_lens("bload \"vram\" 1000"), (false, "bload \"vram\" 1000".to_string()), "a quoted name is a file");
+    assert_eq!(file_verb_lens("bload x.bin 1000"), (false, "bload x.bin 1000".to_string()));
+    assert_eq!(file_verb_lens("bload"), (false, "bload".to_string()));
+    let help = monitor_help_text();
+    for verb in ["load [vram]", "save [vram]", "bload [vram]", "bsave [vram]"] {
+        assert!(help.contains(verb), "help names `{verb}`");
+    }
+}
+
+/// Spec 927 C3 — the question a host asks before `try_exec` when its switch cannot run
+/// inside the host borrow: it answers exactly where `try_exec` would reach the verb.
+#[test]
+fn the_switch_request_answers_only_where_the_verb_would_run() {
+    use trx64_monitor::host::default_devices;
+    use trx64_monitor::verbs::kawari_switch_request;
+    let mut mon = MonitorSession::new();
+    let mut host = KawariHost::with_kawari();
+    let offered = default_devices(&host.machine);
+    assert_eq!(kawari_switch_request(&mon, &offered, "kawari on"), Some(true));
+    assert_eq!(kawari_switch_request(&mon, &offered, "  KAWARI Off "), Some(false));
+    assert_eq!(kawari_switch_request(&mon, &offered, "kawari"), None, "a report is not a switch");
+    assert_eq!(kawari_switch_request(&mon, &offered, "kawari sideways"), None);
+    assert_eq!(kawari_switch_request(&mon, &offered, "m 1000"), None);
+    // A read-inspect device refuses the verb, so the host must not switch.
+    run(&mut mon, &mut host, "device coproc").unwrap();
+    assert_eq!(kawari_switch_request(&mon, &offered, "kawari off"), None);
+    run(&mut mon, &mut host, "device c64").unwrap();
+    // In assemble mode the line is source.
+    run(&mut mon, &mut host, "a c000").unwrap();
+    assert_eq!(kawari_switch_request(&mon, &offered, "kawari off"), None);
+}

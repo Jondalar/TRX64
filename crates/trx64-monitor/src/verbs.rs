@@ -339,6 +339,28 @@ pub fn need_vram(m: &Machine, verb: &str, lens: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Spec 927 C3 — the file verbs' optional lens: `load | save | bload | bsave [vram] "<f>" …`,
+/// as `f`/`t`/`c`/`h` take one first. Returns whether the line names the `vram` lens, and
+/// the line with that word taken out (`bload vram "x" 1000` → `bload "x" 1000`), which the
+/// host's file parser then reads as before. A file that is really called `vram` is quoted
+/// (`bload "vram" 1000`): a quoted name is never a lens.
+pub fn file_verb_lens(cmd: &str) -> (bool, String) {
+    let cmd = cmd.trim();
+    let Some((verb, rest)) = cmd.split_once(char::is_whitespace) else {
+        return (false, cmd.to_string());
+    };
+    let rest = rest.trim_start();
+    let (first, after) = match rest.split_once(char::is_whitespace) {
+        Some((f, a)) => (f, a.trim_start()),
+        None => (rest, ""),
+    };
+    if first.eq_ignore_ascii_case("vram") {
+        let line = if after.is_empty() { verb.to_string() } else { format!("{verb} {after}") };
+        return (true, line);
+    }
+    (false, cmd.to_string())
+}
+
 /// Spec 927 — a byte as the Kawari co-processor reads it: its whole 16-bit space is VRAM,
 /// except that a read of `$FFFC/$FFFD` answers CPU_START (`coproc.rs`, `a >> 1 == 0x7ffe`).
 /// `start` is the co-processor's start register.
@@ -599,10 +621,11 @@ pub fn monitor_help_text() -> String {
         "  FILE (rooted at the project dir; relative paths off the session cwd)",
         "    pwd | cd [dir] | ls [dir]   FS shell (cd with no arg = project dir)",
         "    mkdir <dir> | rmdir <dir>   make / remove a directory",
-        "    load \"<f>\" [addr]   load a PRG into RAM (2-byte header, or override addr)",
-        "    save \"<f>\" <a1> <a2>  save a1..a2 as a PRG (2-byte load addr = a1)",
-        "    bload \"<f>\" <addr>   raw binary load (no header)",
-        "    bsave \"<f>\" <a1> <a2>  raw binary save (no header)",
+        "    load [vram] \"<f>\" [addr]   load a PRG into RAM (2-byte header, or override addr); vram = into the Kawari's video RAM",
+        "    save [vram] \"<f>\" <a1> <a2>  save a1..a2 as a PRG (2-byte load addr = a1); vram = from the Kawari's video RAM",
+        "    bload [vram] \"<f>\" <addr>   raw binary load (no header); vram wraps at $ffff",
+        "    bsave [vram] \"<f>\" <a1> <a2>  raw binary save (no header), e.g. `bsave vram \"hires.bin\" 0000 7fff`",
+        "    (a file named vram is quoted: `bload \"vram\" 1000`; a save never writes a medium the daemon was handed under --scratch)",
     ]
     .join("\n")
 }
@@ -1134,36 +1157,74 @@ pub fn try_exec(
             None => return Some(Err(format!("device: usage: device {names}"))),
         }
     }
-    // Spec 754 §3.3i, generalised by Spec 864 — every device but the C64 is read-inspect:
-    // allow r/m/d (+ help/?), block anything that would act on the C64 instead. Keyed on
-    // the DEVICE rather than on the literal "drive8", so a host device is gated too
-    // instead of falling through as if it were the C64.
     let offered = host.devices();
-    if Device::drive_unit(&device).is_some() && Device::from_name(&device, &offered).is_none() {
-        // The drive selected earlier was switched off or moved: say so, rather than
-        // letting r/m/d answer for the C64 under a drive's name.
-        return Some(Err(format!(
-            "device {device}: no powered drive answers to that unit now. `device` lists what is there."
-        )));
+    if let Err(e) = device_gate(&device, &offered, &op) {
+        return Some(Err(e));
     }
-    if device == Device::Coproc.name() && Device::from_name(&device, &offered).is_none() {
-        // Kawari was switched off since `device coproc`: the C64 must not answer for it.
-        return Some(Err(format!(
-            "device {device}: the machine has no Kawari now, so no co-processor. `device c64` first."
-        )));
-    }
-    let selected = Device::from_name(&device, &offered).unwrap_or(Device::C64);
-    if selected.is_read_inspect() && !matches!(op.as_str(), "r" | "m" | "d" | "help" | "?") {
-        return Some(Err(format!(
-            "device {device}: read-inspect only (r/m/d). `device c64` first to use `{op}`."
-        )));
-    }
-
 
     if !OWNED.contains(&op.as_str()) {
         return None;
     }
     Some(exec_owned(mon, host, &cmd, &toks, &op))
+}
+
+/// The gate every verb passes after `device`: the selected device must still be there, and
+/// every device but the C64 is read-inspect.
+///
+/// Spec 754 §3.3i, generalised by Spec 864 — allow r/m/d (+ help/?) on a device that is not
+/// the C64, block anything that would act on the C64 instead. Keyed on the DEVICE rather
+/// than on the literal "drive8", so a host device is gated too instead of falling through as
+/// if it were the C64. One function, because [`kawari_switch_request`] must answer exactly
+/// as [`try_exec`] decides.
+fn device_gate(device: &str, offered: &[Device], op: &str) -> Result<(), String> {
+    if Device::drive_unit(device).is_some() && Device::from_name(device, offered).is_none() {
+        // The drive selected earlier was switched off or moved: say so, rather than
+        // letting r/m/d answer for the C64 under a drive's name.
+        return Err(format!(
+            "device {device}: no powered drive answers to that unit now. `device` lists what is there."
+        ));
+    }
+    if device == Device::Coproc.name() && Device::from_name(device, offered).is_none() {
+        // Kawari was switched off since `device coproc`: the C64 must not answer for it.
+        return Err(format!(
+            "device {device}: the machine has no Kawari now, so no co-processor. `device c64` first."
+        ));
+    }
+    let selected = Device::from_name(device, offered).unwrap_or(Device::C64);
+    if selected.is_read_inspect() && !matches!(op, "r" | "m" | "d" | "help" | "?") {
+        return Err(format!(
+            "device {device}: read-inspect only (r/m/d). `device c64` first to use `{op}`."
+        ));
+    }
+    Ok(())
+}
+
+/// Spec 927 C3 — whether [`try_exec`] would run this line as `kawari on` (`Some(true)`) or
+/// `kawari off` (`Some(false)`); `None` for anything else.
+///
+/// A host whose switch needs more than its host borrow can carry performs the switch BEFORE
+/// `try_exec`, on this answer, and hands the outcome to the verb through
+/// [`MonitorHost::switch_kawari`]. The daemon is that host: its switch runs the machine to
+/// the frame boundary on its own run path, whose breakpoints and observers live in the
+/// monitor state the library holds during `try_exec`. The answer applies the gates
+/// `try_exec` applies before a verb — an open `asm` block or assemble mode takes the line as
+/// source, and a device other than the C64 is read-inspect — so a switch performed on it is
+/// one the verb was going to ask for.
+pub fn kawari_switch_request(mon: &MonitorSession, offered: &[Device], command: &str) -> Option<bool> {
+    if mon.state.asm_block.is_some() || mon.state.asm_cursor.is_some() {
+        return None;
+    }
+    let mut toks = command.split_whitespace();
+    if !toks.next()?.eq_ignore_ascii_case("kawari") {
+        return None;
+    }
+    let on = match toks.next()?.to_ascii_lowercase().as_str() {
+        "on" => true,
+        "off" => false,
+        _ => return None,
+    };
+    device_gate(&mon.state.device, offered, "kawari").ok()?;
+    Some(on)
 }
 
 fn exec_owned(
@@ -2694,8 +2755,10 @@ fn exec_owned(
         // ---- Help ------------------------------------------------------------
         // ---- Spec 927 — kawari [on|off]: the Kawari VIC-II's state, and its switch. ----
         // The switch happens at the frame boundary (raster line 0), never by a power
-        // cycle: the core refuses anywhere else (`Machine::set_kawari`), so the host runs
-        // the machine there first, on its own run path.
+        // cycle: the core refuses anywhere else (`Machine::set_kawari`). The HOST switches
+        // (`MonitorHost::switch_kawari`): its default runs the machine to the boundary on
+        // the host's own run path and switches the bare machine; a host with images, a
+        // journal or a stream takes its own door's path, so the verb and that door are one.
         "kawari" => {
             let arg = toks.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
             let on = match arg.as_str() {
@@ -2704,17 +2767,10 @@ fn exec_owned(
                 "off" => false,
                 _ => return Err("kawari: usage: kawari [on|off]".into()),
             };
-            if host.machine().kawari_enabled() == on {
+            if !host.switch_kawari(on).map_err(|e| format!("kawari: {e}"))? {
                 return Ok(format!("kawari: already {arg}"));
             }
-            if host.machine().vic.raster_line != 0 {
-                let line = host.machine().vic.raster_line;
-                host.run_to_frame_boundary().map_err(|e| {
-                    format!("kawari: the VIC stands at line {line} and Kawari switches at the frame boundary (line 0): {e}")
-                })?;
-            }
             let m = host.machine();
-            m.set_kawari(on).map_err(|e| format!("kawari: {e}"))?;
             let at = format!("line {}, cycle {}, c64 cycle {}", m.vic.raster_line, m.vic.raster_cycle + 1, m.clk);
             Ok(if on {
                 format!(

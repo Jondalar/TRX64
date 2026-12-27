@@ -194,7 +194,7 @@ obs cap_off when exec $4100 do trace off              # stop at $4100
 | `warp on\|off` | 8× pacing / real time at the model's frame rate |
 | `power on\|off` | power the machine on (full init) or off |
 | `rawframe on\|off` | stepping onto an anchor redraws its picture; `on` keeps the first, seamed frame so a one-frame event stays visible |
-| `kawari [on\|off]` | the Kawari VIC-II: off, or on with its lock, chip, ports, engines, co-processor and the EEPROM/flash images. `on`/`off` switches it at the next frame boundary (raster line 0), never a power cycle. It powers on locked: a program that does not unlock it sees the model's VIC-II |
+| `kawari [on\|off]` | the Kawari VIC-II: off, or on with its lock, chip, ports, engines, co-processor and the EEPROM/flash images. `on`/`off` switches it at the next frame boundary (raster line 0), never a power cycle, the same switch as the daemon's `session/kawari` (its images, its journal entry). It powers on locked: a program that does not unlock it sees the model's VIC-II |
 | `turbo` | which machine this session claims to be (`c64`, `128`, `u64`) and the speed that is set — on `u64` the index, the menu's MHz, what it runs (× PHI2) and whether the badline stalls are on |
 | `turbo mode c64\|128\|u64` | `c64`: `$D02F-$D03F` open bus. `128`: the VIC-IIe `$D02F`/`$D030` pair. `u64`: the speed register at `$D031`. Survives a reset |
 | `turbo on\|off` | set / clear the speed bit (`$D030` bit 0, or on `u64` `$D031` = `$03` / `$00`: 4 MHz / 1 MHz, badline stalls on) |
@@ -261,10 +261,14 @@ substituted by C64RE before the command reaches TRX64 (`a 1000 jmp start` arrive
 |---|---|
 | `pwd` / `cd [dir]` / `ls [dir]` | FS shell (`cd` with no arg = project dir) |
 | `mkdir <dir>` / `rmdir <dir>` | make / remove a directory |
-| `load "<f>" [addr]` | load a PRG into RAM (2-byte header, or override addr) |
-| `save "<f>" <a1> <a2>` | save a1..a2 as a PRG |
-| `bload "<f>" <addr>` | raw binary load (no header) |
-| `bsave "<f>" <a1> <a2>` | raw binary save (no header) |
+| `load [vram] "<f>" [addr]` | load a PRG into RAM (2-byte header, or override addr); with `vram`, into the Kawari's video RAM |
+| `save [vram] "<f>" <a1> <a2>` | save a1..a2 as a PRG; with `vram`, from the Kawari's video RAM |
+| `bload [vram] "<f>" <addr>` | raw binary load (no header); in `vram` the address wraps at `$ffff` |
+| `bsave [vram] "<f>" <a1> <a2>` | raw binary save (no header), e.g. `bsave vram "hires.bin" 0000 7fff` |
+
+The `vram` forms need a Kawari (`kawari on`). A file that is really called `vram` is quoted
+(`bload "vram" 1000`). A daemon started with `--scratch` refuses to save into a file it was
+handed as a medium, as every save does there.
 
 ---
 

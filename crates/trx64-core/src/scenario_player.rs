@@ -68,6 +68,12 @@ pub enum ScenarioStepKind {
     Model {
         name: String,
     },
+    /// Spec 927 — the Kawari VIC-II is switched in (`on`) or out at the frame boundary, as
+    /// a recording's journal saw it, at the cycle the recording switched on. The frame
+    /// length does not change (Kawari runs the model's timing); the picture's format does.
+    Kawari {
+        on: bool,
+    },
 }
 
 /// scenario-player.ts:20-27 — a step = an optional schedule + a kind.
@@ -100,6 +106,14 @@ pub trait ScenarioTarget {
     /// switch models says so.
     fn switch_model(&mut self, name: &str) -> Result<u64, String> {
         Err(format!("this replay target cannot switch the machine to {name}"))
+    }
+    /// Spec 927 — switch the Kawari VIC-II in or out at the frame boundary. A target that
+    /// cannot says so, and the replay stops there.
+    fn switch_kawari(&mut self, on: bool) -> Result<(), String> {
+        Err(format!(
+            "this replay target cannot switch the Kawari VIC-II {}",
+            if on { "on" } else { "off" }
+        ))
     }
 }
 
@@ -208,6 +222,11 @@ impl ScenarioPlayer {
                 Ok(cpf) => self.frame_now = cpf.max(1),
                 Err(why) => self.failure = Some(why),
             },
+            ScenarioStepKind::Kawari { on } => {
+                if let Err(why) = target.switch_kawari(*on) {
+                    self.failure = Some(why);
+                }
+            }
         }
     }
 }
@@ -427,5 +446,55 @@ mod tests {
         let mut p = ScenarioPlayer::new(vec![step(0, ScenarioStepKind::Model { name: "c64-ntsc".into() })], PAL_FRAME);
         p.tick(&mut LogTarget::default(), 0);
         assert!(p.failure().unwrap().contains("c64-ntsc"));
+    }
+
+    /// Spec 927 — a `Kawari` step reaches the target at its cycle and leaves the frame
+    /// length alone; a target that cannot switch stops the replay there and says why.
+    #[test]
+    fn a_kawari_step_switches_at_its_cycle_and_a_refusal_stops_the_replay() {
+        struct Kw {
+            log: Vec<String>,
+        }
+        impl ScenarioTarget for Kw {
+            fn type_text(&mut self, text: &str) {
+                self.log.push(format!("type:{text}"));
+            }
+            fn set_joystick1(&mut self, _: JoystickState) {}
+            fn set_joystick2(&mut self, _: JoystickState) {}
+            fn set_paddle(&mut self, _: u8, _: i64) {}
+            fn trigger_restore_nmi(&mut self) {}
+            fn run_for(&mut self, cycles: u64) {
+                self.log.push(format!("run:{cycles}"));
+            }
+            fn switch_kawari(&mut self, on: bool) -> Result<(), String> {
+                self.log.push(format!("kawari:{on}"));
+                Ok(())
+            }
+        }
+        let steps = vec![
+            step(PAL_FRAME, ScenarioStepKind::Kawari { on: true }),
+            step(PAL_FRAME * 2, ScenarioStepKind::Type { text: "A".into() }),
+            step(PAL_FRAME * 3, ScenarioStepKind::Kawari { on: false }),
+        ];
+        let mut p = ScenarioPlayer::new(steps, PAL_FRAME);
+        let mut t = Kw { log: Vec::new() };
+        assert_eq!(p.tick(&mut t, PAL_FRAME - 1), 0);
+        p.tick(&mut t, PAL_FRAME * 10);
+        assert_eq!(t.log, vec!["kawari:true", "type:A", "kawari:false"]);
+        assert_eq!(p.cycles_per_frame_now(), PAL_FRAME, "Kawari runs the model's frame");
+        assert!(p.failure().is_none());
+
+        let mut p = ScenarioPlayer::new(
+            vec![
+                step(0, ScenarioStepKind::Kawari { on: true }),
+                step(10, ScenarioStepKind::Type { text: "never".into() }),
+            ],
+            PAL_FRAME,
+        );
+        let mut t = LogTarget::default();
+        p.tick(&mut t, 100);
+        assert!(p.failure().unwrap().contains("Kawari"), "{:?}", p.failure());
+        assert!(t.log.is_empty(), "nothing after the refusal ran");
+        assert_eq!(p.remaining(), 1);
     }
 }

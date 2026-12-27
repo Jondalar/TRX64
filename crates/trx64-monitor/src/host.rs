@@ -63,6 +63,24 @@ impl Device {
     }
 }
 
+/// The devices a machine offers by itself — [`MonitorHost::devices`]' default: the C64, a
+/// `drive<unit>` for every powered drive position, and `coproc` while it has a Kawari. A
+/// host that has to answer a gate question before it builds its host (the daemon's
+/// Kawari switch, spec 927 C3) asks this.
+pub fn default_devices(m: &Machine) -> Vec<Device> {
+    let mut out = vec![Device::C64];
+    for pos in [trx64_core::drive::DrivePosition::A, trx64_core::drive::DrivePosition::B] {
+        let d = m.drive(pos);
+        if d.powered() {
+            out.push(Device::Drive(d.unit()));
+        }
+    }
+    if m.kawari_enabled() {
+        out.push(Device::Coproc);
+    }
+    out
+}
+
 /// One CPU register, as the view that owns it describes it.
 #[derive(Debug, Clone)]
 pub struct Reg {
@@ -235,18 +253,7 @@ pub trait MonitorHost {
     /// the machine has on its bus — and the Kawari co-processor while the machine has a
     /// Kawari (Spec 927).
     fn devices(&mut self) -> Vec<Device> {
-        let m = self.machine();
-        let mut out = vec![Device::C64];
-        for pos in [trx64_core::drive::DrivePosition::A, trx64_core::drive::DrivePosition::B] {
-            let d = m.drive(pos);
-            if d.powered() {
-                out.push(Device::Drive(d.unit()));
-            }
-        }
-        if m.kawari_enabled() {
-            out.push(Device::Coproc);
-        }
-        out
+        default_devices(self.machine())
     }
 
     // ── running ──────────────────────────────────────────────────────────────
@@ -283,6 +290,28 @@ pub trait MonitorHost {
     /// Without it the switch still works where the machine already stands on line 0.
     fn run_to_frame_boundary(&mut self) -> Result<(), String> {
         Err(self.unavailable("running to the frame boundary"))
+    }
+
+    /// Spec 927 — switch the Kawari VIC-II in (`on`) or out. `Ok(false)`: it already was;
+    /// `Ok(true)`: switched, the machine standing at the frame boundary.
+    ///
+    /// The default is the switch on the bare machine: run to the frame boundary through
+    /// [`Self::run_to_frame_boundary`] when the VIC is not on line 0, then
+    /// `Machine::set_kawari`. A host that keeps more around the chip — images bound to
+    /// host files, an input journal, a stream whose frame format follows the chip —
+    /// overrides it, so that its own door and the `kawari` verb take ONE path.
+    fn switch_kawari(&mut self, on: bool) -> Result<bool, String> {
+        if self.machine().kawari_enabled() == on {
+            return Ok(false);
+        }
+        let line = self.machine().vic.raster_line;
+        if line != 0 {
+            self.run_to_frame_boundary().map_err(|e| {
+                format!("the VIC stands at line {line} and Kawari switches at the frame boundary (line 0): {e}")
+            })?;
+        }
+        self.machine().set_kawari(on)?;
+        Ok(true)
     }
 
     /// Halt or release the machine. A host implements it with whatever stop it has; the

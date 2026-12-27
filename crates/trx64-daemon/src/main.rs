@@ -3307,6 +3307,12 @@ pub(crate) struct DaemonHost<'a> {
     pub(crate) checkpoint_ring: &'a mut trx64_core::checkpoint_ring::RuntimeCheckpointRing,
     pub(crate) audio_epoch: &'a mut u64,
     pub(crate) autocapture_frames_since: &'a mut u64,
+    /// Spec 927 C3 — `kawari on|off`, already switched by [`run_monitor_marked`] before this
+    /// host was built: `(on, outcome)`. The switch needs the whole `State` (its run path's
+    /// breakpoints and observers sit in the monitor state the library holds while it runs
+    /// the verb), so the daemon performs it first, through the one switch
+    /// (`switch_session_kawari`), and the verb receives the outcome here.
+    pub(crate) kawari_switched: Option<(bool, Result<bool, String>)>,
 }
 
 impl trx64_monitor::MonitorHost for DaemonHost<'_> {
@@ -3345,6 +3351,37 @@ impl trx64_monitor::MonitorHost for DaemonHost<'_> {
 
     // `on_machine_write` keeps the trait's no-op: a monitor write no longer decides
     // which core runs the machine (C64RE #29) — only `session/create {exerciser}` does.
+
+    /// Spec 927 C3 — the `kawari` verb's switch is the daemon's own (`session/kawari`'s:
+    /// the images bound or at their default location, the input journal, the stream's
+    /// frame format), performed before the line reached the library; this hands its
+    /// outcome to the verb. A switch this host was not told about is refused, never done a
+    /// second, weaker way.
+    fn switch_kawari(&mut self, on: bool) -> Result<bool, String> {
+        match self.kawari_switched.take() {
+            Some((o, r)) if o == on => r,
+            other => {
+                self.kawari_switched = other;
+                Err("the daemon switches Kawari before a monitor line reaches the library, and this line was not taken for a switch".into())
+            }
+        }
+    }
+
+    /// Spec 927 C3 — the daemon's run to the frame boundary is `advance_to_frame_boundary`:
+    /// the one advance, so a breakpoint, an observer or a JAM on the way stops it and says
+    /// so (the run path's `halt_seq`). It needs the whole `State`, so it runs before the
+    /// library sees the line, inside the switch that asked for it; this reports that run.
+    fn run_to_frame_boundary(&mut self) -> Result<(), String> {
+        match &self.kawari_switched {
+            Some((_, Err(e))) => Err(e.clone()),
+            Some((_, Ok(_))) if self.session.machine.vic.raster_line == 0 => Ok(()),
+            _ => Err(
+                "the daemon runs to the frame boundary only inside a switch it performs before the line reaches the \
+                 library (`kawari on|off`, `model <row>`)"
+                    .into(),
+            ),
+        }
+    }
 }
 
 /// The monitor as every in-process caller sees it: plain text. Observers, internal
@@ -3365,6 +3402,23 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
     // comes from, and it owns the prompt, the assemble mode and the selected device,
     // because that is what makes the monitor modal. Then it answers every verb that has
     // moved into it; `None` = not one of its verbs, and the dispatch below takes it.
+    //
+    // Spec 927 C3 — `kawari on|off` is switched HERE, before the host is built, when the
+    // library says the line will reach that verb (its gates: assemble mode, the selected
+    // device). It is `session/kawari`'s switch, whole: it runs the machine to the frame
+    // boundary on the one advance (breakpoints, observers, `halt_seq`), which needs the
+    // whole `State`, and the host can hold only its split-off half. The verb gets the
+    // outcome through `DaemonHost::switch_kawari` and prints it as on every host.
+    let kawari_switched = trx64_monitor::verbs::kawari_switch_request(
+        &st.mon,
+        &trx64_monitor::host::default_devices(&st.session.machine),
+        command,
+    )
+    .map(|on| {
+        // `monitor/exec` is an operating method, so the owner is whoever sent it.
+        let source = if st.control_owner == "llm" { "llm" } else { "human" };
+        (on, switch_session_kawari(st, on, source, "monitor/exec").map(|v| v["switched"] == json!(true)))
+    });
     {
         let State {
             session,
@@ -3381,6 +3435,7 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
             checkpoint_ring,
             audio_epoch,
             autocapture_frames_since,
+            kawari_switched,
         };
         trx64_monitor::MonitorHost::on_effect(
             &mut host,
@@ -3447,18 +3502,21 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
     };
     // parseFileCmd (= monitor-shell.ts:182-185): the first token after the verb is the
     // file (a "quoted name" wins, else the bare token); `rest` = remaining tokens.
-    let parse_file_cmd = || -> (Option<String>, Vec<String>) {
+    // `line` is the verb and its arguments: the command as typed, or (spec 927) the file
+    // verbs' command with the `vram` lens taken out (`trx64_monitor::verbs::file_verb_lens`).
+    let parse_file_line = |line: &str| -> (Option<String>, Vec<String>) {
         // The quoted name must follow the VERB, as the reference's anchored regex
         // (`^\S+\s+"([^"]+)"`) requires. Scanning the whole line for the first quote pair
         // meant `mkdir foo "bar baz"` created `bar baz` instead of `foo` — and this helper
         // is shared by EVERY file verb, so the same mis-pick was available to all of them.
-        let anchored = cmd
+        let anchored = line
             .split_once(char::is_whitespace)
             .map(|(_verb, rest)| rest.trim_start().starts_with('"'))
             .unwrap_or(false);
-        if let Some(q) = quoted_first(&cmd).filter(|_| anchored) {
+        let words: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
+        if let Some(q) = quoted_first(line).filter(|_| anchored) {
             // `rest` after the closing quote.
-            let after = cmd
+            let after = line
                 .splitn(2, &format!("\"{q}\""))
                 .nth(1)
                 .unwrap_or("")
@@ -3466,12 +3524,13 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
                 .map(|s| s.to_string())
                 .collect();
             (Some(q), after)
-        } else if toks.len() > 1 {
-            (Some(toks[1].clone()), toks[2..].to_vec())
+        } else if words.len() > 1 {
+            (Some(words[1].clone()), words[2..].to_vec())
         } else {
             (None, Vec::new())
         }
     };
+    let parse_file_cmd = || parse_file_line(&cmd);
 
     match op.as_str() {
         // ---- Flow disassembly (Spec 754 §3.3k / audit ws-trace-monitor-misc-5) ----
@@ -5441,10 +5500,16 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
                 Err(e) => Err(format!("rmdir: {e}")),
             }
         }
-        // load "<file>" [addr] — PRG load into RAM (2-byte header → load addr, or override).
+        // load [vram] "<file>" [addr] — PRG load into RAM (2-byte header → load addr, or
+        // override); with the `vram` lens (spec 927) into the Kawari's video RAM through its
+        // door, the address wrapping at $FFFF.
         "load" => {
-            let (file, rest) = parse_file_cmd();
-            let f = match file { Some(f) => f, None => return Err("load: usage: load \"<file>\" [addr]".into()) };
+            let (vram, line) = trx64_monitor::verbs::file_verb_lens(&cmd);
+            if vram {
+                trx64_monitor::verbs::need_vram(&st.session.machine, "load", "vram")?;
+            }
+            let (file, rest) = parse_file_line(&line);
+            let f = match file { Some(f) => f, None => return Err("load: usage: load [vram] \"<file>\" [addr]".into()) };
             let p = resolve_fs_path(&f);
             if !std::path::Path::new(&p).exists() {
                 return Err(format!("load: no such file: {p}"));
@@ -5455,39 +5520,59 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
             let load_address = override_addr
                 .unwrap_or_else(|| (buf[0] as u16) | ((buf[1] as u16) << 8));
             let body = &buf[2..];
-            st.session.machine.poke(load_address, body);
-            st.session.machine.sync_after_monitor();
-            let end_address = load_address.wrapping_add(body.len() as u16).wrapping_sub(1);
-            st.mon.state.disasm_cursor = Some(load_address);
             let bn = std::path::Path::new(&f).file_name()
                 .map(|n| n.to_string_lossy().to_string()).unwrap_or(f.clone());
+            let end_address = load_address.wrapping_add(body.len() as u16).wrapping_sub(1);
+            if vram {
+                let body = &body[..body.len().min(0x10000)];
+                st.session.machine.kawari_write_vram(load_address, body).map_err(|e| format!("load: {e}"))?;
+                st.force_present_frame = true;
+                return Ok(format!(
+                    "loaded {bn} into vram: ${:04x}..${:04x} ({} bytes)",
+                    load_address, end_address, body.len()
+                ));
+            }
+            st.session.machine.poke(load_address, body);
+            st.session.machine.sync_after_monitor();
+            st.mon.state.disasm_cursor = Some(load_address);
             Ok(format!(
                 "loaded {bn}: ${:04x}..${:04x} ({} bytes)",
                 load_address, end_address, body.len()
             ))
         }
-        // save "<file>" <a1> <a2> — save a RAM range as a PRG (2-byte load addr = a1).
+        // save [vram] "<file>" <a1> <a2> — save a RAM range (or, with `vram`, a range of the
+        // Kawari's video RAM) as a PRG (2-byte load addr = a1).
         "save" => {
-            let (file, rest) = parse_file_cmd();
+            let (vram, line) = trx64_monitor::verbs::file_verb_lens(&cmd);
+            if vram {
+                trx64_monitor::verbs::need_vram(&st.session.machine, "save", "vram")?;
+            }
+            let (file, rest) = parse_file_line(&line);
             let a1 = parse_addr(rest.first());
             let a2 = parse_addr(rest.get(1));
             let (f, a1, a2) = match (file, a1, a2) {
                 (Some(f), Some(a1), Some(a2)) if a2 >= a1 => (f, a1, a2),
-                _ => return Err("save: usage: save \"<file>\" <a1> <a2>".into()),
+                _ => return Err("save: usage: save [vram] \"<file>\" <a1> <a2>".into()),
             };
             let mut bytes: Vec<u8> = vec![(a1 & 0xff) as u8, ((a1 >> 8) & 0xff) as u8];
-            for a in a1..=a2 { bytes.push(st.session.machine.ram[a as usize]); }
+            for a in a1..=a2 {
+                bytes.push(if vram {
+                    st.session.machine.kawari_read_vram(a).unwrap_or(0xff)
+                } else {
+                    st.session.machine.ram[a as usize]
+                });
+            }
             let target = resolve_fs_path(&f);
             match write_output(&target, &bytes) {
                 Ok(()) => {
                     let bn = std::path::Path::new(&f).file_name()
                         .map(|n| n.to_string_lossy().to_string()).unwrap_or(f.clone());
-                    Ok(format!("saved {bn}: ${a1:04x}..${a2:04x} ({} bytes + load addr)", bytes.len() - 2))
+                    let from = if vram { " from vram" } else { "" };
+                    Ok(format!("saved {bn}{from}: ${a1:04x}..${a2:04x} ({} bytes + load addr)", bytes.len() - 2))
                 }
                 Err(e) => Err(format!("save: {e}")),
             }
         }
-        // bload "<file>" <addr> — raw binary load (no header).
         // Spec 809 §5 — the file half of `asm`: read here, where every file verb resolves
         // its path (fs cwd, else the project), then the library's block assembler writes it.
         "asm-file" => {
@@ -5497,21 +5582,45 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
             let source = String::from_utf8(bytes).map_err(|_| format!("asm-file: {path} is not text"))?;
             let origin = trx64_monitor::verbs::asm_file_origin(&source, &path, toks.get(2))?;
             let State { session, mon, transport, checkpoint_ring, audio_epoch, autocapture_frames_since, .. } = &mut *st;
-            let mut host = DaemonHost { session, transport, checkpoint_ring, audio_epoch, autocapture_frames_since };
+            let mut host = DaemonHost {
+                session,
+                transport,
+                checkpoint_ring,
+                audio_epoch,
+                autocapture_frames_since,
+                kawari_switched: None,
+            };
             trx64_monitor::verbs::assemble_block_at(mon, &mut host, origin, &source, "asm-file")
         }
+        // bload [vram] "<file>" <addr> — raw binary load (no header). Into RAM it stops at
+        // $FFFF; with the `vram` lens (spec 927) into the Kawari's video RAM, wrapping at
+        // $FFFF as every VRAM door does.
         "bload" => {
-            let (file, rest) = parse_file_cmd();
+            let (vram, line) = trx64_monitor::verbs::file_verb_lens(&cmd);
+            if vram {
+                trx64_monitor::verbs::need_vram(&st.session.machine, "bload", "vram")?;
+            }
+            let (file, rest) = parse_file_line(&line);
             let addr = parse_addr(rest.first());
             let (f, addr) = match (file, addr) {
                 (Some(f), Some(a)) => (f, a),
-                _ => return Err("bload: usage: bload \"<file>\" <addr>".into()),
+                _ => return Err("bload: usage: bload [vram] \"<file>\" <addr>".into()),
             };
             let p = resolve_fs_path(&f);
             if !std::path::Path::new(&p).exists() {
                 return Err(format!("bload: no such file: {p}"));
             }
             let buf = match std::fs::read(&p) { Ok(b) => b, Err(e) => return Err(format!("bload: {e}")) };
+            let bn = std::path::Path::new(&f).file_name()
+                .map(|n| n.to_string_lossy().to_string()).unwrap_or(f.clone());
+            if vram {
+                let body = &buf[..buf.len().min(0x10000)];
+                st.session.machine.kawari_write_vram(addr, body).map_err(|e| format!("bload: {e}"))?;
+                st.force_present_frame = true;
+                let n = body.len() as u32;
+                let end = (addr as u32 + n.saturating_sub(1)) & 0xffff;
+                return Ok(format!("bloaded {bn}: {n} bytes -> vram ${addr:04x}..${end:04x}"));
+            }
             let mut n = 0u32;
             for (i, b) in buf.iter().enumerate() {
                 let a = addr as usize + i;
@@ -5521,28 +5630,40 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
             }
             st.session.machine.sync_after_monitor();
             st.mon.state.disasm_cursor = Some(addr);
-            let bn = std::path::Path::new(&f).file_name()
-                .map(|n| n.to_string_lossy().to_string()).unwrap_or(f.clone());
             let end = (addr as u32 + n.saturating_sub(1)) & 0xffff;
             Ok(format!("bloaded {bn}: {n} bytes -> ${addr:04x}..${end:04x}"))
         }
-        // bsave "<file>" <a1> <a2> — raw binary save (no header).
+        // bsave [vram] "<file>" <a1> <a2> — raw binary save (no header), of RAM or, with
+        // `vram`, of the Kawari's video RAM. Through `write_output`: under `--scratch` a file
+        // the daemon was handed as a medium is refused.
         "bsave" => {
-            let (file, rest) = parse_file_cmd();
+            let (vram, line) = trx64_monitor::verbs::file_verb_lens(&cmd);
+            if vram {
+                trx64_monitor::verbs::need_vram(&st.session.machine, "bsave", "vram")?;
+            }
+            let (file, rest) = parse_file_line(&line);
             let a1 = parse_addr(rest.first());
             let a2 = parse_addr(rest.get(1));
             let (f, a1, a2) = match (file, a1, a2) {
                 (Some(f), Some(a1), Some(a2)) if a2 >= a1 => (f, a1, a2),
-                _ => return Err("bsave: usage: bsave \"<file>\" <a1> <a2>".into()),
+                _ => return Err("bsave: usage: bsave [vram] \"<file>\" <a1> <a2>".into()),
             };
-            let mut bytes: Vec<u8> = Vec::new();
-            for a in a1..=a2 { bytes.push(st.session.machine.ram[a as usize]); }
+            let bytes: Vec<u8> = (a1..=a2)
+                .map(|a| {
+                    if vram {
+                        st.session.machine.kawari_read_vram(a).unwrap_or(0xff)
+                    } else {
+                        st.session.machine.ram[a as usize]
+                    }
+                })
+                .collect();
             let target = resolve_fs_path(&f);
             match write_output(&target, &bytes) {
                 Ok(()) => {
                     let bn = std::path::Path::new(&f).file_name()
                         .map(|n| n.to_string_lossy().to_string()).unwrap_or(f.clone());
-                    Ok(format!("bsaved {bn}: ${a1:04x}..${a2:04x} ({} bytes, raw)", bytes.len()))
+                    let from = if vram { " from vram" } else { "" };
+                    Ok(format!("bsaved {bn}{from}: ${a1:04x}..${a2:04x} ({} bytes, raw)", bytes.len()))
                 }
                 Err(e) => Err(format!("bsave: {e}")),
             }
@@ -8440,12 +8561,15 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
         // Kawari in or out at the frame boundary (pause, advance to raster line 0, switch,
         // run on — `session/model`'s way, never a power cycle). The setting survives a power
         // cycle. Reply: the status (`kawari_status_json`) plus `switched`, and `switchedAt`
-        // (the cycle) or `atPowerOn` (a powered-off machine takes it at the power-on).
+        // (the cycle) or `atPowerOn` (a powered-off machine takes it at the power-on). The
+        // monitor's `kawari on|off` is the same switch (`switch_session_kawari`), and an armed
+        // input journal records it (`kind: "kawari"`, `detail.on`) so a replay switches at the
+        // same cycle.
         "session/kawari" => {
             let mut st = state.lock().unwrap();
             let mut switch = Value::Null;
             if let Some(on) = req.params.get("on").and_then(|v| v.as_bool()) {
-                match switch_session_kawari(&mut st, on) {
+                match switch_session_kawari(&mut st, on, owner_from_source(&req.params), "session/kawari") {
                     Ok(v) => switch = v,
                     Err(e) => return Response::err(id, -32001, format!("session/kawari: {e}")),
                 }
@@ -8542,28 +8666,45 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             }))
         }
 
-        // Spec 927 C1 — Kawari's two images: bind them to host files, load them, read them.
+        // Spec 927 — Kawari's two images: bind them to host files, load them, read them.
         // `{ eeprom_path?, flash_path?, eeprom_data?, flash_data?, persist?, read? }`.
         // `*_data` (base64) loads bytes into the running Kawari; `read: "eeprom"|"flash"`
-        // returns the image as base64 `data`. A `*_path` string binds (an existing file is loaded into a running Kawari now,
-        // a missing one is written with the image so file and session agree), `null` writes a
-        // dirty image back and unbinds (the image stays in the session). Bound, an image is
+        // returns the image as base64 `data`. With nothing bound an image uses its default
+        // location, `~/.trx64/kawari/eeprom.bin` / `flash.bin`; a `*_path` string binds
+        // another file instead (an existing file is loaded into a running Kawari now, a
+        // missing one is written with the image so file and session agree), `null` writes a
+        // dirty image back and unbinds, and the default takes over the same way. An image is
         // loaded from its file when Kawari is switched on, and written back when dirty once
-        // its writes have settled; `persist: true` writes every bound image now. A path goes
-        // through the medium resolver, so a sandbox (`--scratch`) reads and writes only its
-        // scratch copy. Reply `{ images, written? }`; `images.*.path` names the file in use.
+        // its writes have settled; `persist: true` writes every image with a file now. A path
+        // goes through the medium resolver, so a sandbox (`--scratch`) reads and writes only
+        // its scratch copies — the defaults too. Reply `{ images, written? }`;
+        // `images.*.path` names the file in use, `images.*.default` whether it is the default.
         "session/kawari_images" => {
             let mut st = state.lock().unwrap();
             let mut written = Value::Null;
             // Literal keys: tests/no_writeback.rs finds a path-taking door by them.
-            for (key, eeprom, limit, param) in [
-                ("eeprom_path", true, 2048usize, req.params.get("eeprom_path")),
-                ("flash_path", false, 2 * 1024 * 1024usize, req.params.get("flash_path")),
+            for (key, eeprom, param) in [
+                ("eeprom_path", true, req.params.get("eeprom_path")),
+                ("flash_path", false, req.params.get("flash_path")),
             ] {
                 let Some(v) = param else { continue };
                 if v.is_null() {
-                    written = kawari_persist_images(&mut st, false);
+                    // Unbind: the image goes to the file it was bound to, and the default
+                    // location takes over as a bind of it would — an existing default is
+                    // loaded into a running Kawari, a missing one is created below.
+                    let w = kawari_persist_images(&mut st, false);
+                    if written.is_null() {
+                        written = w;
+                    }
                     kawari_set_path(&mut st, eeprom, None);
+                    if st.session.machine.kawari_enabled() {
+                        let (de, df) = kawari_default_image_paths(&st);
+                        if let Some(p) = (if eeprom { de } else { df }).filter(|p| std::path::Path::new(p).is_file()) {
+                            if let Err(e) = kawari_load_file(&mut st, eeprom, &p) {
+                                return Response::err(id, -32001, format!("session/kawari_images: {e}"));
+                            }
+                        }
+                    }
                     continue;
                 }
                 let Some(arg) = v.as_str().filter(|s| !s.is_empty()) else {
@@ -8574,24 +8715,17 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                     Err(e) => return Response::err(id, -32001, format!("session/kawari_images: {e}")),
                 };
                 if std::path::Path::new(&path).is_file() {
-                    let bytes = match std::fs::read(&path) {
-                        Ok(b) => b,
-                        Err(e) => return Response::err(id, -32001, format!("session/kawari_images: cannot read {path}: {e}")),
-                    };
-                    if bytes.len() > limit {
+                    // Too big is refused by name even with Kawari off, before the bind.
+                    let limit = if eeprom { KAWARI_EEPROM_LIMIT } else { KAWARI_FLASH_LIMIT };
+                    let len = std::fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(0);
+                    if len > limit {
                         return Response::err(id, -32602, format!(
-                            "session/kawari_images: {path} has {} bytes; a Kawari {} image has at most {limit}",
-                            bytes.len(),
+                            "session/kawari_images: {path} has {len} bytes; a Kawari {} image has at most {limit}",
                             if eeprom { "EEPROM" } else { "flash" }
                         ));
                     }
                     if st.session.machine.kawari_enabled() {
-                        let r = if eeprom {
-                            st.session.machine.kawari_load_eeprom(&bytes)
-                        } else {
-                            st.session.machine.kawari_load_flash(&bytes)
-                        };
-                        if let Err(e) = r {
+                        if let Err(e) = kawari_load_file(&mut st, eeprom, &path) {
                             return Response::err(id, -32001, format!("session/kawari_images: {e}"));
                         }
                     }
@@ -8780,9 +8914,23 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             if !matches!(scale, 1 | 2 | 4) {
                 return Response::err(id, -32602, "runtime/render_screen: scale must be 1, 2, or 4");
             }
+            // Spec 927 — `display: true` renders at the display's shape: a Kawari canvas (768
+            // wide, a pixel half a lores pixel wide) is scaled by scale/2 in x, so `scale: 2`
+            // gives 768×544 on PAL for both pictures, the board's doubled line. Without it the
+            // canvas is scaled as it is. With Kawari on the reply says `format: "rgb"`, as
+            // `session/screenshot` does.
+            let display = req.params.get("display").and_then(|v| v.as_bool()).unwrap_or(false);
             let st = state.lock().unwrap();
-            let (url, w, h) = render_screenshot(&st.session.machine, scale);
-            Response::ok(id, json!({ "dataUrl": url, "width": w, "height": h, "scale": scale }))
+            let (url, w, h) = if display {
+                render_screenshot_display(&st.session.machine, scale)
+            } else {
+                render_screenshot(&st.session.machine, scale)
+            };
+            let mut out = json!({ "dataUrl": url, "width": w, "height": h, "scale": scale });
+            if st.session.machine.kawari_enabled() {
+                out["format"] = json!("rgb");
+            }
+            Response::ok(id, out)
         }
 
         // CPU-isolated inject + register-set monitor (subset: wr, r, r reg=val).
@@ -14211,6 +14359,12 @@ fn medium_path(st: &State, arg: &str) -> Result<String, String> {
 /// path actually written.
 fn write_medium(path: &str, bytes: &[u8]) -> std::io::Result<String> {
     let target = scratch::sink(path);
+    // Spec 927 — the directory of the file actually written is made when missing (the
+    // Kawari images' default `~/.trx64/kawari` on first use); under `--scratch` that is the
+    // scratch dir, so nothing outside it is created.
+    if let Some(dir) = std::path::Path::new(&target).parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
+        std::fs::create_dir_all(dir)?;
+    }
     std::fs::write(&target, bytes)?;
     Ok(target)
 }
@@ -15122,10 +15276,10 @@ pub(crate) fn stream_maybe_autopersist_cart(st: &mut State, now_ms: u64) {
     }
 }
 
-// ── Spec 927 C1 — the Kawari VIC-II's host side ─────────────────────────────────────────
+// ── Spec 927 — the Kawari VIC-II's host side ────────────────────────────────────────────
 
-/// The session's Kawari VIC-II: whether one is installed, the host files its two images are
-/// bound to, and their lazy write-back.
+/// The session's Kawari VIC-II: whether one is installed, the host files its two images
+/// use, and their lazy write-back.
 ///
 /// `installed` is the session's setting and survives a power cycle. The fresh machine of a
 /// power-on has no Kawari (`Machine::new`); [`do_power_on`] puts it back with the images it
@@ -15134,23 +15288,28 @@ pub(crate) fn stream_maybe_autopersist_cart(st: &mut State, now_ms: u64) {
 /// one (a checkpoint, an undump) is adopted by [`kawari_sync`], as a restore across a model
 /// switch is.
 ///
-/// The images: the 2 KiB settings EEPROM and the 2 MiB bitstream flash. Bound to a host file
-/// (`session/kawari_images`), an image is loaded from it when Kawari is switched on or the
-/// file is bound, and written back when dirty, after its write generation has settled for
-/// [`CART_AUTOPERSIST_DEBOUNCE_MS`] — the cartridge flash's pattern. With no file bound an
-/// image lives only in the session; `held_*` carries it across a power cycle. Every write
-/// goes through `write_medium`, so a daemon run with `--scratch` (a sandbox) writes only its
-/// scratch copy, and every bound path came through `medium_path`.
-///
-/// There is no default file. Whether there should be one is an open owner question;
-/// [`kawari_default_image_paths`] is the one place it would go.
+/// The images: the 2 KiB settings EEPROM and the 2 MiB bitstream flash. Each has a host
+/// file: the one bound to it (`session/kawari_images`, the CLI's `--kawari-eeprom` /
+/// `--kawari-flash`), else its default location, `~/.trx64/kawari/eeprom.bin` and
+/// `~/.trx64/kawari/flash.bin` ([`kawari_default_image_paths`], owner decision 2026-12-27).
+/// An image is loaded from its file when Kawari is switched on or the file is bound, a file
+/// that does not exist is created with the current image (an erased EEPROM, a blank flash),
+/// and a dirty image is written back after its write generation has settled for
+/// [`CART_AUTOPERSIST_DEBOUNCE_MS`] — the cartridge flash's pattern. `held_*` carries the
+/// images across a power cycle. Every path comes through `medium_path` and every write goes
+/// through `write_medium`, so a daemon run with `--scratch` (a sandbox) reads scratch copies
+/// and writes only into its scratch dir, the default files included.
 #[derive(Default)]
 pub(crate) struct KawariHost {
     installed: bool,
     /// What the clients were last told in `av/hello` (the stream's frame format follows it).
     announced: bool,
+    /// The explicit binds; `None` = the default location.
     eeprom_path: Option<String>,
     flash_path: Option<String>,
+    /// Where the default location is. A test points it at its own directory, so that
+    /// `cargo test` never reads or writes the user's images.
+    pub(crate) default_dir: KawariDefaultDir,
     held_eeprom: Option<Vec<u8>>,
     held_flash: Option<Vec<u8>>,
     /// Write-back bookkeeping: armed while an image is dirty, `seen_gen` the generation
@@ -15162,22 +15321,71 @@ pub(crate) struct KawariHost {
     done: bool,
 }
 
-/// Spec 927 C1 — the host files the two images use when the client bound none: `(eeprom,
-/// flash)`. Always `None` today: whether a default location exists is an open owner
-/// question. A default plugs in HERE and nowhere else; it must come back resolved through
-/// `medium_path`, so that a sandbox reads and writes only its scratch copy.
-fn kawari_default_image_paths(_st: &State) -> (Option<String>, Option<String>) {
-    (None, None)
+/// Spec 927 — the directory of the images' default location.
+#[derive(Default, Clone, Debug)]
+pub(crate) enum KawariDefaultDir {
+    /// `~/.trx64/kawari`, the home resolved as for `~/.trx64/roms`
+    /// (`trx64_core::user_dir::user_kawari_dir`). No home: no default, the images live in
+    /// the session.
+    #[default]
+    User,
+    /// A directory the caller chose (the tests).
+    #[allow(dead_code)]
+    At(PathBuf),
 }
 
-/// The bound files, or the defaults where none is bound.
-fn kawari_image_paths(st: &State) -> (Option<String>, Option<String>) {
+/// The default location's file names.
+pub(crate) const KAWARI_EEPROM_FILE: &str = "eeprom.bin";
+pub(crate) const KAWARI_FLASH_FILE: &str = "flash.bin";
+
+fn kawari_default_dir(st: &State) -> Option<PathBuf> {
+    match &st.kawari.default_dir {
+        KawariDefaultDir::User => trx64_core::user_dir::user_kawari_dir(),
+        KawariDefaultDir::At(d) => Some(d.clone()),
+    }
+}
+
+/// Spec 927 — the host files the two images use when the client bound none: `(eeprom,
+/// flash)`, `~/.trx64/kawari/eeprom.bin` and `~/.trx64/kawari/flash.bin` (owner decision
+/// 2026-12-27). Resolved through `medium_path`, so under `--scratch` an existing default is
+/// read from its scratch copy; a default that does not exist yet gets its place in the
+/// scratch dir (`scratch::sink`), where it is created and read back. The user's files are
+/// never written by a sandbox.
+fn kawari_default_image_paths(st: &State) -> (Option<String>, Option<String>) {
+    let Some(dir) = kawari_default_dir(st) else { return (None, None) };
+    let one = |name: &str| -> Option<String> {
+        let p = dir.join(name).to_string_lossy().to_string();
+        match medium_path(st, &p) {
+            Ok(r) if scratch::active() && !std::path::Path::new(&r).exists() => Some(scratch::sink(&r)),
+            Ok(r) => Some(r),
+            Err(e) => {
+                trx64_core::elog!("[trx64] kawari: the default {p} cannot be used: {e}");
+                None
+            }
+        }
+    };
+    (one(KAWARI_EEPROM_FILE), one(KAWARI_FLASH_FILE))
+}
+
+/// The file each image uses, `[eeprom, flash]`, each `(path, bound)`: the bound file
+/// (`bound = true`), else the default location.
+fn kawari_image_files(st: &State) -> [(Option<String>, bool); 2] {
     let (de, df) = kawari_default_image_paths(st);
-    (st.kawari.eeprom_path.clone().or(de), st.kawari.flash_path.clone().or(df))
+    let pick = |bound: &Option<String>, default: Option<String>| match bound {
+        Some(p) => (Some(p.clone()), true),
+        None => (default, false),
+    };
+    [pick(&st.kawari.eeprom_path, de), pick(&st.kawari.flash_path, df)]
 }
 
-/// An image to power Kawari on with: the bound file when it exists, else what the session
-/// held across a power cycle, else `None` (a blank part).
+/// The files in use, `(eeprom, flash)`.
+fn kawari_image_paths(st: &State) -> (Option<String>, Option<String>) {
+    let [(e, _), (f, _)] = kawari_image_files(st);
+    (e, f)
+}
+
+/// An image to power Kawari on with: the file when it exists, else what the session held
+/// across a power cycle, else `None` (a blank part).
 fn kawari_image_bytes(path: Option<&str>, held: Option<&[u8]>) -> Option<Vec<u8>> {
     if let Some(p) = path {
         if std::path::Path::new(p).is_file() {
@@ -15189,9 +15397,32 @@ fn kawari_image_bytes(path: Option<&str>, held: Option<&[u8]>) -> Option<Vec<u8>
     held.map(|b| b.to_vec())
 }
 
-/// Spec 927 C1 — put Kawari into the machine, which already stands at the frame boundary,
-/// with the session's images. A bound file that does not exist yet is written with the
-/// image right away, so that file and session agree from the first moment.
+/// The largest image each part takes.
+const KAWARI_EEPROM_LIMIT: usize = 2048;
+const KAWARI_FLASH_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Load an image file into the running Kawari (a bind, or the default taking over after an
+/// unbind). Refused by name when the file is bigger than the part.
+fn kawari_load_file(st: &mut State, eeprom: bool, path: &str) -> Result<(), String> {
+    let limit = if eeprom { KAWARI_EEPROM_LIMIT } else { KAWARI_FLASH_LIMIT };
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    if bytes.len() > limit {
+        return Err(format!(
+            "{path} has {} bytes; a Kawari {} image has at most {limit}",
+            bytes.len(),
+            if eeprom { "EEPROM" } else { "flash" }
+        ));
+    }
+    if eeprom {
+        st.session.machine.kawari_load_eeprom(&bytes)
+    } else {
+        st.session.machine.kawari_load_flash(&bytes)
+    }
+}
+
+/// Spec 927 — put Kawari into the machine, which already stands at the frame boundary,
+/// with the session's images. A file that does not exist yet is written with the image
+/// right away, so that file and session agree from the first moment.
 fn kawari_install(st: &mut State) -> Result<(), String> {
     let (ep, fp) = kawari_image_paths(st);
     let e = kawari_image_bytes(ep.as_deref(), st.kawari.held_eeprom.as_deref());
@@ -15205,15 +15436,18 @@ fn kawari_install(st: &mut State) -> Result<(), String> {
     Ok(())
 }
 
-/// Write the image of every bound file that does not exist yet.
+/// Write the image of every file in use that does not exist yet (`write_medium` makes the
+/// directory, e.g. `~/.trx64/kawari` on first use). A bound file keeps the name it was
+/// written under (under `--scratch` the scratch copy); a default stays the default.
 fn kawari_create_missing_files(st: &mut State) {
-    for eeprom in [true, false] {
-        let path = if eeprom { st.kawari.eeprom_path.clone() } else { st.kawari.flash_path.clone() };
+    let files = kawari_image_files(st);
+    for (eeprom, (path, bound)) in [(true, files[0].clone()), (false, files[1].clone())] {
         let Some(path) = path.filter(|p| !std::path::Path::new(p).exists()) else { continue };
         let img = if eeprom { st.session.machine.kawari_eeprom_image() } else { st.session.machine.kawari_flash_image() };
         let Some(img) = img.map(|b| b.to_vec()) else { continue };
         match write_medium(&path, &img) {
-            Ok(target) => kawari_set_path(st, eeprom, Some(target)),
+            Ok(target) if bound => kawari_set_path(st, eeprom, Some(target)),
+            Ok(_) => {}
             Err(e) => trx64_core::elog!("[trx64] kawari: cannot create {path}: {e}"),
         }
     }
@@ -15227,20 +15461,20 @@ fn kawari_set_path(st: &mut State, eeprom: bool, path: Option<String>) {
     }
 }
 
-/// Spec 927 C1 — write the images back to their bound files: the dirty ones, or with
-/// `force` every bound one. Through `write_medium`, so under `--scratch` only the scratch
-/// copy is written; the bound path then names the file that was written. The dirty marks
-/// are cleared only when every dirty image reached a file. `{ eeprom, flash }`, each `null`
-/// (nothing written) or `{ path, bytes }` or `{ path, error }`.
+/// Spec 927 — write the images back to their files: the dirty ones, or with `force` every
+/// one that has a file. Through `write_medium`, so under `--scratch` only the scratch copy is
+/// written; a bound path then names the file that was written. The dirty marks are cleared
+/// only when every dirty image reached a file. `{ eeprom, flash }`, each `null` (nothing
+/// written) or `{ path, bytes }` or `{ path, error }`.
 fn kawari_persist_images(st: &mut State, force: bool) -> Value {
     let Some((de, df)) = st.session.machine.kawari_images_dirty() else {
         return json!({ "eeprom": null, "flash": null });
     };
+    let files = kawari_image_files(st);
     let mut out = serde_json::Map::new();
     let mut all = true;
-    for (eeprom, dirty) in [(true, de), (false, df)] {
+    for (eeprom, dirty, (path, bound)) in [(true, de, files[0].clone()), (false, df, files[1].clone())] {
         let key = if eeprom { "eeprom" } else { "flash" };
-        let path = if eeprom { st.kawari.eeprom_path.clone() } else { st.kawari.flash_path.clone() };
         let Some(path) = path.filter(|_| dirty || force) else {
             all &= !dirty;
             out.insert(key.into(), Value::Null);
@@ -15251,7 +15485,9 @@ fn kawari_persist_images(st: &mut State, force: bool) -> Value {
         match write_medium(&path, &img) {
             Ok(target) => {
                 out.insert(key.into(), json!({ "path": target, "bytes": img.len() }));
-                kawari_set_path(st, eeprom, Some(target));
+                if bound {
+                    kawari_set_path(st, eeprom, Some(target));
+                }
             }
             Err(e) => {
                 all = false;
@@ -15265,14 +15501,12 @@ fn kawari_persist_images(st: &mut State, force: bool) -> Value {
     Value::Object(out)
 }
 
-/// Spec 927 C1 — the lazy write-back of the Kawari images, every run-loop iteration (and
-/// every embedded advance), running or paused: a dirty image whose write generation has
-/// not moved for [`CART_AUTOPERSIST_DEBOUNCE_MS`] (wall clock) goes to its bound file once.
-/// Nothing bound: nothing to do. Tells every client with `session/kawari_persisted`.
+/// Spec 927 — the lazy write-back of the Kawari images, every run-loop iteration (and every
+/// embedded advance), running or paused: a dirty image whose write generation has not moved
+/// for [`CART_AUTOPERSIST_DEBOUNCE_MS`] (wall clock) goes to its file once. Tells every
+/// client with `session/kawari_persisted`. The files are resolved only when something is to
+/// be written: this runs hot.
 pub(crate) fn stream_maybe_autopersist_kawari(st: &mut State, now_ms: u64) {
-    if st.kawari.eeprom_path.is_none() && st.kawari.flash_path.is_none() {
-        return;
-    }
     let (Some((de, df)), Some(gen)) =
         (st.session.machine.kawari_images_dirty(), st.session.machine.kawari_writable_generation())
     else {
@@ -15301,7 +15535,7 @@ pub(crate) fn stream_maybe_autopersist_kawari(st: &mut State, now_ms: u64) {
     );
 }
 
-/// Spec 927 C1 — before the machine is torn down (a power cycle, an undump): write the dirty
+/// Spec 927 — before the machine is torn down (a power cycle, an undump): write the dirty
 /// images back and hold both, so the Kawari of the next machine gets them.
 fn kawari_hold_for_power_cycle(st: &mut State) {
     if !st.session.machine.kawari_enabled() {
@@ -15312,9 +15546,9 @@ fn kawari_hold_for_power_cycle(st: &mut State) {
     st.kawari.held_flash = st.session.machine.kawari_flash_image().map(|b| b.to_vec());
 }
 
-/// Spec 927 C1 — the power-on half: a session with Kawari installed gets it back on the
-/// fresh machine, with the images it held (or its bound files). The fresh machine stands at
-/// cycle 0; should its raster not be at line 0, it is advanced there first.
+/// Spec 927 — the power-on half: a session with Kawari installed gets it back on the fresh
+/// machine, with the images it held (or its files). The fresh machine stands at cycle 0;
+/// should its raster not be at line 0, it is advanced there first.
 fn kawari_reinstall_after_power_on(st: &mut State) {
     if !st.kawari.installed || st.session.machine.kawari_enabled() {
         return;
@@ -15330,9 +15564,9 @@ fn kawari_reinstall_after_power_on(st: &mut State) {
     }
 }
 
-/// Spec 927 C1 — after a restore onto a fresh machine (an undump): the checkpoint carries
-/// the EEPROM but not the 2 MiB flash, which stays with the machine (spec 927 B3) — the
-/// bound file, or the one the torn-down machine held.
+/// Spec 927 — after a restore onto a fresh machine (an undump): the checkpoint carries the
+/// EEPROM but not the 2 MiB flash, which stays with the machine (spec 927 B3) — its file,
+/// or the one the torn-down machine held.
 fn kawari_after_power_cycle_restore(st: &mut State) {
     let held = st.kawari.held_flash.take();
     st.kawari.held_eeprom = None;
@@ -15347,7 +15581,7 @@ fn kawari_after_power_cycle_restore(st: &mut State) {
     }
 }
 
-/// Spec 927 C1 — the session follows a machine that gained or lost its Kawari without the
+/// Spec 927 — the session follows a machine that gained or lost its Kawari without the
 /// switch (a restore across a switch), and the clients learn a changed frame format.
 /// Returns whether `av/hello` is owed. Run after every request and every loop iteration,
 /// beside the model's identity ([`sync_model_identity`]).
@@ -15357,8 +15591,8 @@ fn kawari_sync(st: &mut State) -> bool {
     if st.session.powered && on != st.kawari.installed {
         st.kawari.installed = on;
         if on {
-            // A restore onto a machine without Kawari gives a blank flash: the bound file
-            // is the machine's own.
+            // A restore onto a machine without Kawari gives a blank flash: the file is the
+            // machine's own.
             let (_, fp) = kawari_image_paths(st);
             if let Some(f) = kawari_image_bytes(fp.as_deref(), None) {
                 let _ = st.session.machine.kawari_load_flash(&f);
@@ -15374,16 +15608,49 @@ fn kawari_sync(st: &mut State) -> bool {
     false
 }
 
-/// Spec 927 C1 — switch Kawari on or off on the running machine: pause, advance to the
-/// frame boundary (raster line 0), switch, run on — the model switch's way (spec 863 D5),
-/// never a power cycle. Off writes the dirty images back first. A powered-off machine only
-/// takes the setting; the power-on installs it.
-fn switch_session_kawari(st: &mut State, on: bool) -> Result<Value, String> {
+/// Spec 927 C3 — THE switch, on the session alone: write the dirty images back when Kawari
+/// goes out, advance to the frame boundary (raster line 0) on the one advance (breakpoints,
+/// observers, a JAM stop it and say so), then put Kawari in with the session's images or
+/// take it out. `session/kawari`, the monitor's `kawari on|off` (through
+/// [`switch_session_kawari`]) and a replay of a recording ([`MachineScenarioTarget`]) all
+/// end here, so the three cannot mean different things. The caller pauses and resumes.
+/// Returns what the write-back wrote (`Null` on the way in).
+fn kawari_switch_at_frame_boundary(st: &mut State, on: bool) -> Result<Value, String> {
+    let written = if on { Value::Null } else { kawari_persist_images(st, false) };
+    advance_to_frame_boundary(st)?;
+    if on {
+        kawari_install(st)?;
+    } else {
+        st.session.machine.set_kawari(false)?;
+    }
+    st.kawari.installed = on;
+    st.force_present_frame = true;
+    Ok(written)
+}
+
+/// Spec 927 — switch Kawari on or off on the running machine: pause, advance to the frame
+/// boundary, switch, run on — the model switch's way (spec 863 D5), never a power cycle. A
+/// powered-off machine only takes the setting; the power-on installs it.
+///
+/// `source` and `method` say who asked and through which door, for the input journal: an
+/// armed recording records the switch at the cycle it happened on (a frame boundary), so a
+/// replay switches at the same cycle — as a model switch is recorded (`note_model_switch`).
+pub(crate) fn switch_session_kawari(
+    st: &mut State,
+    on: bool,
+    source: &'static str,
+    method: &str,
+) -> Result<Value, String> {
     let mut out = json!({ "switched": false });
     if !st.session.powered {
-        out["switched"] = json!(st.kawari.installed != on);
+        let changed = st.kawari.installed != on;
+        out["switched"] = json!(changed);
         out["atPowerOn"] = json!(true);
         st.kawari.installed = on;
+        if changed {
+            let at = st.session.machine.clk;
+            note_kawari_switch(st, at, on, source, method, true);
+        }
         return Ok(out);
     }
     if on == st.session.machine.kawari_enabled() {
@@ -15392,25 +15659,34 @@ fn switch_session_kawari(st: &mut State, on: bool) -> Result<Value, String> {
     }
     // A rewound transport holds the machine; the anchors ahead describe the other VIC.
     transport_truncate_on_intervention(st);
-    if !on {
-        out["written"] = kawari_persist_images(st, false);
-    }
     let was_running = st.session.running;
     st.session.running = false;
-    let r = advance_to_frame_boundary(st).and_then(|()| {
-        if on {
-            kawari_install(st)
-        } else {
-            st.session.machine.set_kawari(false)
-        }
-    });
+    let r = kawari_switch_at_frame_boundary(st, on);
     st.session.running = was_running;
-    r?;
-    st.kawari.installed = on;
+    let written = r?;
+    if !on {
+        out["written"] = written;
+    }
     out["switched"] = json!(true);
-    out["switchedAt"] = json!(st.session.machine.clk);
-    st.force_present_frame = true;
+    let at = st.session.machine.clk;
+    out["switchedAt"] = json!(at);
+    note_kawari_switch(st, at, on, source, method, false);
     Ok(out)
+}
+
+/// Spec 927 C3 — record a Kawari switch in the armed input journal, at the cycle it
+/// happened: `detail.on`, and `atPowerOn` for a powered-off machine.
+fn note_kawari_switch(st: &mut State, cycle: u64, on: bool, source: &'static str, method: &str, at_power_on: bool) {
+    let Some(j) = st.input_journal.as_mut() else { return };
+    if j.entries.len() >= INPUT_JOURNAL_MAX {
+        j.dropped += 1;
+        return;
+    }
+    let mut detail = json!({ "on": on });
+    if at_power_on {
+        detail["atPowerOn"] = json!(true);
+    }
+    j.entries.push(InputJournalEntry { cycle, kind: "kawari", source, method: method.to_string(), detail });
 }
 
 /// The chip names of Kawari's `chip` field.
@@ -15424,20 +15700,23 @@ fn kawari_chip_name(chip: u8) -> &'static str {
     }
 }
 
-/// Spec 927 C1 — the facts about the two images, for `session/kawari` and
-/// `session/kawari_images`.
+/// Spec 927 — the facts about the two images, for `session/kawari` and
+/// `session/kawari_images`: each image's file (bound, or the default location with
+/// `default: true`), whether it exists, whether the image is dirty.
 fn kawari_images_json(st: &State) -> Value {
     let dirty = st.session.machine.kawari_images_dirty();
-    let one = |path: &Option<String>, d: Option<bool>| {
+    let [(ep, eb), (fp, fb)] = kawari_image_files(st);
+    let one = |path: &Option<String>, bound: bool, d: Option<bool>| {
         json!({
             "path": path,
+            "default": !bound && path.is_some(),
             "exists": path.as_deref().is_some_and(|p| std::path::Path::new(p).is_file()),
             "dirty": d,
         })
     };
     json!({
-        "eeprom": one(&st.kawari.eeprom_path, dirty.map(|d| d.0)),
-        "flash": one(&st.kawari.flash_path, dirty.map(|d| d.1)),
+        "eeprom": one(&ep, eb, dirty.map(|d| d.0)),
+        "flash": one(&fp, fb, dirty.map(|d| d.1)),
         "generation": st.session.machine.kawari_writable_generation(),
     })
 }
@@ -15763,6 +16042,8 @@ struct MachineTarget<'a> {
     full_machine: bool,
     /// Spec 863 — every model switch performed: `{ cycle, rasterLine, from, name }`.
     switches: Vec<Value>,
+    /// Spec 927 — every Kawari switch performed: `{ cycle, rasterLine, on }`.
+    kawari_switches: Vec<Value>,
 }
 
 impl<'a> trx64_core::scenario_player::ScenarioTarget for MachineTarget<'a> {
@@ -15806,23 +16087,48 @@ impl<'a> trx64_core::scenario_player::ScenarioTarget for MachineTarget<'a> {
         }
         Ok(row.timing.cycles_per_frame)
     }
+    /// Spec 927 — the Kawari switch a recording performed, on the bare machine: advanced to
+    /// the frame boundary on this target's own run path, then `set_kawari`. A bare machine
+    /// has no session, so its Kawari powers on with blank images.
+    fn switch_kawari(&mut self, on: bool) -> Result<(), String> {
+        if self.machine.kawari_enabled() == on {
+            return Ok(());
+        }
+        let full = self.full_machine;
+        advance_machine_to_frame_boundary(self.machine, |m| run_machine_budget(m, 1, full))?;
+        self.machine.set_kawari(on)?;
+        self.kawari_switches.push(json!({
+            "cycle": self.machine.clk,
+            "rasterLine": self.machine.vic.raster_line,
+            "on": on,
+        }));
+        Ok(())
+    }
 }
 
 /// The scenario-player replay target over the live STATE. Every input method is
 /// `MachineTarget`'s (one meaning for an input); only what needs the session stays here:
 /// `run_for` is a run through the one advance (`run_inline`: traces, observers, breakpoints)
-/// and the model switch goes through `switch_at_frame_boundary` (it also moves `session.model`).
+/// and the model switch goes through `switch_at_frame_boundary` (it also moves `session.model`),
+/// the Kawari switch through `kawari_switch_at_frame_boundary` (the session's images).
 struct MachineScenarioTarget<'a> {
     st: &'a mut State,
     /// Spec 863 — every model switch the replay performed: `{ cycle, from, name }`.
     switches: Vec<Value>,
+    /// Spec 927 — every Kawari switch the replay performed: `{ cycle, rasterLine, on }`.
+    kawari_switches: Vec<Value>,
 }
 
 impl<'a> MachineScenarioTarget<'a> {
     /// The input half of the session, as a machine target. Its `full_machine` is never
     /// consulted: the methods taken through it are the input ones.
     fn inputs(&mut self) -> MachineTarget<'_> {
-        MachineTarget { machine: &mut self.st.session.machine, full_machine: false, switches: Vec::new() }
+        MachineTarget {
+            machine: &mut self.st.session.machine,
+            full_machine: false,
+            switches: Vec::new(),
+            kawari_switches: Vec::new(),
+        }
     }
 }
 
@@ -15858,6 +16164,15 @@ impl<'a> trx64_core::scenario_player::ScenarioTarget for MachineScenarioTarget<'
             }));
         }
         Ok(row.timing.cycles_per_frame)
+    }
+    fn switch_kawari(&mut self, on: bool) -> Result<(), String> {
+        if self.st.session.machine.kawari_enabled() == on {
+            return Ok(());
+        }
+        kawari_switch_at_frame_boundary(self.st, on)?;
+        let m = &self.st.session.machine;
+        self.kawari_switches.push(json!({ "cycle": m.clk, "rasterLine": m.vic.raster_line, "on": on }));
+        Ok(())
     }
 }
 
@@ -15944,6 +16259,12 @@ fn scenario_steps_from_inputs(inputs: &[Value]) -> Vec<trx64_core::scenario_play
             // the row's name (or `{ name }`, the journal entry's detail).
             "model" => match payload.as_str().or_else(|| payload.get("name").and_then(|v| v.as_str())) {
                 Some(name) => ScenarioStepKind::Model { name: name.to_string() },
+                None => continue,
+            },
+            // Spec 927 — a Kawari switch, as the input journal recorded it: the payload is
+            // `true`/`false` (or `{ on }`, the journal entry's detail).
+            "kawari" => match payload.as_bool().or_else(|| payload.get("on").and_then(|v| v.as_bool())) {
+                Some(on) => ScenarioStepKind::Kawari { on },
                 None => continue,
             },
             _ => continue, // unknown input kind → skip (forward-compatible)
@@ -16314,10 +16635,12 @@ fn run_scenario(st: &mut State, scenario: &Value) -> Result<Value, String> {
     let mut target = MachineScenarioTarget {
         st: &mut *st,
         switches: Vec::new(),
+        kawari_switches: Vec::new(),
     };
     play_scenario(&mut target, &mut player, |t| t.st.session.machine.cpu6510.clk, end_clk)?;
 
     let switches = std::mem::take(&mut target.switches);
+    let kawari_switches = std::mem::take(&mut target.kawari_switches);
 
     // (4) Hash the end RAM (scenario.ts:165 — sha256(c64Bus.ram)).
     let end_clk_actual = st.session.machine.cpu6510.clk;
@@ -16335,6 +16658,9 @@ fn run_scenario(st: &mut State, scenario: &Value) -> Result<Value, String> {
         // Spec 863 — where the replay switched models, and what it ended on.
         "modelSwitches": switches,
         "model": st.session.machine.model().name,
+        // Spec 927 — where the replay switched the Kawari VIC-II, and what it ended with.
+        "kawariSwitches": kawari_switches,
+        "kawari": st.session.machine.kawari_enabled(),
     });
     // The live machine obeys its breakpoints, watchpoints and a JAM: a replay they stopped
     // ended where they stopped it, and says so.
@@ -16366,13 +16692,15 @@ pub(crate) struct InputJournalEntry {
     /// The master clock when the daemon applied it. NOT a wall-clock time and NOT a
     /// client timestamp — see the note on `State::input_journal`.
     cycle: u64,
-    /// `key` | `joystick` | `insert` — the three things a C64 can RECEIVE — and `model`.
+    /// `key` | `joystick` | `pot` | `insert` — the things a C64 can RECEIVE — and the two
+    /// switches, `model` and `kawari`.
     /// Scrubbing, rewinding and poking memory are things done TO the machine by an
     /// operator; a scenario that replayed them would not be replaying a session (Spec 814
     /// §8). A model switch is done to the machine too, but it changes what every later
     /// cycle and frame of the recording means, so a replay has to perform it: it is
     /// recorded at the cycle it happened on (a frame boundary), with `detail.name` the row
-    /// and `detail.from` the row before (Spec 863).
+    /// and `detail.from` the row before (Spec 863). A Kawari switch the same way, with
+    /// `detail.on` (Spec 927).
     kind: &'static str,
     /// `human` | `llm`. The session is SHARED, so a recording is what happened to this
     /// machine, all of it — and then says where each piece came from. Recording only the
@@ -17425,6 +17753,7 @@ fn sandbox_one(
     let mut played = 0usize;
     let mut skipped: Vec<Value> = Vec::new();
     let mut switches: Vec<Value> = Vec::new();
+    let mut kawari_switches: Vec<Value> = Vec::new();
     if inputs.is_empty() {
         if cycles > 0 {
             run_machine_budget(machine, cycles, full_machine);
@@ -17446,11 +17775,12 @@ fn sandbox_one(
         let n_steps = steps.len();
         // The sandbox's own run (D2) has no `at_frame` steps: every step is a cycle.
         let mut player = trx64_core::scenario_player::ScenarioPlayer::new(steps, machine.timing().cycles_per_frame);
-        let mut target = MachineTarget { machine, full_machine, switches: Vec::new() };
+        let mut target = MachineTarget { machine, full_machine, switches: Vec::new(), kawari_switches: Vec::new() };
         play_scenario(&mut target, &mut player, |t| t.machine.cpu6510.clk, start_clk.saturating_add(cycles))
             .map_err(|e| format!("sandbox/run: inputs: {e}"))?;
         played = n_steps - player.remaining();
         switches = std::mem::take(&mut target.switches);
+        kawari_switches = std::mem::take(&mut target.kawari_switches);
     }
     let mut summary = json!({
         "cycles": cycles,
@@ -17466,6 +17796,10 @@ fn sandbox_one(
     if !switches.is_empty() {
         summary["modelSwitches"] = Value::Array(switches);
         summary["model"] = json!(machine.model().name);
+    }
+    if !kawari_switches.is_empty() {
+        summary["kawariSwitches"] = Value::Array(kawari_switches);
+        summary["kawari"] = json!(machine.kawari_enabled());
     }
     // The folder is part of the run's result: a caller that cares about a written disk
     // fetches it from here. Absent when the run wrote nothing.
@@ -19298,6 +19632,29 @@ fn render_screenshot(machine: &trx64_core::Machine, scale: usize) -> (String, u3
     let png = rgba_to_png(ow as u32, oh as u32, &out);
     let url = format!("data:image/png;base64,{}", base64_encode(&png));
     (url, ow as u32, oh as u32)
+}
+
+/// Spec 927 — the picture at the display's shape, `scale` times: x is scaled by
+/// `scale / xscale`, where `xscale` is 2 for a Kawari canvas (768 wide, each pixel half a
+/// lores pixel) and 1 for the indexed one. `scale: 2` is 768×544 on PAL either way; on the
+/// Kawari canvas that keeps every hires pixel and doubles each line, as the board shows it.
+fn render_screenshot_display(machine: &trx64_core::Machine, scale: usize) -> (String, u32, u32) {
+    let scale = scale.max(1);
+    let xs = if machine.kawari_enabled() { 2 } else { 1 };
+    let (w, h, rgba) = machine.render_canvas_rgba();
+    let (ow, oh) = ((w * scale / xs).max(1), h * scale);
+    let mut out = vec![0u8; ow * oh * 4];
+    for y in 0..oh {
+        let sy = y / scale;
+        for x in 0..ow {
+            let sx = (x * xs / scale).min(w.saturating_sub(1));
+            let si = (sy * w + sx) * 4;
+            let di = (y * ow + x) * 4;
+            out[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+        }
+    }
+    let png = rgba_to_png(ow as u32, oh as u32, &out);
+    (format!("data:image/png;base64,{}", base64_encode(&png)), ow as u32, oh as u32)
 }
 
 /// Spec 769.5a — the downscale factor for a scrub-filmstrip thumbnail. 1:1 with
@@ -29102,33 +29459,44 @@ mod batch1_tests {
 mod kawari_c1_tests {
     use super::*;
 
-    fn state() -> SharedState {
+    /// A fresh directory for one state's default image location: `cargo test` must never
+    /// read or write the user's `~/.trx64/kawari`.
+    pub(super) fn default_dir() -> std::path::PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!("trx64_kawari_default_{}_{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    pub(super) fn state() -> SharedState {
         let st = Arc::new(Mutex::new(build_state(Session::new("integrated-1"), false)));
+        st.lock().unwrap().kawari.default_dir = KawariDefaultDir::At(default_dir());
         call(&st, "session/power", json!({ "op": "on" }));
         call(&st, "debug/pause", json!({ "source": "test" }));
         st
     }
 
-    fn call(state: &SharedState, method: &str, params: Value) -> Value {
+    pub(super) fn call(state: &SharedState, method: &str, params: Value) -> Value {
         let req = Request { jsonrpc: "2.0".into(), id: json!(1), method: method.into(), params };
         let resp = dispatch(req, state);
         assert!(resp.error.is_none(), "{method}: unexpected error {:?}", resp.error);
         resp.result.unwrap_or(Value::Null)
     }
 
-    fn call_err(state: &SharedState, method: &str, params: Value) -> String {
+    pub(super) fn call_err(state: &SharedState, method: &str, params: Value) -> String {
         let req = Request { jsonrpc: "2.0".into(), id: json!(1), method: method.into(), params };
         dispatch(req, state).error.expect("expected an error").message
     }
 
     /// The machine somewhere inside a frame, not on line 0.
-    fn mid_frame(st: &SharedState) {
+    pub(super) fn mid_frame(st: &SharedState) {
         let mut g = st.lock().unwrap();
         run_inline(&mut g, 5_000);
         assert_ne!(g.session.machine.vic.raster_line, 0, "the test needs a machine inside a frame");
     }
 
-    fn on(st: &SharedState) -> Value {
+    pub(super) fn on(st: &SharedState) -> Value {
         mid_frame(st);
         call(st, "session/kawari", json!({ "on": true }))
     }
@@ -29147,7 +29515,7 @@ mod kawari_c1_tests {
         out
     }
 
-    fn tmp(tag: &str) -> std::path::PathBuf {
+    pub(super) fn tmp(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("trx64_kawari_c1_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
@@ -29313,9 +29681,13 @@ mod kawari_c1_tests {
         call(&st, "session/power", json!({ "op": "on" }));
         assert_eq!(&st.lock().unwrap().session.machine.kawari_eeprom_image().unwrap()[..16], &[0x55u8; 16]);
 
-        // Unbound: the image stays in the session, nothing more goes to the file.
+        // Unbound: the default location takes over (spec 927 C3: a missing default is
+        // created with the session's image), nothing more goes to the old file.
         let r = call(&st, "session/kawari_images", json!({ "eeprom_path": null }));
-        assert!(r["images"]["eeprom"]["path"].is_null(), "{r}");
+        assert_eq!(r["images"]["eeprom"]["default"], true, "{r}");
+        let dp = r["images"]["eeprom"]["path"].as_str().expect("the default path").to_string();
+        assert!(dp.ends_with(KAWARI_EEPROM_FILE), "{r}");
+        assert_eq!(&std::fs::read(&dp).unwrap()[..16], &[0x55u8; 16], "created with the session's image");
 
         // An image that is too big is refused by name.
         let big = dir.join("big.eeprom");
@@ -29402,5 +29774,248 @@ mod kawari_c1_tests {
         assert_eq!(&g.session.machine.kawari_flash_image().unwrap()[..4], &[0x99u8; 4], "the machine's flash came along");
         drop(g);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Spec 927 C3 — the monitor's `kawari on|off` through the daemon's one switch (its run to
+/// the frame boundary, its images, its journal), a recorded switch replayed at its cycle,
+/// the VRAM forms of the file verbs, the display-shaped render, and the images' default
+/// location. In-process, on the embedded state; the default location is a fresh temp
+/// directory per state (`kawari_c1_tests::state`), never the user's `~/.trx64/kawari`. The
+/// scratch rule is proven against the binary in `tests/no_writeback.rs`.
+#[cfg(test)]
+mod kawari_c3_tests {
+    use super::kawari_c1_tests::{call, mid_frame, on, state, tmp};
+    use super::*;
+
+    fn mon(st: &SharedState, cmd: &str) -> String {
+        let r = call(st, "monitor/exec", json!({ "command": cmd }));
+        r.get("output").or_else(|| r.get("error")).and_then(|v| v.as_str()).unwrap_or("").to_string()
+    }
+
+    fn default_dir_of(st: &SharedState) -> std::path::PathBuf {
+        match &st.lock().unwrap().kawari.default_dir {
+            KawariDefaultDir::At(d) => d.clone(),
+            KawariDefaultDir::User => panic!("a test state must not use the user's directory"),
+        }
+    }
+
+    #[test]
+    fn the_monitor_switches_away_from_line_0_through_the_daemons_switch_and_journals_it() {
+        let st = state();
+        let dir = tmp("c3hook");
+        let ee = dir.join("k.eeprom");
+        let fl = dir.join("k.flash");
+        call(&st, "session/kawari_images", json!({
+            "eeprom_path": ee.to_string_lossy(), "flash_path": fl.to_string_lossy(),
+        }));
+        call(&st, "session/input_journal", json!({ "arm": true }));
+
+        mid_frame(&st);
+        let out = mon(&st, "kawari on");
+        assert!(out.starts_with("kawari: on at line 0"), "{out}");
+        let on_at = {
+            let g = st.lock().unwrap();
+            assert!(g.session.machine.kawari_enabled());
+            assert_eq!(g.session.machine.vic.raster_line, 0, "switched at the frame boundary");
+            assert!(g.kawari.installed, "the session's setting, as session/kawari sets it");
+            assert!(!g.session.running, "a paused machine stays paused");
+            g.session.machine.clk
+        };
+        // The daemon's switch, not the bare machine's: the bound files are in use.
+        assert_eq!(std::fs::read(&fl).unwrap().len(), 2 * 1024 * 1024, "the bound flash file was created");
+        assert_eq!(std::fs::read(&ee).unwrap().len(), 2048);
+        assert_eq!(mon(&st, "kawari on"), "kawari: already on");
+        assert_eq!(call(&st, "session/kawari", json!({}))["enabled"], true, "the door sees the same chip");
+
+        mid_frame(&st);
+        let out = mon(&st, "kawari off");
+        assert!(out.starts_with("kawari: off at line 0"), "{out}");
+        assert!(!st.lock().unwrap().session.machine.kawari_enabled());
+
+        let j = call(&st, "session/input_journal", json!({ "arm": false }));
+        let sw: Vec<Value> =
+            j["entries"].as_array().unwrap().iter().filter(|e| e["kind"] == json!("kawari")).cloned().collect();
+        assert_eq!(sw.len(), 2, "{j}");
+        assert_eq!(sw[0]["cycle"].as_u64(), Some(on_at), "journaled at the cycle it happened on");
+        assert_eq!(sw[0]["detail"]["on"], true);
+        assert_eq!(sw[1]["detail"]["on"], false);
+        assert_eq!((sw[0]["method"].clone(), sw[0]["source"].clone()), (json!("monitor/exec"), json!("human")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_breakpoint_on_the_way_stops_the_monitors_switch_and_says_so() {
+        let st = state();
+        mid_frame(&st);
+        // $C000: SEI; NOP ($C001); JMP $C001 — the breakpoint at $C001 is reached long
+        // before the raster wraps.
+        {
+            let mut g = st.lock().unwrap();
+            g.session.machine.poke(0xC000, &[0x78, 0xEA, 0x4C, 0x01, 0xC0]);
+            g.session.machine.c64_core.reg_pc = 0xC000;
+            assert_ne!(g.session.machine.vic.raster_line, 0);
+        }
+        mon(&st, "bk c001");
+        let out = mon(&st, "kawari on");
+        assert!(out.starts_with("kawari: ") && out.contains("stopped at $c001"), "{out}");
+        assert!(!st.lock().unwrap().session.machine.kawari_enabled(), "a stopped switch changes nothing");
+        assert!(!st.lock().unwrap().kawari.installed);
+    }
+
+    #[test]
+    fn a_recorded_kawari_switch_replays_at_the_same_cycle() {
+        let st = state();
+        let dir = tmp("c3rec");
+        let path = dir.join("start.c64re");
+        call(&st, "snapshot/dump", json!({ "path": path.to_string_lossy() }));
+        {
+            let mut g = st.lock().unwrap();
+            let read = trx64_core::native_snapshot::read_native_snapshot(&std::fs::read(&path).unwrap()).unwrap();
+            trx64_core::c64re_snapshot::restore_runtime_checkpoint(&mut g.session.machine, &read.checkpoint).unwrap();
+        }
+        let start = st.lock().unwrap().session.machine.cpu6510.clk;
+        let j0 = call(&st, "session/input_journal", json!({ "arm": true }));
+        run_inline(&mut st.lock().unwrap(), 30_000);
+        let r = call(&st, "session/kawari", json!({ "on": true, "source": "llm" }));
+        let switched_at = r["switchedAt"].as_u64().unwrap();
+        run_inline(&mut st.lock().unwrap(), 20_000);
+        let end = st.lock().unwrap().session.machine.cpu6510.clk;
+        let j = call(&st, "session/input_journal", json!({ "arm": false }));
+        let inputs: Vec<Value> = j["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == json!("kawari"))
+            .map(|e| json!({ "atCycle": e["cycle"], "kind": "kawari", "payload": e["detail"] }))
+            .collect();
+        assert_eq!(inputs.len(), 1, "{j}");
+        assert_eq!(j["entries"][0]["source"], json!("llm"));
+        let scenario = json!({
+            "id": "rec-kawari", "model": j0["model"], "startSnapshot": path.to_string_lossy(),
+            "cycleBudget": end - start, "inputs": inputs,
+        });
+        call(&st, "session/kawari", json!({ "on": false }));
+        let rep = call(&st, "runtime/scenario_run", json!({ "scenario": scenario }));
+        assert_eq!(rep["kawariSwitches"][0]["cycle"].as_u64(), Some(switched_at), "the same switch at the same cycle: {rep}");
+        assert_eq!(rep["kawariSwitches"][0]["rasterLine"], json!(0));
+        assert_eq!(rep["kawariSwitches"][0]["on"], json!(true));
+        assert_eq!(rep["kawari"], json!(true));
+        assert!(rep["modelSwitches"].as_array().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vram_bsave_bload_save_and_load_round_trip_and_refuse_without_kawari() {
+        let st = state();
+        let dir = tmp("c3vram");
+        let bin = dir.join("v.bin");
+        let prg = dir.join("v.prg");
+        let e = mon(&st, &format!("bsave vram \"{}\" 0000 000f", bin.display()));
+        assert!(e.contains("kawari on"), "{e}");
+        on(&st);
+        call(&st, "session/kawari_vram", json!({ "addr": 0x1000, "bytes": [1, 2, 3, 4] }));
+        let out = mon(&st, &format!("bsave vram \"{}\" 1000 1003", bin.display()));
+        assert!(out.starts_with("bsaved v.bin from vram: $1000..$1003 (4 bytes, raw)"), "{out}");
+        assert_eq!(std::fs::read(&bin).unwrap(), vec![1, 2, 3, 4]);
+        // Back in, elsewhere, wrapping at $FFFF.
+        let ram = |st: &SharedState| {
+            let g = st.lock().unwrap();
+            [0xfffe, 0xffff, 0x0000, 0x0001].map(|a: usize| g.session.machine.ram[a])
+        };
+        let ram_before = ram(&st);
+        let out = mon(&st, &format!("bload vram \"{}\" fffe", bin.display()));
+        assert!(out.contains("4 bytes -> vram $fffe..$0001"), "{out}");
+        {
+            let g = st.lock().unwrap();
+            let m = &g.session.machine;
+            assert_eq!([0xfffe, 0xffff, 0x0000, 0x0001].map(|a| m.kawari_read_vram(a).unwrap()), [1, 2, 3, 4]);
+        }
+        assert_eq!(ram(&st), ram_before, "a vram load writes VRAM, not RAM");
+        // The PRG forms: the load address is a1, a load goes to the header's address.
+        let out = mon(&st, &format!("save vram \"{}\" 1000 1003", prg.display()));
+        assert!(out.contains("from vram"), "{out}");
+        assert_eq!(std::fs::read(&prg).unwrap(), vec![0x00, 0x10, 1, 2, 3, 4]);
+        call(&st, "session/kawari_vram", json!({ "addr": 0x1000, "bytes": [0, 0, 0, 0] }));
+        let out = mon(&st, &format!("load vram \"{}\"", prg.display()));
+        assert!(out.starts_with("loaded v.prg into vram: $1000..$1003"), "{out}");
+        assert_eq!(st.lock().unwrap().session.machine.kawari_read_vram(0x1003), Some(4));
+        // A file called vram is a file when quoted.
+        let quoted = mon(&st, "bload \"vram\" 1000");
+        assert!(quoted.contains("no such file") && quoted.ends_with("vram"), "{quoted}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_display_shaped_render_is_768x544_for_both_pictures() {
+        let st = state();
+        let r = call(&st, "runtime/render_screen", json!({ "scale": 2, "display": true }));
+        assert_eq!((r["width"].clone(), r["height"].clone(), r.get("format").cloned()), (json!(768), json!(544), None));
+        on(&st);
+        run_inline(&mut st.lock().unwrap(), 2 * 19_656);
+        let r = call(&st, "runtime/render_screen", json!({ "scale": 2, "display": true }));
+        assert_eq!((r["width"].clone(), r["height"].clone()), (json!(768), json!(544)), "{r}");
+        assert_eq!(r["format"], "rgb");
+        let r = call(&st, "runtime/render_screen", json!({ "scale": 2 }));
+        assert_eq!((r["width"].clone(), r["height"].clone()), (json!(1536), json!(544)), "the canvas as it is");
+    }
+
+    #[test]
+    fn with_nothing_bound_the_images_use_the_default_location() {
+        let st = state();
+        let dir = default_dir_of(&st);
+        assert!(!dir.exists(), "the directory is made on first use");
+        on(&st);
+        let ee = dir.join(KAWARI_EEPROM_FILE);
+        let fl = dir.join(KAWARI_FLASH_FILE);
+        assert_eq!(std::fs::read(&ee).unwrap(), vec![0xffu8; 2048], "created with the erased EEPROM");
+        assert_eq!(std::fs::read(&fl).unwrap().len(), 2 * 1024 * 1024, "created with the blank flash");
+        let s = call(&st, "session/kawari", json!({}));
+        for (which, file) in [("eeprom", &ee), ("flash", &fl)] {
+            assert_eq!(s["images"][which]["default"], true, "{s}");
+            assert_eq!(s["images"][which]["exists"], true, "{s}");
+            assert_eq!(std::path::Path::new(s["images"][which]["path"].as_str().unwrap()), file.as_path(), "{s}");
+        }
+        // An existing default is what the next switch-on loads.
+        let img: Vec<u8> = (0..2048usize).map(|i| (i * 3) as u8).collect();
+        call(&st, "session/kawari", json!({ "on": false }));
+        std::fs::write(&ee, &img).unwrap();
+        on(&st);
+        assert_eq!(st.lock().unwrap().session.machine.kawari_eeprom_image().unwrap(), &img[..]);
+        // `persist` takes the image to the default file.
+        call(&st, "session/kawari_images", json!({ "eeprom_data": base64_encode(&[0x5au8; 8]) }));
+        let w = call(&st, "session/kawari_images", json!({ "persist": true }));
+        assert_eq!(std::path::Path::new(w["written"]["eeprom"]["path"].as_str().unwrap()), ee.as_path(), "{w}");
+        assert_eq!(&std::fs::read(&ee).unwrap()[..8], &[0x5au8; 8]);
+        assert_eq!(call(&st, "session/kawari", json!({}))["images"]["eeprom"]["default"], true, "still the default");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_explicit_bind_wins_over_the_default() {
+        let st = state();
+        let dir = default_dir_of(&st);
+        let own = tmp("c3bind").join("mine.eeprom");
+        std::fs::write(&own, vec![0x42u8; 2048]).unwrap();
+        call(&st, "session/kawari_images", json!({ "eeprom_path": own.to_string_lossy() }));
+        on(&st);
+        assert_eq!(st.lock().unwrap().session.machine.kawari_eeprom_image().unwrap(), &[0x42u8; 2048][..]);
+        assert!(!dir.join(KAWARI_EEPROM_FILE).exists(), "the bound EEPROM leaves the default alone");
+        assert!(dir.join(KAWARI_FLASH_FILE).exists(), "the unbound flash uses its default");
+        let s = call(&st, "session/kawari", json!({}));
+        assert_eq!(s["images"]["eeprom"]["default"], false, "{s}");
+        assert_eq!(s["images"]["flash"]["default"], true, "{s}");
+        let _ = std::fs::remove_dir_all(own.parent().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_users_default_is_trx64_kawari_beside_the_roms() {
+        let st = build_state(Session::new("integrated-1"), false);
+        assert_eq!(kawari_default_dir(&st), trx64_core::user_dir::user_kawari_dir());
+        if let (Some(k), Some(r)) = (trx64_core::user_dir::user_kawari_dir(), trx64_core::user_dir::user_rom_dir()) {
+            assert_eq!(k.parent(), r.parent(), "next to ~/.trx64/roms");
+            assert!(k.ends_with("kawari"));
+        }
     }
 }
