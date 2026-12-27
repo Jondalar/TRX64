@@ -216,8 +216,14 @@ impl<'a, 'o, 'w, 'h, O: Observer> C64Core6510Bus for FullScBus<'a, 'o, 'w, 'h, O
 
     /// CIA 1, CIA 2, IO1 and IO2 are bus cycles to a turbo CPU; the VIC, SID and colour
     /// RAM are fast; everything else is memory. Only where I/O is mapped.
+    ///
+    /// Spec 927 — a Kawari's own registers are bus cycles while it decodes them: its
+    /// ports, math, flags and `$D034` act once per 6510 bus cycle (the auto-increment, the
+    /// VRAM read in flight, the unlock sequence), and a turbo CPU must not hit them several
+    /// times in one. As trx64uk's `c64_turbo.v` `c_kx` (PORT.md patch 29): `$D030-$D03F`
+    /// and `$D02F` while unlocked, and any write to `$D03F` (the unlock sequence itself).
     #[inline]
-    fn turbo_access_kind(&self, addr: u16) -> u8 {
+    fn turbo_access_kind(&self, addr: u16, write: bool) -> u8 {
         use crate::c64_6510core::{
             TURBO_ACCESS_BUS, TURBO_ACCESS_FAST, TURBO_ACCESS_IO12, TURBO_ACCESS_MEMORY, TURBO_ACCESS_SID,
         };
@@ -229,6 +235,8 @@ impl<'a, 'o, 'w, 'h, O: Observer> C64Core6510Bus for FullScBus<'a, 'o, 'w, 'h, O
             TURBO_ACCESS_BUS
         } else if (0xd400..0xd800).contains(&addr) {
             TURBO_ACCESS_SID
+        } else if self.fb.kawari.as_deref().is_some_and(|k| k.turbo_bus_cycle(addr, write)) {
+            TURBO_ACCESS_BUS
         } else {
             TURBO_ACCESS_FAST
         }

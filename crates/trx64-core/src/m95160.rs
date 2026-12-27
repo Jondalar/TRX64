@@ -188,6 +188,62 @@ impl M95160 {
         self.generation += 1;
     }
 
+    /// The complete state as bytes (format version 1) for a checkpoint: the array, the ID
+    /// page and every serial register. The dirty flag and the generation are the host's
+    /// bookkeeping and are not part of it (a restore goes through [`restore_state`]).
+    ///
+    /// [`restore_state`]: Self::restore_state
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(1 + M95160_SIZE + M95160_PAGE * 2 + 40);
+        b.push(1u8);
+        b.extend_from_slice(&self.mem);
+        b.extend_from_slice(&self.id_page);
+        b.extend_from_slice(&[self.id_locked as u8, self.status, self.wel as u8, self.di]);
+        b.extend_from_slice(&self.busy_cycles.to_le_bytes());
+        b.extend_from_slice(&self.lines.to_bytes());
+        b.extend_from_slice(&self.cmd.to_le_bytes());
+        b.extend_from_slice(&self.arg_count.to_le_bytes());
+        b.extend_from_slice(&self.addr.to_le_bytes());
+        b.extend_from_slice(&self.page_buf);
+        b.extend_from_slice(&self.page_mask.to_le_bytes());
+        b.extend_from_slice(&self.page_count.to_le_bytes());
+        b.extend_from_slice(&self.unknown_commands.to_le_bytes());
+        b
+    }
+
+    /// Inverse of [`to_bytes`](Self::to_bytes); `None` for a wrong length or version.
+    /// The result is clean with generation 0.
+    pub fn from_bytes(b: &[u8]) -> Option<M95160> {
+        const LEN: usize = 1 + M95160_SIZE + M95160_PAGE + 4 + 4 + 7 + 2 + 4 + 4 + M95160_PAGE + 4 + 4 + 4;
+        if b.len() != LEN || b[0] != 1 {
+            return None;
+        }
+        let mut s = M95160::new();
+        let mut p = 1;
+        fn rd<'a>(b: &'a [u8], p: &mut usize, n: usize) -> &'a [u8] {
+            let r = &b[*p..*p + n];
+            *p += n;
+            r
+        }
+        let mut take = |n: usize| rd(b, &mut p, n);
+        s.mem.copy_from_slice(take(M95160_SIZE));
+        s.id_page.copy_from_slice(take(M95160_PAGE));
+        let f = take(4);
+        (s.id_locked, s.status, s.wel, s.di) = (f[0] != 0, f[1], f[2] != 0, f[3] & 1);
+        let u32_of = |x: &[u8]| u32::from_le_bytes([x[0], x[1], x[2], x[3]]);
+        s.busy_cycles = u32_of(take(4));
+        s.lines = SpiLines::from_bytes(take(7))?;
+        let c = take(2);
+        s.cmd = i16::from_le_bytes([c[0], c[1]]);
+        s.arg_count = u32_of(take(4));
+        s.addr = u32_of(take(4));
+        s.page_buf.copy_from_slice(take(M95160_PAGE));
+        s.page_mask = u32_of(take(4));
+        s.page_count = u32_of(take(4));
+        s.unknown_commands = u32_of(take(4));
+        Some(s)
+    }
+
     // ── internals ────────────────────────────────────────────────────────────────────────
     fn drive(&mut self, sel: u8, clk: u8, di: u8) {
         match self.lines.drive(sel, clk, di) {

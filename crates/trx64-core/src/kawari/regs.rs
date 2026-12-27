@@ -55,9 +55,9 @@ impl Kawari {
 
     /// `$D03F` as read: `{0, persist, overlay, eeprom_busy, port2 func, port1 func}`.
     pub(super) fn flags_read(&self) -> u8 {
-        // eeprom_busy (bit 4) is B3's EEPROM; never busy here.
         (self.flag_persist as u8) << 6
             | (self.flag_regs_overlay as u8) << 5
+            | (self.spi.eeprom_busy as u8) << 4
             | self.port_func[1] << 2
             | self.port_func[0]
     }
@@ -76,18 +76,15 @@ impl Kawari {
     }
 
     /// `$D034` as read: `{2'b0, persistence_lock, extensions_lock, spi_lock,
-    /// flash_verify_error, flash_busy, spi_q}` (H/registers_common.vi:1342-1362). The
-    /// three low bits are the SPI devices' (B3): idle here.
+    /// flash_verify_error, flash_busy, spi_q}` (H/registers_common.vi:1313-1330). The fork
+    /// reads the lock bits as 0 [927 §6.1.8].
     fn spi_read(&self) -> u8 {
         (self.persistence_lock as u8) << 5
             | (self.extensions_lock as u8) << 4
             | (self.spi_lock as u8) << 3
-            | self.b3_spi_status()
-    }
-
-    /// B3 — `flash_verify_error`, `flash_busy`, `spi_q` from the flash/EEPROM devices.
-    fn b3_spi_status(&self) -> u8 {
-        0
+            | (self.spi.flash_verify_error as u8) << 2
+            | (self.spi.flash_busy as u8) << 1
+            | self.spi_q() as u8
     }
 
     /// The VRAM address a port names: `{hi, lo} + idx` (H/registers_ram.vi:258, 540).
@@ -251,9 +248,9 @@ impl Kawari {
         }
     }
 
-    /// `$D034` store (H/registers_common.vi:1452-1525): the "SPI" guard sequence, then
-    /// a bulk flash command (bit 7) or the bit-bang lines. Both drive B3's devices. Taken
-    /// only while unlocked; "S" counts only from 0 [927 §6.1.8].
+    /// `$D034` store (H/registers_common.vi:1455-1515): the "SPI" guard sequence, then
+    /// a bulk flash command (bit 7) or the bit-bang lines (`spi.rs`). Taken only while
+    /// unlocked; "S" counts only from 0 [927 §6.1.8].
     fn spi_write(&mut self, v: u8) {
         if !self.spi_activated {
             match v {
@@ -279,18 +276,11 @@ impl Kawari {
             return;
         }
         if v & 0x80 != 0 {
-            self.b3_flash_bulk(v & 3);
+            self.flash_bulk_start(v & 3);
         } else {
-            self.b3_spi_lines(v & 0x0f);
+            self.spi_lines_write(v & 0x0f);
         }
     }
-
-    /// B3 — a bulk flash operation (`FLASH_WRITE` 01 / `FLASH_READ` 10): VRAM at
-    /// `{hi2, lo2}`, flash at `{idx1, hi1, lo1}`.
-    fn b3_flash_bulk(&mut self, _op: u8) {}
-
-    /// B3 — the bit-bang lines `{eeprom_s, spi_d, spi_c, flash_s}`.
-    fn b3_spi_lines(&mut self, _lines: u8) {}
 
     // ── Math ────────────────────────────────────────────────────────────────────────
 
@@ -423,18 +413,13 @@ impl Kawari {
             ov::CPU_START_LO => self.coproc.start_lo,
             ov::CPU_START_HI => self.coproc.start_hi,
             ov::CPU_CTRL => self.coproc.ctrl & 0x0f,
-            // A, X, Y, SP, P, PC lo/hi: the co-processor core's registers (B3).
-            0x23..=0x29 => self.b3_coproc_reg(idx),
-            // {5'b0, stalled, hold, ~reset}; stalled is the core's (B3).
-            ov::CPU_STATUS => (self.coproc.ctrl >> 2) & 0x02 | (!self.coproc.ctrl & 1),
+            // A, X, Y, SP, P, PC lo/hi: the co-processor core's registers.
+            0x23..=0x29 => self.coproc_reg(idx),
+            // {5'b0, stalled, hold, ~reset}.
+            ov::CPU_STATUS => self.coproc_status_reg(),
             ov::CPU_SPEED => self.coproc.speed & 3,
             _ => return None,
         })
-    }
-
-    /// B3 — the co-processor core's A/X/Y/SP/P/PC at overlay `$23-$29`.
-    fn b3_coproc_reg(&self, _idx: u8) -> u8 {
-        0
     }
 
     /// `write_ram` with the overlay on (H/registers_ram.vi:289-533). `from_cpu`: the
@@ -443,7 +428,7 @@ impl Kawari {
     /// sprite register. Palette, luma, phase, amplitude, blanking and burst writes go
     /// live only while the EEPROM bank is the live chip; they still persist into the
     /// selected bank. CHIP_MODEL is persisted only — the live chip changes at Kawari
-    /// power-on (B3). The fork makes the read-only registers writable, masks nothing
+    /// power-on (`Kawari::boot`). The fork makes the read-only registers writable, masks nothing
     /// and ignores the bank [927 §6.1.6, §6.1.7]; the masks here are the RTL's: 6 bits
     /// RGB and luma, 8 phase, 4 amplitude.
     pub(super) fn overlay_write(&mut self, idx: u8, v: u8, from_cpu: bool, persist: bool) {
@@ -536,8 +521,11 @@ impl Kawari {
     }
 
     /// `persist_eeprom` (H/registers_ram.vi:18-36): with the persist flag set, a
-    /// register write is saved — above `PER_CHIP_REG_START` into the selected bank's
-    /// page, else into page 0. The persistence jumper blocks all but CHIP_MODEL.
+    /// register write is queued for the EEPROM and `eeprom_busy` rises. `eeprom_w_addr`
+    /// is `{bank, reg}` above `PER_CHIP_REG_START`, else `{0, reg}`; the WRITE pass
+    /// (`spi.rs`) matches only its low byte and computes the chip address again (`reg <
+    /// $20` → page 0, else the bank selected then), as the RTL does. The persistence jumper
+    /// blocks all but CHIP_MODEL.
     fn persist_eeprom(&mut self, persist: bool, reg: u8, val: u8) {
         if !persist || (self.persistence_lock && reg != ov::CHIP_MODEL) {
             return;
@@ -547,11 +535,8 @@ impl Kawari {
         } else {
             reg as u16
         };
-        self.b3_eeprom_write(addr, val);
+        self.eeprom_write_request(addr, val);
     }
-
-    /// B3 — one byte into the EEPROM image.
-    fn b3_eeprom_write(&mut self, _addr: u16, _val: u8) {}
 }
 
 /// `divide.v` with `sign = 1`: divide the magnitudes, then negate quotient AND

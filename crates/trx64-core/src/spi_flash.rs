@@ -142,6 +142,17 @@ pub struct SpiFlash {
     w25: W25q16State,
 }
 
+impl std::fmt::Debug for SpiFlash {
+    /// The image is 2..16 MiB: only the type and the bookkeeping are printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpiFlash")
+            .field("flash_type", &self.flash_type)
+            .field("dirty", &self.dirty)
+            .field("unknown_commands", &self.unknown_commands)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SpiFlash {
     /// `spi_flash_set_image` — the image is padded/truncated to the device's capacity so
     /// the `addr & (size - 1)` masking below is always in bounds.
@@ -486,6 +497,25 @@ impl SpiLines {
     pub fn out(&self) -> u8 {
         self.out
     }
+    /// The line state as 7 bytes, for a checkpoint (spec 927 B3).
+    pub fn to_bytes(&self) -> [u8; 7] {
+        [self.sel, self.clk, self.in_shift, self.in_bits, self.out_shift, self.out_active as u8, self.out]
+    }
+    /// Inverse of [`to_bytes`](Self::to_bytes); `None` for a wrong length.
+    pub fn from_bytes(b: &[u8]) -> Option<SpiLines> {
+        if b.len() != 7 || b[3] > 7 {
+            return None;
+        }
+        Some(SpiLines {
+            sel: b[0] & 1,
+            clk: b[1] & 1,
+            in_shift: b[2],
+            in_bits: b[3],
+            out_shift: b[4],
+            out_active: b[5] != 0,
+            out: b[6] & 1,
+        })
+    }
     /// Queue the byte to clock out; its first bit appears on the next falling edge.
     pub fn set_out(&mut self, value: u8) {
         self.out_shift = value;
@@ -583,6 +613,9 @@ pub struct W25q16State {
     /// Remaining BUSY time in CPU cycles; 0 = ready.
     pub busy_cycles: u32,
     pub dirty: bool,
+    /// Monotonic count of programs and erases, for the host's auto-persist debounce (as
+    /// `M95160::writable_generation`). Bookkeeping, not part of [`to_bytes`](Self::to_bytes).
+    pub generation: u64,
 }
 
 impl W25q16State {
@@ -599,7 +632,47 @@ impl W25q16State {
             reset_enabled: false,
             busy_cycles: 0,
             dirty: false,
+            generation: 0,
         }
+    }
+
+    /// The serial state as bytes (format version 1), for a checkpoint (spec 927 B3). The
+    /// image, the dirty flag and the generation are not in it: they belong to the host's
+    /// persisted file.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = vec![1u8];
+        b.extend_from_slice(&self.lines.to_bytes());
+        b.push(self.di);
+        b.extend_from_slice(&self.cmd.to_le_bytes());
+        b.extend_from_slice(&self.arg_count.to_le_bytes());
+        b.extend_from_slice(&self.addr.to_le_bytes());
+        b.extend_from_slice(&self.page_buf);
+        b.extend_from_slice(&self.page_count.to_le_bytes());
+        b.extend_from_slice(&[self.wel as u8, self.reset_enabled as u8]);
+        b.extend_from_slice(&self.busy_cycles.to_le_bytes());
+        b
+    }
+
+    /// Inverse of [`to_bytes`](Self::to_bytes); `None` for a wrong length or version.
+    pub fn from_bytes(b: &[u8]) -> Option<W25q16State> {
+        const LEN: usize = 1 + 7 + 1 + 2 + 4 + 4 + W25_PAGE + 4 + 2 + 4;
+        if b.len() != LEN || b[0] != 1 {
+            return None;
+        }
+        let u32_at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        let mut s = W25q16State::new();
+        s.lines = SpiLines::from_bytes(&b[1..8])?;
+        s.di = b[8] & 1;
+        s.cmd = i16::from_le_bytes([b[9], b[10]]);
+        s.arg_count = u32_at(11);
+        s.addr = u32_at(15);
+        s.page_buf.copy_from_slice(&b[19..19 + W25_PAGE]);
+        let p = 19 + W25_PAGE;
+        s.page_count = u32_at(p);
+        s.wel = b[p + 4] != 0;
+        s.reset_enabled = b[p + 5] != 0;
+        s.busy_cycles = u32_at(p + 6);
+        Some(s)
     }
 }
 
@@ -659,6 +732,12 @@ impl SpiFlash {
         self.w25.dirty = false;
     }
 
+    /// The W25Q16JV's program/erase count, for an auto-persist debounce (0 for the GMod4
+    /// types).
+    pub fn writable_generation(&self) -> u64 {
+        self.w25.generation
+    }
+
     /// The W25Q16JV's serial state (mid-command included), without the image.
     pub fn w25_snapshot(&self) -> W25q16State {
         let mut s = self.w25.clone();
@@ -667,7 +746,9 @@ impl SpiFlash {
     }
 
     pub fn w25_restore(&mut self, s: &W25q16State) {
+        let generation = self.w25.generation;
         self.w25 = s.clone();
+        self.w25.generation = generation;
         self.dirty = s.dirty;
     }
 
@@ -796,6 +877,7 @@ impl SpiFlash {
                         self.data[base + i] &= self.w25.page_buf[i];
                     }
                     self.dirty = true;
+                    self.w25.generation += 1;
                     self.w25.busy_cycles = W25_PROGRAM_BUSY_CYCLES;
                 }
             }
@@ -804,6 +886,7 @@ impl SpiFlash {
                     let base = (self.w25.addr & mask & !(W25_SECTOR as u32 - 1)) as usize;
                     self.data[base..base + W25_SECTOR].fill(0xff);
                     self.dirty = true;
+                    self.w25.generation += 1;
                     self.w25.busy_cycles = W25_SECTOR_ERASE_BUSY_CYCLES;
                 }
             }

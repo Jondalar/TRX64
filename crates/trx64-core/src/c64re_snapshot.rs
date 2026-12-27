@@ -2323,9 +2323,14 @@ pub fn restore_runtime_checkpoint(
     restore_vic_provenance(m, cp.get("vicProvenance"));
     restore_turbo(m, cp.get("turbo"))?;
     restore_glue(m, cp.get("glue"));
-    // Spec 927 — a checkpoint without the node is a machine with Kawari off.
+    // Spec 927 — a checkpoint without the node is a machine with Kawari off. The flash
+    // image is not in the node: the machine's own goes on (kawari/checkpoint.rs).
     m.kawari = match cp.get("kawari") {
-        Some(n) if !n.is_null() => Some(Box::new(crate::kawari::restore_node(n)?)),
+        Some(n) if !n.is_null() => {
+            let mut k = crate::kawari::restore_node(n)?;
+            crate::kawari::carry_flash(&mut k, m.kawari.as_deref());
+            Some(Box::new(k))
+        }
         _ => None,
     };
     m.kawari_attach();
