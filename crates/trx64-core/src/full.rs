@@ -808,7 +808,7 @@ impl<'a> FullBus<'a> {
                     color_ram,
                     vbank,
                     romh,
-                    vram: Some(&k.vram),
+                    kawari: Some(&*k),
                 };
                 let ba = v.tick_g::<REC>(&view);
                 k.cycle(v, ram);
@@ -821,7 +821,7 @@ impl<'a> FullBus<'a> {
                 color_ram: &self.io[0x0800..0x0c00],
                 vbank,
                 romh,
-                vram: None,
+                kawari: None,
             };
             self.vic.steal_cycles_g::<REC>(&view)
         };
@@ -1307,7 +1307,7 @@ impl<'a> Bus for FullBus<'a> {
             color_ram: &self.io[0x0800..0x0c00],
             vbank,
             romh,
-            vram: self.kawari.as_deref().map(|k| &k.vram[..]),
+            kawari: self.kawari.as_deref(),
         };
         self.vic.tick(&view);
         self.kawari_cycle();
@@ -1684,7 +1684,7 @@ impl<'a> crate::reu::DmaBus for FullBus<'a> {
             color_ram: &self.io[0x0800..0x0c00],
             vbank,
             romh,
-            vram: self.kawari.as_deref().map(|k| &k.vram[..]),
+            kawari: self.kawari.as_deref(),
         };
         self.vic.tick(&view);
         self.kawari_cycle();

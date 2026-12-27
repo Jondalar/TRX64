@@ -512,7 +512,7 @@ fn run_vic(v: &mut VicII, k: &mut Kawari, ram: &mut Ram, chargen: &[u8; 0x1000],
             color_ram: &[0u8; 0x400],
             vbank,
             romh: None,
-            vram: Some(&k.vram),
+            kawari: Some(&*k),
         };
         v.tick(&view);
         k.cycle(v, ram);

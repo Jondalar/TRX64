@@ -145,10 +145,11 @@ pub struct VicMemView<'a> {
     /// the window (= VICE's non-NULL `ultimax_romh_phi1_ptr`). `None` on every ordinary
     /// machine, which is the condition the whole ultimax branch is gated on.
     pub romh: Option<&'a [u8]>,
-    /// Spec 927 — Kawari's 64 KiB video RAM, when the machine has a Kawari. `None` on
-    /// every stock machine. The VIC reads it only in a phi1 slot that carries a
-    /// VRAM→DRAM transfer (`KawariDmaPort`).
-    pub vram: Option<&'a [u8]>,
+    /// Spec 927 — the machine's Kawari, when it has one; `None` on every stock machine.
+    /// The VIC reads its video RAM in a phi1 slot that carries a VRAM→DRAM transfer
+    /// (`KawariDmaPort`), and its registers for the picture (part B2: the hires fetch,
+    /// the badline gate, the enhanced sprites, the draw — `kawari::video`).
+    pub kawari: Option<&'a crate::kawari::Kawari>,
 }
 
 impl<'a> VicMemView<'a> {
@@ -219,7 +220,7 @@ impl VicMemView<'static> {
     /// A view returning 0 for every read (no char ROM, flat zero colour RAM).
     #[inline]
     pub fn null() -> Self {
-        VicMemView { ram: &ZERO_RAM, char_rom: None, color_ram: &ZERO_RAM[..0x400], vbank: 0, romh: None, vram: None }
+        VicMemView { ram: &ZERO_RAM, char_rom: None, color_ram: &ZERO_RAM[..0x400], vbank: 0, romh: None, kawari: None }
     }
 }
 
@@ -1488,6 +1489,11 @@ pub struct VicII {
     pub glue: crate::glue::GlueLogic,
     /// Spec 927 — the Kawari DRAM↔VRAM slot hook. Disarmed on every stock machine.
     pub kawari_dma: KawariDmaPort,
+    /// Spec 927 B2 — Kawari's picture state (hires counters, fetch latches, pixel pipe,
+    /// sprite planes, palette latch, the 1040-wide RGB frames). `None` on every stock
+    /// machine, and then every hook below is one untaken branch; `Kawari::attach` puts
+    /// it here.
+    pub kw: Option<Box<crate::kawari::video::KawariVideo>>,
 }
 
 impl Default for VicII {
@@ -1632,6 +1638,7 @@ impl VicII {
             irq_line: false,
             ba_low_flag: false,
             kawari_dma: KawariDmaPort::default(),
+            kw: None,
             last_steal_on_bus: 0,
             // Per-cycle fetch results.
             gbuf: 0,
@@ -1961,9 +1968,16 @@ impl VicII {
     // =========================================================================
 
     /// PORT OF: vicii-cycle.c:51 check_badline.
+    ///
+    /// Spec 927 — with a Kawari the badline also needs `!hires_enabled ||
+    /// hires_allow_bad` (H/vicii.v:562), and the matrix leaves idle only on a badline
+    /// (H/matrix.v:80-83): with hires on and badlines not allowed the VIC steals nothing
+    /// and stays idle. The fork clears idle on the YSCROLL match alone [927 §6.1.9].
     #[inline]
-    fn check_badline(&mut self) {
-        if (self.raster_line & 7) == self.ysmooth as u16 {
+    fn check_badline(&mut self, mem: &VicMemView) {
+        if (self.raster_line & 7) == self.ysmooth as u16
+            && mem.kawari.is_none_or(|k| k.legacy_badline_allowed())
+        {
             self.bad_line = true;
             self.idle_state = false;
         } else {
@@ -2063,6 +2077,13 @@ impl VicII {
         // complete at its vsync line, not here (see `vicii_cycle_end_of_line`).
         if !self.window.wraps() {
             std::mem::swap(&mut self.dbuf, &mut self.displayed);
+            if let Some(kw) = self.kw.as_deref_mut() {
+                kw.swap_frames();
+            }
+        }
+        // Spec 927 B2 — Kawari's counters restart and its blink counter steps.
+        if let Some(kw) = self.kw.as_deref_mut() {
+            kw.start_of_frame();
         }
         // light_pen.triggered = 0 / retrigger — deferred (light pen not modeled).
     }
@@ -2077,6 +2098,9 @@ impl VicII {
         if let Some(vsync) = self.window.vsync_line() {
             if self.raster_line + 1 == vsync {
                 std::mem::swap(&mut self.dbuf, &mut self.displayed);
+                if let Some(kw) = self.kw.as_deref_mut() {
+                    kw.swap_frames();
+                }
             }
         }
         if self.raster_line == self.screen_height - 1 {
@@ -2178,6 +2202,16 @@ impl VicII {
         // vicii-cycle.c:402 cycle_phi1_fetch — the Phi1 fetch: graphics/idle-gfx
         // (→ gbuf), sprite pointer/data (→ sprite[].pointer/data), refresh, or idle.
         // Stores last_read_phi1 + advances the vc/vmli/mc counters.
+        // Spec 927 B2 — Kawari's phi1 hires fetch, cycles 15..=54 (F/vicii-cycle.c:151;
+        // H/hires_addressgen.v: cycle 14 phi2 … cycle 54 phi1), before the VIC's own.
+        if let Some(k) = mem.kawari {
+            if (15..=54).contains(&self.raster_cycle) {
+                let d018 = self.regs[R_MEM_PTR as usize];
+                if let Some(kw) = self.kw.as_deref_mut() {
+                    kw.fetch(k, 1, d018);
+                }
+            }
+        }
         self.cycle_phi1_fetch(self.cycle_flags, mem);
 
         // vicii-cycle.c:405 check_hborder.
@@ -2191,7 +2225,7 @@ impl VicII {
         // vicii-cycle.c:411 vicii_draw_cycle — the per-cycle pixel + sprite draw.
         // Writes 8 pixels into `dbuf` and accumulates sprite collisions. Uses
         // `cycle_flags_pipe` (the PREVIOUS cycle's flags) — the draw lags one cycle.
-        crate::vic_draw::vicii_draw_cycle(self);
+        crate::vic_draw::vicii_draw_cycle(self, mem.kawari);
 
         // vicii-cycle.c:414-425 — collision-register clear initiated by $d01e/$d01f.
         match self.clear_collisions {
@@ -2274,7 +2308,7 @@ impl VicII {
         }
         // vicii-cycle.c:529-531 — badline check.
         if self.allow_bad_lines {
-            self.check_badline();
+            self.check_badline(mem);
         }
         // vicii-cycle.c:534-538 VSP bug — disabled (vsp_bug_enabled=0), no effect.
 
@@ -2295,6 +2329,14 @@ impl VicII {
             if !self.idle_state || self.bad_line {
                 self.rc = (self.rc + 1) & 0x7;
                 self.idle_state = false;
+            }
+        }
+        // Spec 927 B2 — Kawari's hires matrix counters (H/hires_matrix.v; F/vicii-cycle.c
+        // `vicii_cycle`): `hires_badline`, VC at cycle 13, RC/idle at cycle 57.
+        if mem.kawari.is_some() {
+            let (line, ys, cyc) = (self.raster_line, self.ysmooth, self.raster_cycle);
+            if let Some(kw) = self.kw.as_deref_mut() {
+                kw.line_logic(line, ys, cyc);
             }
         }
 
@@ -2321,6 +2363,15 @@ impl VicII {
         // and colour RAM via mem.color_ram.
         if self.bad_line && cycle_may_fetch_c(self.cycle_flags) {
             self.vicii_fetch_matrix(mem);
+        }
+        // Spec 927 B2 — Kawari's phi2 hires fetch, cycles 14..=53 (F/vicii-cycle.c:191).
+        if let Some(k) = mem.kawari {
+            if (14..=53).contains(&self.raster_cycle) {
+                let d018 = self.regs[R_MEM_PTR as usize];
+                if let Some(kw) = self.kw.as_deref_mut() {
+                    kw.fetch(k, 0, d018);
+                }
+            }
         }
 
         // vicii-cycle.c:605 — clear internal Phi2 bus.
@@ -2590,6 +2641,7 @@ impl VicII {
     #[inline]
     fn sprite_dma_cycle_0(&mut self, i: usize, mem: &VicMemView) {
         let mut sprdata = self.last_bus_phi2 as u32;
+        let mc = self.sprite[i].mc;
         if self.sprite_dma & (1 << i) != 0 {
             if self.prefetch_cycles == 0 {
                 let addr =
@@ -2597,6 +2649,9 @@ impl VicII {
                 sprdata = mem.vic_phi2(addr) as u32;
             }
             self.sprite[i].mc = (self.sprite[i].mc + 1) & 0x3f;
+        }
+        if let Some(k) = mem.kawari {
+            sprdata = self.kawari_sprite_planes(k, i, 16, mc, sprdata as u8) as u32;
         }
         self.sprite[i].data &= 0x00ffff;
         self.sprite[i].data |= sprdata << 16;
@@ -2606,6 +2661,7 @@ impl VicII {
     #[inline]
     fn sprite_dma_cycle_2(&mut self, i: usize, mem: &VicMemView) {
         let mut sprdata = self.last_bus_phi2 as u32;
+        let mc = self.sprite[i].mc;
         if self.sprite_dma & (1 << i) != 0 {
             if self.prefetch_cycles == 0 {
                 let addr =
@@ -2613,6 +2669,9 @@ impl VicII {
                 sprdata = mem.vic_phi2(addr) as u32;
             }
             self.sprite[i].mc = (self.sprite[i].mc + 1) & 0x3f;
+        }
+        if let Some(k) = mem.kawari {
+            sprdata = self.kawari_sprite_planes(k, i, 0, mc, sprdata as u8) as u32;
         }
         self.sprite[i].data &= 0xffff00;
         self.sprite[i].data |= sprdata;
@@ -2668,7 +2727,7 @@ impl VicII {
         let p = &mut self.kawari_dma;
         let a14 = p.addr & 0x3fff;
         let data = if p.to_dram {
-            mem.vram.map(|v| v[p.src as usize]).unwrap_or(0xff)
+            mem.kawari.map(|k| k.vram[p.src as usize]).unwrap_or(0xff)
         } else {
             mem.vic_phi1(a14)
         };
@@ -2760,6 +2819,7 @@ impl VicII {
     #[inline]
     fn vicii_fetch_sprite_dma_1(&mut self, i: usize, mem: &VicMemView) -> u8 {
         let sprdata: u32;
+        let mc = self.sprite[i].mc;
         if self.sprite_dma & (1 << i) != 0 {
             let addr =
                 ((self.sprite[i].pointer as u16) << 6).wrapping_add(self.sprite[i].mc as u16);
@@ -2768,9 +2828,29 @@ impl VicII {
         } else {
             sprdata = mem.vic_phi1(0x3fff) as u32; // vicii_fetch_idle.
         }
+        // Spec 927 B2 — the bus carries the DRAM byte; the shift register the OR of the
+        // enhanced sprite's planes.
+        let shifted = match mem.kawari {
+            Some(k) => self.kawari_sprite_planes(k, i, 8, mc, sprdata as u8) as u32,
+            None => sprdata,
+        };
         self.sprite[i].data &= 0xff00ff;
-        self.sprite[i].data |= sprdata << 8;
+        self.sprite[i].data |= shifted << 8;
         sprdata as u8
+    }
+
+    /// Spec 927 B2 — an enhanced sprite's extra planes at one of its data accesses
+    /// (`kawari::video::KawariVideo::sprite_plane_fetch`). `mc` is the counter before
+    /// the access stepped it.
+    #[cold]
+    fn kawari_sprite_planes(&mut self, k: &crate::kawari::Kawari, i: usize, shift: u32, mc: u8, sprdata: u8) -> u8 {
+        let dma = self.sprite_dma & (1 << i) != 0;
+        let mc_bit = self.regs[0x1c] & (1 << i) != 0;
+        let pointer = self.sprite[i].pointer;
+        match self.kw.as_deref_mut() {
+            Some(kw) => kw.sprite_plane_fetch(k, i, shift, dma, mc_bit, pointer, mc, sprdata),
+            None => sprdata,
+        }
     }
 
     /// PORT OF: vicii-fetch.c:192 vicii_fetch_matrix — the Phi2 c-access. Stores
@@ -3354,7 +3434,7 @@ mod tests {
             color_ram: &ram[0xd800..0xdc00],
             vbank: 0,
             romh: Some(&romh),
-            vram: None,
+            kawari: None,
         };
         assert_eq!(v.vic_phi1(0x3000), 0xbb, "the window starts at the cart's $F000");
         assert_eq!(v.vic_phi1(0x3fff), 0xcc);
@@ -3376,7 +3456,7 @@ mod tests {
                 color_ram: &ram[0xd800..0xdc00],
                 vbank: bank * 0x4000,
                 romh: Some(&romh),
-                vram: None,
+                kawari: None,
             };
             assert_eq!(v.vic_phi1(0x3234), 0x77, "bank {bank} reaches the cart too");
         }
@@ -3399,7 +3479,7 @@ mod tests {
             color_ram: &ram[0xd800..0xdc00],
             vbank: 0,
             romh: None,
-            vram: None,
+            kawari: None,
         };
         assert_eq!(plain.vic_phi1(0x1000), 0x99, "an ordinary C64 sees CHARGEN here");
 
@@ -3419,7 +3499,7 @@ mod tests {
             color_ram: &ram[0xd800..0xdc00],
             vbank: 0,
             romh: None,
-            vram: None,
+            kawari: None,
         };
         assert_eq!(v.vic_phi1(0x1000), 0x99, "CHARGEN in banks 0 and 2");
         assert_eq!(v.vic_phi1(0x9000), 0x99);

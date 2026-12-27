@@ -422,7 +422,7 @@ impl<'a> Bus for VicBus<'a> {
             vbank: 0,
             // The chip-isolated bus has no expansion port, so no ultimax and no cart.
             romh: None,
-            vram: None,
+            kawari: None,
         };
         self.vic.tick(&view);
     }
@@ -437,7 +437,7 @@ impl<'a> Bus for VicBus<'a> {
             vbank: 0,
             // The chip-isolated bus has no expansion port, so no ultimax and no cart.
             romh: None,
-            vram: None,
+            kawari: None,
         };
         self.vic.steal_cycles(&view)
     }
@@ -1650,7 +1650,11 @@ impl Machine {
         // The Ultimate's turbo settings are the firmware's, not the C64's; the reset clears
         // only the C64-side `$D030`/`$D031`, which then hold what the mode says.
         let (regs_en, prefer, table) = (self.vic.u64_regs_en, self.vic.u64_speed_prefer, self.vic.u64_speed_table);
+        // Spec 927 B2 — Kawari's picture state is Kawari's, not the VIC's: no assignment to
+        // it in the RTL's C64-reset path, so its counters, blink phase and frames ride over.
+        let kw = self.vic.kw.take();
         self.vic = VicII::new_for(self.model);
+        self.vic.kw = kw;
         self.vic.speed_profile = profile;
         self.vic.u64_regs_en = regs_en;
         self.vic.u64_speed_prefer = prefer;
@@ -2412,7 +2416,7 @@ impl Machine {
                 color_ram: &self.io_shadow[0x0800..0x0c00],
                 vbank,
                 romh,
-                vram: self.kawari.as_deref().map(|k| &k.vram[..]),
+                kawari: self.kawari.as_deref(),
             };
             self.vic.tick(&view);
             if let Some(k) = self.kawari.as_deref_mut() {
@@ -3152,8 +3156,54 @@ impl Machine {
     /// output: sprite multiplexing, border sprites, and mid-line raster effects all
     /// render correctly (the prior static single-pass render could not). Returns
     /// (width, height, rgba).
+    ///
+    /// Spec 927 — with Kawari on, the picture is Kawari's RGB frame and the canvas is
+    /// twice as wide (PAL 768×272, NTSC 768×247).
     pub fn render_canvas_rgba(&self) -> (usize, usize, Vec<u8>) {
-        render::index_buffer_to_canvas_rgba(&self.vic.displayed[..], &self.model.window)
+        match self.vic.kw.as_deref() {
+            Some(kw) if self.kawari.is_some() => {
+                let c = self.render_canvas_of(kawari::video::Frame::Rgb1040(&kw.displayed));
+                (c.width(), c.height(), c.to_rgba())
+            }
+            _ => render::index_buffer_to_canvas_rgba(&self.vic.displayed[..], &self.model.window),
+        }
+    }
+
+    /// Spec 927 — which frame is the picture: [`kawari::video::FrameFormat::Indexed520`]
+    /// with Kawari off, [`kawari::video::FrameFormat::Rgb1040`] with Kawari on.
+    pub fn frame_format(&self) -> kawari::video::FrameFormat {
+        self.displayed_frame().format()
+    }
+
+    /// Spec 927 — the last completed frame, whole (not cropped): the VIC's 520-wide index
+    /// frame with Kawari off, Kawari's 1040-wide RGB frame with Kawari on.
+    pub fn displayed_frame(&self) -> kawari::video::Frame<'_> {
+        match self.vic.kw.as_deref() {
+            Some(kw) if self.kawari.is_some() => kawari::video::Frame::Rgb1040(&kw.displayed),
+            _ => kawari::video::Frame::Indexed520(&self.vic.displayed[..]),
+        }
+    }
+
+    /// Spec 927 — the picture cropped to the model's canvas, in its own format: indexed
+    /// 384 wide with Kawari off (what [`render_canvas_indices`](Self::render_canvas_indices)
+    /// returns), RGB 768 wide with Kawari on. The door for every consumer that has to
+    /// show a Kawari picture (stream, FFI, CLI, screenshots).
+    pub fn render_canvas(&self) -> kawari::video::Canvas {
+        self.render_canvas_of(self.displayed_frame())
+    }
+
+    /// Crop a whole frame to the model's canvas.
+    pub fn render_canvas_of(&self, frame: kawari::video::Frame<'_>) -> kawari::video::Canvas {
+        match frame {
+            kawari::video::Frame::Indexed520(fb) => {
+                let (width, height, indices) = render::index_buffer_to_canvas_indices(fb, &self.model.window);
+                kawari::video::Canvas::Indexed { width, height, indices }
+            }
+            kawari::video::Frame::Rgb1040(fb) => {
+                let (width, height, rgb) = kawari::video::rgb_buffer_to_canvas(fb, &self.model.window);
+                kawari::video::Canvas::Rgb { width, height, rgb }
+            }
+        }
     }
 
     /// Render the displayed frame as raw 4-bit COLOUR INDICES (the model's canvas, one
@@ -3162,6 +3212,9 @@ impl Machine {
     /// but un-palettized (the consumer applies [`render::COLODORE`]). Used by the
     /// daemon's live A/V WS push (ADR-073); additive, no byte-exact path touched.
     /// Returns (width, height, indices).
+    ///
+    /// Spec 927 — with Kawari on this is the VIC's lores layer (no hires pixels, no
+    /// Kawari palette), not the picture; show [`render_canvas`](Self::render_canvas).
     pub fn render_canvas_indices(&self) -> (usize, usize, Vec<u8>) {
         render::index_buffer_to_canvas_indices(&self.vic.displayed[..], &self.model.window)
     }

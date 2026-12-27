@@ -203,12 +203,18 @@ struct RingEntry {
 /// they are worth the same treatment.
 ///
 /// `kawari.vram` (spec 927) is there only when the machine has Kawari on; it takes a
-/// second slot of the slab (see [`slots_of`]).
-const RAW_SLOTS: [&str; 4] = [
+/// second slot of the slab (see [`slots_of`]). `kawari.fb` / `kawari.fbStable` are
+/// Kawari's two RGB frames (1040 × 312 × 3 = 973,440 bytes each): like the VIC's
+/// framebuffers they come only with an explicit full capture — every per-frame anchor
+/// omits them (Spec 807 §4.1) — and are held raw, charged at their real length, so the
+/// anchor estimate the byte bound is sized from does not include them.
+const RAW_SLOTS: [&str; 6] = [
     "ram",
     "vicPresentation.literalPortFb",
     "vicPresentation.literalPortFbStable",
     "kawari.vram",
+    "kawari.fb",
+    "kawari.fbStable",
 ];
 
 /// Spec 927 — the slots an entry holds: one for RAM, one more for Kawari's VRAM.
@@ -499,6 +505,17 @@ impl RuntimeCheckpointRing {
                 return Err(format!(
                     "[checkpoint] capture: literalPortFbStable must be {FB_BYTES} bytes, got {n}"
                 ));
+            }
+        }
+        // Spec 927 B2 — Kawari's RGB frames, likewise optional and of one size.
+        for path in ["kawari.fb", "kawari.fbStable"] {
+            if let Some(n) = ta_len(raw_slot_get(&payload, path)) {
+                if n != crate::kawari::video::KW_FB_BYTES {
+                    return Err(format!(
+                        "[checkpoint] capture: {path} must be {} bytes, got {n}",
+                        crate::kawari::video::KW_FB_BYTES
+                    ));
+                }
             }
         }
 

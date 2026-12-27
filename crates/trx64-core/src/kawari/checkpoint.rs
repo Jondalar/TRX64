@@ -33,3 +33,39 @@ pub fn restore_node(node: &serde_json::Value) -> Result<Kawari, String> {
     k.vram = vram;
     Ok(k)
 }
+
+/// Spec 927 B2 — the picture state into the `"kawari"` node: `video` (counters, fetch
+/// latches, pixel pipe, sprite planes, palette latch — `video::KawariVideo` as serde
+/// writes it) and, unless `omit_framebuffer` (Spec 807: the per-frame producers leave
+/// the frames out), the two RGB frames as `fb` / `fbStable` blobs — raw slots of the
+/// checkpoint ring, 1040 × 312 × 3 bytes each.
+pub fn capture_video(node: &mut serde_json::Value, vic: &crate::vic::VicII, omit_framebuffer: bool) {
+    let (Some(o), Some(kw)) = (node.as_object_mut(), vic.kw.as_deref()) else {
+        return;
+    };
+    o.insert("video".into(), serde_json::to_value(kw).unwrap_or(serde_json::Value::Null));
+    if !omit_framebuffer {
+        o.insert("fb".into(), ta_u8(&kw.dbuf));
+        o.insert("fbStable".into(), ta_u8(&kw.displayed));
+    }
+}
+
+/// Spec 927 B2 — put the picture state of a `"kawari"` node on the VIC. A node without
+/// `video` (written before B2) gives a fresh one; a frame blob of the wrong size is
+/// left out (the frame then stays black until the next frame is drawn).
+pub fn restore_video(node: &serde_json::Value, vic: &mut crate::vic::VicII) -> Result<(), String> {
+    let mut kw: video::KawariVideo = match node.get("video") {
+        Some(v) if !v.is_null() => {
+            serde_json::from_value(v.clone()).map_err(|e| format!("restore kawari.video: {e}"))?
+        }
+        _ => video::KawariVideo::new(),
+    };
+    if let Some(fb) = node.get("fb").and_then(ta_u8_decode).filter(|v| v.len() == video::KW_FB_BYTES) {
+        kw.dbuf = fb;
+    }
+    if let Some(fb) = node.get("fbStable").and_then(ta_u8_decode).filter(|v| v.len() == video::KW_FB_BYTES) {
+        kw.displayed = fb;
+    }
+    vic.kw = Some(Box::new(kw));
+    Ok(())
+}

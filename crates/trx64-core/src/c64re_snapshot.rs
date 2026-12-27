@@ -1764,7 +1764,10 @@ pub fn capture_runtime_checkpoint_with(
     // Spec 927 — Kawari, only when it is on: its registers, engines and the 64 KiB VRAM
     // (a raw slot of the checkpoint ring).
     if let Some(k) = m.kawari.as_deref() {
-        tree["kawari"] = crate::kawari::capture_node(k);
+        let mut node = crate::kawari::capture_node(k);
+        // B2 — the picture state, and the RGB frames unless the capture leaves frames out.
+        crate::kawari::capture_video(&mut node, &m.vic, omit_framebuffer);
+        tree["kawari"] = node;
     }
     // Spec 871 — drive position B. Omitted while B is as a machine is built (off, no
     // disk, stock part), so every checkpoint of a one-drive machine is the one it was.
@@ -2325,7 +2328,11 @@ pub fn restore_runtime_checkpoint(
     restore_glue(m, cp.get("glue"));
     // Spec 927 — a checkpoint without the node is a machine with Kawari off.
     m.kawari = match cp.get("kawari") {
-        Some(n) if !n.is_null() => Some(Box::new(crate::kawari::restore_node(n)?)),
+        Some(n) if !n.is_null() => {
+            let k = crate::kawari::restore_node(n)?;
+            crate::kawari::restore_video(n, &mut m.vic)?;
+            Some(Box::new(k))
+        }
         _ => None,
     };
     m.kawari_attach();

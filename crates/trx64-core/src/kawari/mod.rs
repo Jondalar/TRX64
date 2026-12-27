@@ -28,10 +28,15 @@
 //! the I/O dispatch ([`io_read`], [`io_write`], [`io_peek`]) and the per-cycle step the
 //! bus runs after each VIC tick ([`Kawari::cycle`]).
 //!
+//! # The picture (B2)
+//!
+//! The hires fetch and counters, the badline gate, modes 0-4, the enhanced MC chars and
+//! sprites, the hires collisions and the RGB palette resolved per pixel are in
+//! [`video`]; the VIC runs them from its tick and draw on the state `attach` gives it.
+//!
 //! # Not in B1
 //!
-//! The hires fetch and picture, the runtime palette lookup, enhanced MC/sprites and
-//! collisions (B2); the co-processor core, the EEPROM and its persistence, `$D034`'s
+//! The co-processor core, the EEPROM and its persistence, `$D034`'s
 //! SPI devices and bulk flash, the chip model at Kawari power-on (B3). Their registers
 //! are decoded, stored and read back here, and the places that drive them are hooks
 //! named `b3_*`.
@@ -41,8 +46,11 @@ mod engines;
 mod regs;
 #[cfg(test)]
 mod tests;
+pub mod video;
+#[cfg(test)]
+mod video_tests;
 
-pub use checkpoint::{capture_node, restore_node};
+pub use checkpoint::{capture_node, capture_video, restore_node, restore_video};
 
 use serde::{Deserialize, Serialize};
 
@@ -440,10 +448,14 @@ impl Kawari {
     fn b3_reload_from_eeprom(&mut self) {}
 
     /// Put the VIC's half back after the VIC was rebuilt or restored: the DMA slot hook
-    /// from the transfer in progress. IDMA/EDMA are the VIC's register bits and go with
-    /// it (a C64 reset rebuilds the VIC, as VICE's `vicii_reset` does).
+    /// from the transfer in progress, and the picture state (B2, `video::KawariVideo`)
+    /// if the VIC has none yet. IDMA/EDMA are the VIC's register bits and go with it (a
+    /// C64 reset rebuilds the VIC, as VICE's `vicii_reset` does).
     pub fn attach(&self, vic: &mut VicII) {
         self.sync_dma_port(vic);
+        if vic.kw.is_none() {
+            vic.kw = Some(Box::new(video::KawariVideo::new()));
+        }
     }
 
     /// Spec 927 — the per-cycle step, run by the bus right after each VIC tick (the
@@ -687,7 +699,10 @@ impl crate::Machine {
                 k.attach(&mut self.vic);
                 self.delta_ring.enable_space_records();
             }
-            None => self.vic.kawari_dma = crate::vic::KawariDmaPort::default(),
+            None => {
+                self.vic.kawari_dma = crate::vic::KawariDmaPort::default();
+                self.vic.kw = None;
+            }
         }
     }
 

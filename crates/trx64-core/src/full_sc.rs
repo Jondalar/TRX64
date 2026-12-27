@@ -443,7 +443,7 @@ impl<'a, 'o, 'w, 'h, O: Observer> C64Core6510Bus for FullScBus<'a, 'o, 'w, 'h, O
                 self.fb.config.ultimax,
                 self.fb.cartridge.as_deref(),
             ),
-            vram: self.fb.kawari.as_deref().map(|k| &k.vram[..]),
+            kawari: self.fb.kawari.as_deref(),
         };
         if O::RECORDS_VIC {
             self.fb.vic.tick_g::<true>(&view);
