@@ -263,9 +263,13 @@ fn lockstep(label: &str, off: &mut Machine, on: &mut Machine, steps: u64) -> u64
 /// mem_read_check_ba), so the RTI/RTS/PLA pulls enter the bus-record stream as Read instead
 /// of DummyRead. With every $01xx read left out of the digest, old and new code give the
 /// same twenty values: the machine did not move, only the record kind of the pulls.
+/// #26 (2026-12-05): the two `booted` digests re-recorded on 2026-12-27. `boot_from_dir`
+/// keeps the power-on fill in the RAM under BASIC and KERNAL, as a real C64 does, where it
+/// held the ROM bytes before; the digest covers that RAM. Bisected to that merge
+/// (5336547); the other eighteen are unchanged.
 const GOLDEN: &[(&str, u64)] = &[
-    ("booted@1", 0xc9c1ffbafe76da09),
-    ("booted@64", 0x3b3f1fc8427c095c),
+    ("booted@1", 0x8569c411f4500057),
+    ("booted@64", 0xebfee186bebda21e),
     ("restore_cascade@1", 0x31a3cc4e2e8ba73e),
     ("restore_cascade@64", 0x6574b8267767eeca),
     ("ta_irq@1", 0x64e984707cb7dee8),
