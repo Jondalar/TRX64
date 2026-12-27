@@ -74,7 +74,8 @@ cross-compile is the only build wrinkle — covered by `spec-cross-platform-linu
 ## Acceptance
 - `trx64 mon "<cmd>"` and `trx64 repl` drive the in-process runtime (monitor + methods),
   headless, on macOS/Linux/Windows.
-- `trx64 --window` opens a native window: live 384×272 video (frameBuffer), keyboard/joystick
+- `trx64 --window` opens a native window: live 384×272 video (frameBuffer; 768 wide RGB with a
+  Kawari VIC-II on, `--kawari`, shown at the same shape), keyboard/joystick
   input, audio (audioDrain via cpal) — playable, with the monitor REPL usable alongside on the
   same machine.
 - Pure Rust, in-process (links `trx64-daemon` lib), no daemon/WS/FFI dependency.

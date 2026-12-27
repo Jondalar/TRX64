@@ -3376,8 +3376,8 @@ impl trx64_monitor::MonitorHost for DaemonHost<'_> {
             Some((_, Err(e))) => Err(e.clone()),
             Some((_, Ok(_))) if self.session.machine.vic.raster_line == 0 => Ok(()),
             _ => Err(
-                "the daemon runs to the frame boundary only inside a switch it performs before the line reaches the \
-                 library (`kawari on|off`, `model <row>`)"
+                "the daemon runs to the frame boundary only inside the switch it performs before the line reaches the \
+                 library (`kawari on|off`)"
                     .into(),
             ),
         }
@@ -3417,7 +3417,7 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
     .map(|on| {
         // `monitor/exec` is an operating method, so the owner is whoever sent it.
         let source = if st.control_owner == "llm" { "llm" } else { "human" };
-        (on, switch_session_kawari(st, on, source, "monitor/exec").map(|v| v["switched"] == json!(true)))
+        (on, switch_session_kawari(&mut *st, on, source, "monitor/exec").map(|v| v["switched"] == json!(true)))
     });
     {
         let State {

@@ -689,7 +689,8 @@ Tab completes verbs in all three namespaces + paths for path arguments.
 
   !-commands (the filesystem — the monitor file shell, re-prefixed):
   !pwd  !cd <dir>  !ls|!dir [dir]  !mkdir <dir>  !rmdir <dir>
-  !load \"<f>\" [addr]  !save \"<f>\" <a1> <a2>  !bload \"<f>\" <addr>  !bsave \"<f>\" <a1> <a2>
+  !load [vram] \"<f>\" [addr]  !save [vram] \"<f>\" <a1> <a2>
+  !bload [vram] \"<f>\" <addr>  !bsave [vram] \"<f>\" <a1> <a2>   (vram = the Kawari's video RAM)
 
   bare line → the VICE-superset monitor, e.g.:
   d c000               disassemble    m 0400      memory dump
@@ -701,7 +702,7 @@ Tab completes verbs in all three namespaces + paths for path arguments.
 }
 
 /// Short help for a bare `!` (the filesystem namespace) — mirrors the monitor's file
-/// shell verbs verbatim (argument shapes match `run_monitor`, main.rs:5379-5524).
+/// shell verbs verbatim (argument shapes match the daemon's file verbs in `run_monitor`).
 pub fn fs_help_text() -> String {
     "\
 !-commands (the filesystem — the monitor file shell, re-prefixed):
@@ -710,10 +711,11 @@ pub fn fs_help_text() -> String {
   !ls | !dir [dir]        list a directory (default: cwd)
   !mkdir <dir>            make a directory (recursive)
   !rmdir <dir>            remove an empty directory
-  !load \"<file>\" [addr]   PRG load into RAM (header load-addr, or override)
-  !save \"<file>\" <a1> <a2>   save a RAM range as a PRG
-  !bload \"<file>\" <addr>  raw binary load (no header)
-  !bsave \"<file>\" <a1> <a2>  raw binary save (no header)
+  !load [vram] \"<file>\" [addr]   PRG load into RAM (header load-addr, or override)
+  !save [vram] \"<file>\" <a1> <a2>   save a RAM range as a PRG
+  !bload [vram] \"<file>\" <addr>  raw binary load (no header)
+  !bsave [vram] \"<file>\" <a1> <a2>  raw binary save (no header)
+  vram: the Kawari VIC-II's 64 KiB video RAM instead of RAM (`kawari on` first)
 "
     .to_string()
 }

@@ -17,6 +17,7 @@
 //!   trx64-cli mon "d c000"   one-shot: run one command, print, exit (scripting/CI)
 //!   trx64-cli                the TUI cockpit (default)
 //!   trx64-cli --window       (Part 2) open the emulator window alongside the cockpit
+//!   trx64-cli --kawari       start with a Kawari VIC-II on (spec 927; cockpit, mon, boot)
 
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -33,7 +34,7 @@ use trx64_cli::sandbox_cmd;
 use trx64_cli::engine::Engine;
 use trx64_cli::tui::{self, UiToMain};
 use trx64_cli::window;
-use trx64_cli::{boot_engine_with_model, default_rom_dir};
+use trx64_cli::{boot_engine_with_model, default_rom_dir, persist_kawari_on_exit, start_kawari, KawariStart};
 
 #[derive(Parser, Debug)]
 #[command(name = "trx64-cli", version, about = "Cross-platform CLI cockpit + emulator window for the TRX64 runtime (in-process).")]
@@ -59,6 +60,23 @@ struct Cli {
     /// Overrides `--model`.
     #[arg(long, global = true, value_parser = ["pal", "ntsc"])]
     video: Option<String>,
+
+    /// Start with a Kawari VIC-II on: the machine switches to it at the first frame
+    /// boundary, as `/kawari on` does. Its EEPROM and flash come from
+    /// `~/.trx64/kawari/eeprom.bin` and `flash.bin` unless bound below; a missing file is
+    /// created, and the images are written back to their files while it runs and on exit.
+    /// For the cockpit, `mon` and `boot`.
+    #[arg(long, global = true, default_value_t = false)]
+    kawari: bool,
+
+    /// Bind Kawari's EEPROM (2 KiB) to this file instead of the default location. Without
+    /// `--kawari` the bind holds for a later `/kawari on`.
+    #[arg(long, global = true, value_name = "FILE")]
+    kawari_eeprom: Option<PathBuf>,
+
+    /// Bind Kawari's flash (2 MiB) to this file instead of the default location.
+    #[arg(long, global = true, value_name = "FILE")]
+    kawari_flash: Option<PathBuf>,
 
     #[command(subcommand)]
     cmd: Option<Command>,
@@ -340,9 +358,49 @@ enum Command {
 
 }
 
+impl Cli {
+    /// Spec 927 — the Kawari options, as the machine verbs take them.
+    fn kawari_start(&self) -> KawariStart {
+        KawariStart { on: self.kawari, eeprom: self.kawari_eeprom.clone(), flash: self.kawari_flash.clone() }
+    }
+}
+
+/// Spec 927 — whether a command builds the machine the Kawari options apply to: the cockpit
+/// (no subcommand), `mon` and `boot`. The others either have no machine (`disasm`, `diff`),
+/// drive a bare core (`sandbox`) or convert a snapshot whose VIC is the snapshot's
+/// (`convert-vsf`, `convert-c64re`); for them the options are refused, not ignored.
+fn kawari_applies(cmd: &Option<Command>) -> bool {
+    matches!(cmd, None | Some(Command::Mon { .. }) | Some(Command::Boot { .. }))
+}
+
+/// Apply the Kawari options to a booted engine, or exit 2 with the reason.
+fn start_kawari_or_exit(engine: &Engine, k: &KawariStart, quiet: bool) {
+    if k.is_empty() {
+        return;
+    }
+    match start_kawari(engine, k) {
+        Ok(log) => {
+            if !quiet {
+                for l in log {
+                    eprintln!("{l}");
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     let rom_dir = cli.rom_dir.clone().unwrap_or_else(default_rom_dir);
+    let kawari = cli.kawari_start();
+    if !kawari.is_empty() && !kawari_applies(&cli.cmd) {
+        eprintln!("--kawari, --kawari-eeprom and --kawari-flash apply to the cockpit, `mon` and `boot` only");
+        std::process::exit(2);
+    }
     // Spec 863 — the model first: every machine this process builds is built on it.
     let model_name = cli.video.as_deref().or(cli.model.as_deref());
     let model = match model_name.map(trx64_core::model::resolve) {
@@ -471,7 +529,7 @@ fn main() {
     {
         match boot_cmd::run_boot(
             &rom_dir, model, disk, *warmup, type_text, *type_gap, *cycles, *chunk, dump,
-            render.as_deref(), trace.as_deref(), trace_domains, turbo, *turbo_on,
+            render.as_deref(), trace.as_deref(), trace_domains, turbo, *turbo_on, &kawari,
         ) {
             Ok(out) => println!("{out}"),
             Err(e) => {
@@ -492,9 +550,13 @@ fn main() {
                 std::process::exit(2);
             }
         };
+        start_kawari_or_exit(&engine, &kawari, false);
         let r = engine.exec_line(&line);
         if !r.output.is_empty() {
             println!("{}", r.output);
+        }
+        if let Err(e) = persist_kawari_on_exit(&engine) {
+            eprintln!("{e}");
         }
         return;
     }
@@ -507,6 +569,9 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // Before the cockpit owns the terminal, so a refusal can still be read. Quiet: the
+    // cockpit's own `/kawari` reports the state.
+    start_kawari_or_exit(&engine, &kawari, true);
     // Power-on semantics: a real C64 boots + runs when switched on. boot_engine
     // cold-boots to the reset vector; set the host run flag so the pump drives it
     // straight to READY instead of sitting frozen. (`/pause` to freeze.)
@@ -559,9 +624,59 @@ fn main() {
     engine_quit(&engine);
     let _ = tui.join();
     let _ = pump.join();
+    // After the cockpit gave the terminal back, so a failed write can be read.
+    if let Err(e) = persist_kawari_on_exit(&engine) {
+        eprintln!("{e}");
+    }
 }
 
 /// Ensure the quit flag is set so the pump + any window observe shutdown.
 fn engine_quit(engine: &Engine) {
     let _ = engine.exec_line("/quit");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(std::iter::once("trx64cli").chain(args.iter().copied())).expect("parse")
+    }
+
+    /// Spec 927 — the Kawari flags parse at the top and after a subcommand (they are
+    /// global), and say where they apply.
+    #[test]
+    fn the_kawari_flags_parse_and_say_where_they_apply() {
+        let c = parse(&[]);
+        assert!(c.kawari_start().is_empty());
+        assert!(kawari_applies(&c.cmd), "the cockpit");
+
+        let c = parse(&["--kawari", "--kawari-eeprom", "k.eeprom", "--kawari-flash", "/tmp/k.flash"]);
+        assert_eq!(
+            c.kawari_start(),
+            KawariStart {
+                on: true,
+                eeprom: Some(PathBuf::from("k.eeprom")),
+                flash: Some(PathBuf::from("/tmp/k.flash")),
+            }
+        );
+
+        let c = parse(&["--kawari-eeprom", "k.eeprom", "mon", "kawari"]);
+        assert_eq!(c.kawari_start(), KawariStart { on: false, eeprom: Some(PathBuf::from("k.eeprom")), flash: None });
+        assert!(!c.kawari_start().is_empty(), "a bind alone is an option");
+        assert!(kawari_applies(&c.cmd));
+        assert!(matches!(&c.cmd, Some(Command::Mon { command }) if command == &["kawari".to_string()]));
+
+        let c = parse(&["boot", "--kawari", "--disk", "x.d64", "--dump", "x.c64re"]);
+        assert!(c.kawari && kawari_applies(&c.cmd), "global: after the subcommand too");
+
+        for args in [
+            &["--kawari", "disasm", "x.prg"][..],
+            &["--kawari", "diff", "a.c64re", "b.c64re"][..],
+        ] {
+            let c = parse(args);
+            assert!(!kawari_applies(&c.cmd), "{args:?}");
+        }
+        assert!(Cli::try_parse_from(["trx64cli", "--kawari-eeprom"]).is_err(), "a bind needs its file");
+    }
 }
