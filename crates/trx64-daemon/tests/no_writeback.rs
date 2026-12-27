@@ -81,6 +81,8 @@ const PATH_DOORS: &[(&str, &str, Class)] = &[
     ("dispatch_request::session/load_prg", "param:prg_path", ReadOnce),
     ("dispatch_request::session/load_prg", "resolve:resolve_fs_path_with_state", ReadOnce),
     ("dispatch_request::device/folder_attach", "param:path", Medium),
+    ("dispatch_request::session/kawari_images", "param:eeprom_path", Medium),
+    ("dispatch_request::session/kawari_images", "param:flash_path", Medium),
     ("dispatch_request::fs/complete", "resolve:resolve_fs_path_with_state", Dir),
     ("dispatch_request::runtime/run_prg", "param:prg_path", ReadOnce),
     ("dispatch_request::runtime/run_prg", "resolve:resolve_fs_path_with_state", ReadOnce),
@@ -322,7 +324,13 @@ fn a_file_is_written_only_by_the_two_write_helpers() {
         }
     }
     // The persist functions use the medium helper.
-    for name in ["persist_cart_for_eject", "persist_outgoing_disk_at", "autopersist_disk_at"] {
+    for name in [
+        "persist_cart_for_eject",
+        "persist_outgoing_disk_at",
+        "autopersist_disk_at",
+        "kawari_persist_images",
+        "kawari_create_missing_files",
+    ] {
         let start = src.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("fn {name} is gone"));
         let end = src[start..].find("\n}\n").map_or(src.len(), |e| start + e);
         assert!(src[start..end].contains("write_medium("), "{name} does not write through write_medium");
@@ -997,6 +1005,48 @@ async fn s6_without_the_option_persist_writes_the_original() {
     assert_ne!(sha(&src), before, "the original holds the write");
     assert!(d64_files(&std::fs::read(&src).unwrap()).iter().any(|f| f == "T"));
     end(&mut d, &mut ws, End::Shutdown).await;
+}
+
+/// Spec 927 C1 — a sandbox never writes the owner's Kawari images: a bound EEPROM file is
+/// read from its scratch copy and written only there, a bound file that does not exist yet
+/// is created only in the scratch dir, and the original is the same after the daemon ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn s7_a_kawari_image_is_written_only_into_the_scratch_copy() {
+    let Some(_) = rom_dir() else { skip!("no ROMs") };
+    let root = root_dir("kawari");
+    let scratch = root.join("scratch");
+    let ee = root.join("kawari.eeprom");
+    std::fs::write(&ee, vec![0x11u8; 2048]).unwrap();
+    let missing = root.join("kawari.flash");
+    let before = sha(&ee);
+    let port = free_port();
+    let mut d = start(&root, port, &["--scratch", scratch.to_str().unwrap()]);
+    let mut ws = connect(port).await;
+    rpc(&mut ws, "debug/pause", json!({})).await;
+    rpc(
+        &mut ws,
+        "session/kawari_images",
+        json!({ "eeprom_path": ee.to_string_lossy(), "flash_path": missing.to_string_lossy() }),
+    )
+    .await;
+    let r = rpc(&mut ws, "session/kawari", json!({ "on": true })).await;
+    assert_eq!(r["enabled"], true, "{r}");
+    let img = rpc(&mut ws, "session/kawari_images", json!({ "read": "eeprom" })).await;
+    assert_eq!(img["data"].as_str().unwrap(), b64(&[0x11u8; 2048]), "loaded from the copy of the bound file");
+    rpc(&mut ws, "session/kawari_images", json!({ "eeprom_data": b64(&[0x22u8; 2048]) })).await;
+    let w = rpc(&mut ws, "session/kawari_images", json!({ "persist": true })).await;
+    let scratch_dir = std::fs::canonicalize(&scratch).unwrap();
+    for which in ["eeprom", "flash"] {
+        let p = PathBuf::from(w["written"][which]["path"].as_str().unwrap_or_else(|| panic!("{w}")));
+        assert!(p.starts_with(&scratch_dir), "{which} went to {}: {w}", p.display());
+    }
+    let wp = PathBuf::from(w["written"]["eeprom"]["path"].as_str().unwrap());
+    assert_eq!(std::fs::read(&wp).unwrap(), vec![0x22u8; 2048]);
+    assert_eq!(sha(&ee), before, "the original is untouched");
+    assert!(!missing.exists(), "a bound file that did not exist is created only in the scratch dir");
+    end(&mut d, &mut ws, End::Shutdown).await;
+    assert_eq!(sha(&ee), before, "and after the daemon ended");
+    assert!(!missing.exists());
 }
 
 /// The option cannot be given twice and a directory it cannot make is a clean exit 2.

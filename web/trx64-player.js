@@ -24,6 +24,8 @@
 // Contract: docs/wl-trx64-play-api.md. No build step, no dependencies.
 
 const BIN_VIC = 0x01, BIN_AUDIO = 0x02;
+// BIN_VIC formats: 1 = palette-indexed (a stock VIC-II), 2 = RGB24 (a Kawari VIC-II, 768 wide).
+const VIC_FMT_INDEXED = 1, VIC_FMT_RGB = 2;
 const VW = 384, VH = 272, SR = 44100;
 
 // Browser KeyboardEvent.code → C64 PETSCII key NAME (§5 of the API doc). Symbolic-ish map:
@@ -65,7 +67,7 @@ class Trx64Player extends HTMLElement {
     this.joy = { up: false, down: false, left: false, right: false, fire: false };
     this.audioCtx = null; this.audioTime = 0;
     this.reconnectMs = 500;
-    this._img = null;
+    this._img = null; this._xscale = 1;
   }
 
   connectedCallback() {
@@ -74,7 +76,7 @@ class Trx64Player extends HTMLElement {
       <style>
         :host { display:inline-block; background:#000; font:12px monospace; color:#8f8; }
         .wrap { position:relative; line-height:0; }
-        canvas { width:100%; height:auto; image-rendering:pixelated; display:block; background:#000; }
+        canvas { width:100%; height:auto; aspect-ratio:${VW} / ${VH}; image-rendering:pixelated; display:block; background:#000; }
         .bar { display:flex; gap:8px; align-items:center; padding:4px 6px; background:#111; line-height:1.4; }
         .bar button { font:inherit; color:#8f8; background:#222; border:1px solid #444; cursor:pointer; padding:2px 8px; }
         .bar .st { margin-left:auto; opacity:.8; }
@@ -252,19 +254,37 @@ class Trx64Player extends HTMLElement {
   }
 
   // ── video: BIN_VIC → canvas ───────────────────────────────────────────────
+  // Both formats share the header: [w:u16][h:u16][fmt:u8][byte5:u8][cycle:u32] after the
+  // 5-byte envelope. fmt 1: a 48-byte palette, then w*h indices. fmt 2 (Kawari on): w*h RGB
+  // triplets, byte 5 = the x scale (2: a pixel is half a lores pixel wide). The stream
+  // switches between them at a frame boundary; the canvas follows the frame it gets.
   drawVic(buf, b) {
     const dv = new DataView(buf);
-    const w = dv.getUint16(5, true), h = dv.getUint16(7, true);
+    const w = dv.getUint16(5, true), h = dv.getUint16(7, true), fmt = b[9];
     if (!w || !h) return;
-    if (this.$canvas.width !== w || this.$canvas.height !== h) {
+    const xscale = fmt === VIC_FMT_RGB ? Math.max(1, b[10]) : 1;
+    if (this.$canvas.width !== w || this.$canvas.height !== h || this._xscale !== xscale) {
       this.$canvas.width = w; this.$canvas.height = h; this._img = this.$ctx.createImageData(w, h);
+      this._xscale = xscale;
+      // Shown at the lores aspect: a 768-wide Kawari frame is as wide on screen as a 384 one.
+      this.$canvas.style.aspectRatio = `${w / xscale} / ${h}`;
     }
-    const palOff = 15, idxOff = palOff + 48, n = w * h;   // envelope(5)+header(10)=15
-    if (b.length < idxOff + n) return;
-    const d = this._img.data;
-    for (let p = 0; p < n; p++) {
-      const c = palOff + (b[idxOff + p] & 0x0f) * 3, o = p * 4;
-      d[o] = b[c]; d[o + 1] = b[c + 1]; d[o + 2] = b[c + 2]; d[o + 3] = 255;
+    const d = this._img.data, n = w * h;
+    if (fmt === VIC_FMT_RGB) {
+      const off = 15;                                     // envelope(5)+header(10)
+      if (b.length < off + n * 3) return;
+      for (let p = 0, s = off, o = 0; p < n; p++, s += 3, o += 4) {
+        d[o] = b[s]; d[o + 1] = b[s + 1]; d[o + 2] = b[s + 2]; d[o + 3] = 255;
+      }
+    } else if (fmt === VIC_FMT_INDEXED) {
+      const palOff = 15, idxOff = palOff + 48;            // envelope(5)+header(10)=15
+      if (b.length < idxOff + n) return;
+      for (let p = 0; p < n; p++) {
+        const c = palOff + (b[idxOff + p] & 0x0f) * 3, o = p * 4;
+        d[o] = b[c]; d[o + 1] = b[c + 1]; d[o + 2] = b[c + 2]; d[o + 3] = 255;
+      }
+    } else {
+      return;                                             // a format this player does not know
     }
     this.$ctx.putImageData(this._img, 0, 0);
   }

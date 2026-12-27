@@ -84,7 +84,7 @@ All are JSON-RPC `method`s. `params` shown; omit `session_id` (single machine).
 | `session/key_up` | `{ "key": "<NAME>" }` | release it |
 | `session/joystick_set` | `{ "port":2, "up":bool, "down":bool, "left":bool, "right":bool, "fire":bool }` | set port-2 joystick lines (omit = false) |
 | `session/joystick_clear` | `{ "port":2 }` | release all lines |
-| `session/screenshot` | — | `{ dataUrl:"data:image/png;base64,…" }` — one PNG at the model's canvas (384×272 PAL, 384×247 NTSC). For a thumbnail; the live view uses BIN_VIC, not this |
+| `session/screenshot` | — | `{ dataUrl:"data:image/png;base64,…" }` — one PNG at the model's canvas (384×272 PAL, 384×247 NTSC; 768 wide with a Kawari VIC-II on). For a thumbnail; the live view uses BIN_VIC, not this |
 | `session/close` | — | soft-close (machine + media stay; a later create re-attaches) |
 | `debug/pause` / `debug/run` | `{ cycles?, pace?, wait? }` | freeze / resume. `debug/run` is the one bounded run: `cycles` pauses the machine on exactly that cycle, `pace:"warp"` runs it as fast as possible for the run, `wait:true` returns when it has stopped (`stop: {reason, pc, cycles}`). `session/run { cycles }` is the same run under its old name (as fast as possible), and works while the machine free-runs |
 | `session/power` | `{ "op":"off"\|"on" }` | the general switch. **off** stops the machine entirely (use it around a build that replaces the mounted file); **on** boots it back with whatever is registered |
@@ -102,6 +102,9 @@ Server **notifications** the consumer may observe (all text, no `id`): `debug/ru
 `av/hello` — sent when a client subscribes to the A/V stream and again whenever the machine's
 model changes: `{ session_id, model, videoStandard, chip, cyclesPerLine, linesPerFrame,
 cyclesPerFrame, cpuHz, frameRate, canvas:{width,height} }` — what the frames that follow are.
+It is sent again when a Kawari VIC-II is switched on or off (or a restore crosses such a
+switch). With Kawari on it also carries `kawari: true` and `vicFmt: 2`, and `canvas` is the
+768-wide RGB canvas; with Kawari off it is exactly the hello above.
 
 ### 3.1 `session/state.media` + `powered` — know what is in the machine
 
@@ -138,19 +141,41 @@ Payload after the 5-byte envelope:
 
 ```
 offset  size            field
-  0     u16 LE          w      (= 384)
+  0     u16 LE          w      (= 384; 768 with fmt 2)
   2     u16 LE          h      (= 272 PAL, 247 NTSC — the model's canvas; honour it)
-  4     u8              fmt    (= 1, palette-indexed — the only format)
-  5     u8              rsvd   (= 0)
+  4     u8              fmt    (1 = palette-indexed, 2 = RGB24 — read it on every frame)
+  5     u8              fmt 1: rsvd (= 0); fmt 2: xscale (= 2)
   6     u32 LE          cycle  (C64 CPU cycle count, truncated)
+```
+
+**fmt 1 — palette-indexed** (every frame of a stock VIC-II):
+
+```
  10     48 bytes        palette: 16 × (R,G,B), COLODORE order, index 0..15
  58     w*h bytes       indices: one byte per pixel; the LOW NIBBLE (& 0x0F) is the
                         palette index. Row-major, top-left first.
 ```
 
-Decode to RGBA: `rgb = palette[(indices[p] & 0x0F)]`, alpha = 0xFF. Blit onto a
-w×h canvas (`putImageData`). ~50 frames/s at PAL realtime, ~60 on NTSC; latest-frame-wins (drop
-if you can't keep up).
+Decode to RGBA: `rgb = palette[(indices[p] & 0x0F)]`, alpha = 0xFF.
+
+**fmt 2 — RGB24** (every frame while a Kawari VIC-II is on):
+
+```
+ 10     w*h*3 bytes     pixels: R, G, B per pixel. Row-major, top-left first.
+```
+
+The canvas is 768×272 PAL / 768×247 NTSC: the same window as fmt 1, twice as wide, because a
+Kawari draws 16 pixels per cycle. `xscale` = 2 says a pixel is half a lores pixel wide: show the
+frame at `w / xscale` × `h` to keep the picture's shape. The colour is already resolved through
+the Kawari's palette. No palette block.
+
+The stream switches between the two formats at a frame boundary, when Kawari is switched on or
+off or a restore crosses such a switch, and `av/hello` announces it. With Kawari off every
+frame is fmt 1, byte for byte as before, so a client that knows only fmt 1 keeps working as
+long as Kawari stays off; it must skip a frame whose `fmt` it does not know.
+
+Blit onto a w×h canvas (`putImageData`). ~50 frames/s at PAL realtime, ~60 on NTSC;
+latest-frame-wins (drop if you can't keep up).
 
 ### 4.2 BIN_AUDIO (0x02) — one audio chunk
 
@@ -316,7 +341,7 @@ the exact shape an editor embeds.
 **Building a client from scratch (non-JS / custom UI):** section 4 (byte-exact frames) + section 5
 (key names) are the full wire spec; `web/trx64-player.js` is the reference implementation
 to read. The Play loop is: connect WS → `session/create` → `media/mount` → blit BIN_VIC
-frames onto a canvas of the frame's own `w`×`h` (384×272 PAL, 384×247 NTSC) → forward keys as section 5 names.
+frames onto a canvas of the frame's own `w`×`h` (384×272 PAL, 384×247 NTSC; 768 wide in fmt 2) → forward keys as section 5 names.
 
 ---
 

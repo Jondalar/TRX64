@@ -13,12 +13,21 @@
 //!   Outer envelope (both message types): `[type:u8][seq:u32 LE]` then payload.
 //!     The consumer does `data.subarray(5)` — exactly a 5-byte header.
 //!
-//!   BIN_VIC = 0x01 payload (fmt 1, palette-indexed):
+//!   BIN_VIC = 0x01 payload, fmt 1 (palette-indexed) — every frame while Kawari is off:
 //!     [w:u16 LE][h:u16 LE][fmt:u8=1][rsvd:u8=0][cycle:u32 LE]
 //!     (the model's canvas: 384×272 PAL, 384×247 NTSC — Spec 863)
 //!     [48 B palette = 16×(R,G,B)][w*h index bytes, each & 0x0f]
 //!     (palette at offset 10, indices at offset 58 — matches the tap's palOff/idxOff).
 //!     `cycle` = the C64 CPU cycle counter (LE u32), NOT the frame number.
+//!
+//!   BIN_VIC = 0x01 payload, fmt 2 (RGB24) — every frame while a Kawari VIC-II is on
+//!   (Spec 927): [w:u16 LE][h:u16 LE][fmt:u8=2][xscale:u8=2][cycle:u32 LE]
+//!     [w*h × (R,G,B)] at offset 10, row-major. The canvas is 768×272 PAL / 768×247 NTSC:
+//!     the same window as fmt 1, twice as wide; `xscale` = 2 says a pixel is half a lores
+//!     pixel wide (show it at w/xscale × h). The stream switches between the two at a frame
+//!     boundary, when Kawari is switched or a restore crosses a switch, and `av/hello` says
+//!     so (`kawari: true`, `vicFmt: 2`, the canvas). With Kawari off every byte is fmt 1 as
+//!     before, so a client that knows only fmt 1 keeps working; it must not decode fmt 2.
 //!
 //!   BIN_AUDIO = 0x02 payload: raw s16le STEREO PCM at 44100 Hz. reSID is MONO →
 //!     each sample is duplicated into both channels (L,R) inline, little-endian.
@@ -62,8 +71,12 @@ use crate::SharedState;
 pub const BIN_VIC: u8 = 0x01;
 pub const BIN_AUDIO: u8 = 0x02;
 
-/// fmt 1 = palette-indexed VIC frame (the only format the tap decodes).
-const VIC_FMT_INDEXED: u8 = 1;
+/// fmt 1 = palette-indexed VIC frame (the format the tap decodes).
+pub const VIC_FMT_INDEXED: u8 = 1;
+/// fmt 2 = RGB24 VIC frame: a Kawari VIC-II's picture (Spec 927).
+pub const VIC_FMT_RGB: u8 = 2;
+/// fmt 2's byte 5: a pixel of the RGB canvas is half a lores pixel wide.
+const VIC_RGB_XSCALE: u8 = 2;
 
 /// Real-time wall period of one emulated frame: the model's frame over its clock
 /// (19656 / 985248 ≈ 19.95 ms → ~50.12 fps PAL; 17095 / 1022730 ≈ 16.72 ms → ~59.83 fps
@@ -94,6 +107,34 @@ pub fn build_vic_frame(seq: u32, cycle: u32, indices: &[u8], w: u16, h: u16) -> 
     // ── w*h colour indices (each already & 0x0f from render_canvas_indices) ──
     buf.extend_from_slice(indices);
     buf
+}
+
+/// Build a BIN_VIC (0x01) fmt 2 message: a Kawari picture, `w*h` RGB triplets (Spec 927).
+pub fn build_vic_frame_rgb(seq: u32, cycle: u32, rgb: &[u8], w: u16, h: u16) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(5 + 10 + rgb.len());
+    buf.push(BIN_VIC);
+    buf.extend_from_slice(&seq.to_le_bytes());
+    buf.extend_from_slice(&w.to_le_bytes());
+    buf.extend_from_slice(&h.to_le_bytes());
+    buf.push(VIC_FMT_RGB);
+    buf.push(VIC_RGB_XSCALE);
+    buf.extend_from_slice(&cycle.to_le_bytes());
+    buf.extend_from_slice(rgb);
+    buf
+}
+
+/// The BIN_VIC message of the machine's picture: fmt 1 with Kawari off (byte for byte what
+/// [`build_vic_frame`] built before Spec 927), fmt 2 with Kawari on.
+pub fn build_vic_frame_of(seq: u32, machine: &trx64_core::Machine) -> Vec<u8> {
+    let cycle = machine.c64_core.clk as u32;
+    match machine.render_canvas() {
+        trx64_core::kawari::video::Canvas::Indexed { width, height, indices } => {
+            build_vic_frame(seq, cycle, &indices, width as u16, height as u16)
+        }
+        trx64_core::kawari::video::Canvas::Rgb { width, height, rgb } => {
+            build_vic_frame_rgb(seq, cycle, &rgb, width as u16, height as u16)
+        }
+    }
 }
 
 /// Build a BIN_AUDIO (0x02) binary WS message from MONO reSID PCM. reSID is mono;
@@ -454,6 +495,7 @@ fn run_loop(state: SharedState, hub: Option<Arc<StreamHub>>, stop: Arc<AtomicBoo
             let now_ms = persist_epoch.elapsed().as_millis() as u64;
             crate::stream_maybe_autopersist_cart(&mut st, now_ms);
             crate::stream_maybe_autopersist_disk(&mut st, now_ms);
+            crate::stream_maybe_autopersist_kawari(&mut st, now_ms);
             crate::release_idle_control_owner(&mut st);
 
             let running = st.session.running;
@@ -543,9 +585,8 @@ impl AvOut {
         self.engine.flush();
         let mono = self.engine.take_pcm();
 
-        // Video: crop the per-cycle displayed buffer → the model's canvas, 4-bit indices.
-        let cpu_cycle = st.session.machine.c64_core.clk as u32;
-        let (w, h, indices) = st.session.machine.render_canvas_indices();
+        // Video: the picture cropped to the model's canvas — 4-bit indices (fmt 1), or a
+        // Kawari's RGB (fmt 2, Spec 927).
 
         // The lightweight JSON `session/frame_available` notification on every PRESENTED
         // frame, alongside the binary VIC frame, for metadata-only consumers.
@@ -559,7 +600,7 @@ impl AvOut {
         );
         self.last_present_clk = st.session.machine.clk;
 
-        let vic = build_vic_frame(self.frame_seq, cpu_cycle, &indices, w as u16, h as u16);
+        let vic = build_vic_frame_of(self.frame_seq, &st.session.machine);
         self.frame_seq = self.frame_seq.wrapping_add(1);
         // Warp: skip audio (8× PCM would garble).
         let audio = if warp || mono.is_empty() {
@@ -582,9 +623,7 @@ impl AvOut {
         }
         st.force_present_frame = false;
         self.last_present_clk = clk;
-        let cpu_cycle = st.session.machine.c64_core.clk as u32;
-        let (w, h, indices) = st.session.machine.render_canvas_indices();
-        let vic = build_vic_frame(self.frame_seq, cpu_cycle, &indices, w as u16, h as u16);
+        let vic = build_vic_frame_of(self.frame_seq, &st.session.machine);
         self.frame_seq = self.frame_seq.wrapping_add(1);
         Some(Message::Binary(vic.into()))
     }
@@ -657,6 +696,23 @@ mod tests {
         assert_eq!(&p[58..62], &indices);
         // total payload length = 10 + 48 + 4
         assert_eq!(p.len(), 10 + 48 + 4);
+    }
+
+    /// Spec 927 — fmt 2: the same envelope and header positions as fmt 1, `fmt` = 2, byte 5
+    /// the x scale, the RGB triplets right after the 10-byte header (no palette).
+    #[test]
+    fn vic_frame_fmt2_carries_rgb_after_the_header() {
+        let rgb = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+        let msg = build_vic_frame_rgb(7, 0x01020304, &rgb, 768, 272);
+        assert_eq!(msg[0], BIN_VIC);
+        assert_eq!(&msg[1..5], &7u32.to_le_bytes());
+        let p = &msg[5..];
+        assert_eq!(u16::from_le_bytes([p[0], p[1]]), 768);
+        assert_eq!(u16::from_le_bytes([p[2], p[3]]), 272);
+        assert_eq!(p[4], VIC_FMT_RGB);
+        assert_eq!(p[5], 2, "xscale");
+        assert_eq!(u32::from_le_bytes([p[6], p[7], p[8], p[9]]), 0x01020304);
+        assert_eq!(&p[10..], &rgb);
     }
 
     #[test]
