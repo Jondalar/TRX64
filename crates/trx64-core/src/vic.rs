@@ -2207,6 +2207,9 @@ impl VicII {
         if let Some(k) = mem.kawari {
             if (15..=54).contains(&self.raster_cycle) {
                 let d018 = self.regs[R_MEM_PTR as usize];
+                if REC && self.line_rec.is_some() {
+                    self.line_rec_kw_fetch(k, 1, d018);
+                }
                 if let Some(kw) = self.kw.as_deref_mut() {
                     kw.fetch(k, 1, d018);
                 }
@@ -2368,6 +2371,9 @@ impl VicII {
         if let Some(k) = mem.kawari {
             if (14..=53).contains(&self.raster_cycle) {
                 let d018 = self.regs[R_MEM_PTR as usize];
+                if REC && self.line_rec.is_some() {
+                    self.line_rec_kw_fetch(k, 0, d018);
+                }
                 if let Some(kw) = self.kw.as_deref_mut() {
                     kw.fetch(k, 0, d018);
                 }
@@ -2384,7 +2390,7 @@ impl VicII {
         // first via `&= ~MAINCPU_BA_LOW_VICII`, then OR's this).
         self.ba_low_flag = ba_low;
         if REC && self.line_rec.is_some() {
-            self.line_rec_cycle(ba_low, mem.vbank);
+            self.line_rec_cycle(ba_low, mem.vbank, mem.kawari);
         }
         ba_low
     }
@@ -2473,10 +2479,29 @@ impl VicII {
         Phi1Access { kind: Phi1Kind::Idle, sprite: 0, addr: 0x3fff, ..Default::default() }
     }
 
+    /// Spec 927 — before a Kawari hires fetch (`phase` 0 = phi2, 1 = phi1): the VRAM
+    /// addresses it is about to read, from the counters before it steps them, and the
+    /// bytes there (nothing writes VRAM inside the tick: the engines run after it).
+    #[cold]
+    #[inline(never)]
+    fn line_rec_kw_fetch(&mut self, k: &crate::kawari::Kawari, phase: usize, d018: u8) {
+        let Some(kw) = self.kw.as_deref() else { return };
+        let a = kw.fetch_addrs(k, d018);
+        let at = |x: u16| (x, k.vram[x as usize]);
+        let f = crate::vic_line_trace::KwFetch {
+            color: a.color.map(at),
+            matrix: (k.hires_mode == 0).then(|| at(a.char_ptr)),
+            pixel: a.pixel.map(at),
+        };
+        if let Some(rec) = self.line_rec.as_deref_mut() {
+            rec.pending_kw[phase] = Some(f);
+        }
+    }
+
     /// End of the tick: the whole cycle.
     #[cold]
     #[inline(never)]
-    fn line_rec_cycle(&mut self, ba_low: bool, vbank: u16) {
+    fn line_rec_cycle(&mut self, ba_low: bool, vbank: u16, kawari: Option<&crate::kawari::Kawari>) {
         use crate::vic_line_trace::{Phi2Kind, VicCycle};
         let Some(p1) = self.line_rec.as_deref().map(|r| r.pending_phi1) else { return };
         let abs = |a: u16| a.wrapping_add(vbank);
@@ -2488,15 +2513,23 @@ impl VicII {
             mc[i] = self.sprite[i].mc;
             mcbase[i] = self.sprite[i].mcbase;
         }
+        // Spec 927 — a Kawari DMA slot took this cycle's phi1 access: the bus carried the
+        // transfer's address, not the idle one `phi1_access` named.
+        let dma = self.kawari_dma;
+        let (p1_kind, p1_addr) = if kawari.is_some() && dma.hit {
+            (crate::vic_line_trace::Phi1Kind::KawariDma, dma.abs.wrapping_sub(vbank))
+        } else {
+            (p1.kind, p1.addr)
+        };
         let rec = VicCycle {
             clk: 0,
             line,
             raster: self.raster_line,
             cycle: self.raster_cycle as u8 + 1,
-            phi1: p1.kind,
+            phi1: p1_kind,
             phi1_sprite: p1.sprite,
-            phi1_addr: abs(p1.addr),
-            phi1_rom: (abs(p1.addr) & 0x7000) == 0x1000,
+            phi1_addr: abs(p1_addr),
+            phi1_rom: (abs(p1_addr) & 0x7000) == 0x1000,
             phi1_data: self.last_read_phi1,
             phi2: if c_access { Phi2Kind::Matrix } else { Phi2Kind::Cpu },
             phi2_sprite: 0,
@@ -2550,11 +2583,44 @@ impl VicII {
                 y_expand: self.regs[0x17],
             }
         });
+        // Spec 927 — Kawari's half of the cycle: the hires counters as the tick left them,
+        // the two hires fetches, the badline gate's inputs and the DMA slot.
+        let kw_rec = match (kawari, self.kw.as_deref()) {
+            (Some(k), Some(kw)) => Some(crate::vic_line_trace::KwCycle {
+                clk: 0,
+                fetch: [None, None],
+                unlocked: k.activated,
+                video_mode1: k.video_mode1(),
+                video_mode2: k.video_mode2(),
+                hires_badline: kw.hires_badline,
+                badline_hist: kw.badline_hist,
+                vc: kw.hires_vc,
+                vcbase: kw.hires_vcbase,
+                fvc: kw.hires_fvc,
+                rc: kw.hires_rc,
+                idle: kw.hires_idle,
+                dma: dma.hit.then(|| crate::vic_line_trace::KwDma {
+                    to_dram: dma.to_dram,
+                    c64: dma.abs,
+                    vram: if dma.to_dram { dma.src } else { k.copy_dst },
+                    data: dma.data,
+                    ram: dma.ram,
+                }),
+            }),
+            _ => None,
+        };
         if let Some(r) = self.line_rec.as_deref_mut() {
             r.push(rec);
             if let Some(mut ls) = sprites {
                 ls.clk = r.clk;
                 r.lines.push(ls);
+            }
+            if let Some(mut kc) = kw_rec {
+                kc.clk = r.clk;
+                kc.fetch = [r.pending_kw[0].take(), r.pending_kw[1].take()];
+                if r.kw_cycles.len() < crate::vic_line_trace::MAX_RECORDS {
+                    r.kw_cycles.push(kc);
+                }
             }
         }
     }

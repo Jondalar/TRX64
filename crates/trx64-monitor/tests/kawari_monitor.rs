@@ -361,3 +361,64 @@ fn the_switch_request_answers_only_where_the_verb_would_run() {
     run(&mut mon, &mut host, "a c000").unwrap();
     assert_eq!(kawari_switch_request(&mon, &offered, "kawari off"), None);
 }
+
+/// Spec 927 §5.10 — `screen` reads Kawari's 80-column text mode from VRAM: the matrix at
+/// `matrix_base << 11`, 80 cells a row. While Kawari draws it a plain `screen` decodes
+/// it; `screen vram` decodes it in any mode, and refuses without a Kawari.
+#[test]
+fn screen_decodes_the_80_column_text_mode_from_vram() {
+    let mut mon = MonitorSession::new();
+    let mut host = KawariHost::with_kawari();
+    // The matrix at VRAM $0800 (matrix base 1): "HI" at row 0, "OK" at the end of row 24.
+    let m = &mut host.machine;
+    m.kawari_write_vram(0x0800, &[0x20; 2000]).unwrap();
+    m.kawari_write_vram(0x0800, &[8, 9]).unwrap();
+    m.kawari_write_vram(0x0800 + 24 * 80 + 78, &[15, 11]).unwrap();
+    // Locked: a plain `screen` is the stock 40x25 one, `screen vram` the 80x25 one.
+    let stock = run(&mut mon, &mut host, "screen").unwrap();
+    assert!(stock.starts_with("screen @ $"), "{stock}");
+    let forced = run(&mut mon, &mut host, "screen vram").unwrap();
+    assert!(forced.contains("not drawn now"), "{forced}");
+    let m = &mut host.machine;
+    for &b in b"VIC2" {
+        m.write_full(0xd03f, b);
+    }
+    m.write_full(0xd037, 0x12); // mode 0, hires on, char pixel base 2
+    m.write_full(0xd038, 0x31); // colour base 3, matrix base 1
+    let out = run(&mut mon, &mut host, "screen").unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "screen @ vram $0800  (Kawari 80x25, attributes vram $1800, charset vram $2000)");
+    assert_eq!(lines.len(), 26);
+    assert_eq!(lines[1].len(), 82, "80 columns between the bars");
+    assert!(lines[1].starts_with("|HI "), "{}", lines[1]);
+    assert!(lines[25].ends_with("OK|"), "{}", lines[25]);
+    // A hires bitmap mode: the stock screen, and a line naming what draws over it.
+    host.machine.write_full(0xd037, 0x30);
+    let out = run(&mut mon, &mut host, "screen").unwrap();
+    assert!(out.starts_with("screen @ $"), "{out}");
+    assert!(out.ends_with("(Kawari draws kawari_640x200 over this screen — `bitmap vram` renders it)"), "{out}");
+
+    let mut plain = KawariHost::new();
+    let err = run(&mut mon, &mut plain, "screen vram").unwrap_err();
+    assert!(err.contains("no Kawari"), "{err}");
+    // Without a Kawari `screen` is today's, to the byte.
+    let mut a = KawariHost::new();
+    let mut b = KawariHost::new();
+    a.machine.poke(0x0400, &[1, 2, 3]);
+    b.machine.poke(0x0400, &[1, 2, 3]);
+    let t = trx64_monitor::verbs::text_screen(&b.machine);
+    let mut want = vec![format!("screen @ ${:04x}  (VIC bank ${:04x}, $D018=${:02x})", t.base, t.vic_bank, t.d018)];
+    want.extend(t.rows.iter().map(|r| format!("|{r}|")));
+    assert_eq!(run(&mut mon, &mut a, "screen").unwrap(), want.join("\n"));
+}
+
+/// The help names the new forms.
+#[test]
+fn the_help_names_screen_vram_and_the_bitmap_layouts() {
+    let help = monitor_help_text();
+    assert!(help.contains("screen [vram]"));
+    assert!(help.contains("bitmap [vram] <a>"));
+    for l in ["640x200", "640x200x4", "320x200x16", "160x200x16"] {
+        assert!(help.contains(l), "help names `{l}`");
+    }
+}

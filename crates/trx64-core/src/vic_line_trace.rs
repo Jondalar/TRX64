@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 
 /// Upper bound on records one arming may collect (three of the longest frames a model has).
 /// A replay that overruns it stops recording rather than growing without limit.
-const MAX_RECORDS: usize = 3 * MAX_CYCLES_PER_LINE * MAX_RASTER_LINES;
+pub(crate) const MAX_RECORDS: usize = 3 * MAX_CYCLES_PER_LINE * MAX_RASTER_LINES;
 
 /// What the VIC did in the first half of the cycle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,6 +39,10 @@ pub enum Phi1Kind {
     SpritePointer,
     /// s-access: sprite data (DMA on).
     SpriteData,
+    /// Spec 927 — a Kawari DRAM↔VRAM transfer took the slot (an idle access, or a g-access
+    /// while the matrix is idle): the bus carried the transfer's address
+    /// (`vic.rs` `kawari_dma_slot`). A phi1 slot is the VIC's: no CPU cycle is taken.
+    KawariDma,
 }
 
 /// What happened in the second half of the cycle: the CPU's half, unless the VIC took it.
@@ -120,6 +124,61 @@ pub struct VicCycle {
     pub g_color: u8,
 }
 
+/// Spec 927 — one Kawari hires fetch: each VRAM access it made, `(address, byte)`
+/// (`KawariVideo::fetch_addrs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KwFetch {
+    /// The colour byte (modes 0/1) or the first pixel byte (modes 2/3).
+    pub color: Option<(u16, u8)>,
+    /// The char pointer (mode 0).
+    pub matrix: Option<(u16, u8)>,
+    /// The pixel byte (the second byte in modes 2/3).
+    pub pixel: Option<(u16, u8)>,
+}
+
+/// Spec 927 — a Kawari DMA slot: one byte between C64 memory and VRAM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KwDma {
+    /// VRAM→DRAM; else DRAM→VRAM.
+    pub to_dram: bool,
+    /// The C64 address the slot reached (bank + 14 bits).
+    pub c64: u16,
+    /// The VRAM address it read or will write.
+    pub vram: u16,
+    pub data: u8,
+    /// The PLA selects RAM there (a VRAM→DRAM byte lands only then).
+    pub ram: bool,
+}
+
+/// Spec 927 — Kawari's half of one cycle, recorded beside the [`VicCycle`] of the same
+/// `clk` while the machine has a Kawari.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KwCycle {
+    pub clk: u64,
+    /// The hires fetches of the cycle: `[phi2, phi1]` (index = `KawariVideo`'s phase).
+    pub fetch: [Option<KwFetch>; 2],
+    pub unlocked: bool,
+    /// `$D037` / `$D038`.
+    pub video_mode1: u8,
+    pub video_mode2: u8,
+    /// `hires_badline` (YSCROLL and the line range, not DEN — H/vicii.v:570-572).
+    pub hires_badline: bool,
+    pub badline_hist: u8,
+    pub vc: u16,
+    pub vcbase: u16,
+    pub fvc: u16,
+    pub rc: u8,
+    pub idle: bool,
+    pub dma: Option<KwDma>,
+}
+
+impl KwCycle {
+    /// A hires mode draws the picture: unlocked, hires on, modes 0-4.
+    pub fn hires_active(&self) -> bool {
+        self.unlocked && self.video_mode1 & 0x10 != 0 && self.video_mode1 >> 5 <= 4
+    }
+}
+
 /// Spec 860 — the sprite registers of one line, taken at cycle 20 (inside the line, after the
 /// pointer fetches that serve it — `LineGeometry::sample_cycle`).
 #[derive(Clone, Copy, Debug, Default)]
@@ -162,6 +221,10 @@ pub struct VicCycleRecorder {
     pub lines: Vec<LineSprites>,
     /// Spec 860 — every store that reached the VIC: (clk, register, value).
     pub reg_writes: Vec<(u64, u8, u8)>,
+    /// Spec 927 — one entry per cycle while the machine has a Kawari, none without.
+    pub kw_cycles: Vec<KwCycle>,
+    /// The hires fetches of the cycle in flight, `[phi2, phi1]`.
+    pub(crate) pending_kw: [Option<KwFetch>; 2],
 }
 
 impl VicCycleRecorder {
@@ -285,6 +348,8 @@ pub struct LineTraceFrame {
     /// Spec 860 — per line, the sprite registers; and every store that reached the VIC.
     pub sprite_lines: Vec<LineSprites>,
     pub reg_writes: Vec<(u64, u8, u8)>,
+    /// Spec 927 — Kawari's half of each cycle, in `cycles`' order; empty without Kawari.
+    pub kw_cycles: Vec<KwCycle>,
 }
 
 /// Spec 863 — the frame a record is laid out in: the model's line and frame lengths, the
@@ -378,6 +443,19 @@ pub fn record_frame(
     which: FrameWhich,
     reference: Option<&[u8]>,
 ) -> Result<LineTraceFrame, String> {
+    record_frame_kw(m, start_clk, which, reference, None)
+}
+
+/// [`record_frame`] with Spec 927's second reference: with Kawari on, `reference_rgb` is
+/// the checkpoint's Kawari frame (`kawari.fbStable`, 1040 × 312 RGB), compared over the
+/// 768-wide canvas besides the VIC's index frame. `verified` holds only when both agree.
+pub fn record_frame_kw(
+    m: &mut Machine,
+    start_clk: u64,
+    which: FrameWhich,
+    reference: Option<&[u8]>,
+    reference_rgb: Option<&[u8]>,
+) -> Result<LineTraceFrame, String> {
     const LEAD: u64 = 300;
     let anchor_clk = m.c64_core.clk;
     // The machine must stand BEFORE the frame: the cycle that arrives at `start_clk` is the
@@ -431,10 +509,15 @@ pub fn record_frame(
     // Compared over the visible window only (384 × 272 on PAL): the draw never writes the
     // framebuffer's last 16 columns, so outside the window both hold whatever they held.
     let w = &geometry.window;
-    let verified = reference.map(|r| {
+    let mut verified = reference.map(|r| {
         crate::render::index_buffer_to_canvas_indices(r, w).2
             == crate::render::index_buffer_to_canvas_indices(&m.vic.displayed[..], w).2
     });
+    if let (Some(r), Some(kw)) = (reference_rgb, m.vic.kw.as_deref()) {
+        let rgb_ok = crate::kawari::video::rgb_buffer_to_canvas(r, w).2
+            == crate::kawari::video::rgb_buffer_to_canvas(&kw.displayed, w).2;
+        verified = Some(verified.unwrap_or(true) && rgb_ok);
+    }
     let accesses: Vec<CpuAccess> = obs.accesses.into_iter().filter(|a| a.clk >= start_clk && a.clk < end).collect();
     let instructions: Vec<Instruction> =
         obs.instructions.into_iter().filter(|i| i.end > start_clk && i.start < end).collect();
@@ -442,6 +525,7 @@ pub fn record_frame(
         rec.lines.into_iter().filter(|l| l.clk >= start_clk && l.clk < end).collect();
     let reg_writes: Vec<(u64, u8, u8)> =
         rec.reg_writes.into_iter().filter(|w| w.0 >= start_clk && w.0 < end).collect();
+    let kw_cycles: Vec<KwCycle> = rec.kw_cycles.into_iter().filter(|c| c.clk >= start_clk && c.clk < end).collect();
     Ok(LineTraceFrame {
         which,
         start_clk,
@@ -453,6 +537,7 @@ pub fn record_frame(
         instructions,
         sprite_lines,
         reg_writes,
+        kw_cycles,
     })
 }
 
@@ -464,6 +549,7 @@ fn phi1_name(k: Phi1Kind) -> &'static str {
         Phi1Kind::IdleGraphics => "gi",
         Phi1Kind::SpritePointer => "p",
         Phi1Kind::SpriteData => "s",
+        Phi1Kind::KawariDma => "kdma",
     }
 }
 
@@ -485,12 +571,77 @@ fn access_name(k: BusKind) -> &'static str {
     }
 }
 
+/// Spec 927 — the `kawari` block of one cycle in `vic/line_trace`.
+fn kw_cycle_json(k: &KwCycle) -> Value {
+    let fetch = |f: &Option<KwFetch>| {
+        f.map(|f| {
+            let a = |p: Option<(u16, u8)>| p.map(|(a, v)| json!({ "a": a, "v": v }));
+            json!({ "color": a(f.color), "matrix": a(f.matrix), "pixel": a(f.pixel) })
+        })
+    };
+    json!({
+        "hires": k.hires_active(),
+        "mode1": k.video_mode1,
+        "mode2": k.video_mode2,
+        "hiresBadLine": k.hires_badline,
+        "badlineHist": k.badline_hist,
+        "vc": k.vc,
+        "vcbase": k.vcbase,
+        "fvc": k.fvc,
+        "rc": k.rc,
+        "idle": k.idle,
+        "phi1": fetch(&k.fetch[1]),
+        "phi2": fetch(&k.fetch[0]),
+        "dma": k.dma.map(|d| json!({
+            "dir": if d.to_dram { "vram_to_c64" } else { "c64_to_vram" },
+            "c64": d.c64,
+            "vram": d.vram,
+            "v": d.data,
+            "ram": d.ram,
+        })),
+    })
+}
+
 impl LineTraceFrame {
+    /// Spec 927 — the frame was recorded on a machine with Kawari: its coordinates are the
+    /// 768-wide frame's (the 1040-wide framebuffer's), twice the stock ones in x.
+    pub fn kawari(&self) -> bool {
+        !self.kw_cycles.is_empty()
+    }
+
+    /// Canvas pixels per lores pixel: 2 with Kawari, 1 without.
+    fn scale(&self) -> i64 {
+        if self.kawari() {
+            crate::kawari::inspect::CANVAS_SCALE
+        } else {
+            1
+        }
+    }
+
+    /// Kawari's half of the cycle at `clk`.
+    pub fn kw_at(&self, clk: u64) -> Option<&KwCycle> {
+        self.kw_cycles.binary_search_by_key(&clk, |c| c.clk).ok().map(|i| &self.kw_cycles[i])
+    }
+
+    /// A hires mode drew the line: the cycle a line's registers are sampled at (cycle 21)
+    /// says so, and the vertical border is open there.
+    fn hires_line(&self, l: usize) -> bool {
+        let g = &self.geometry;
+        let row = self.row(l);
+        let c = &row[g.key_index()];
+        !row[g.vborder_index()].vertical_border && self.kw_at(c.clk).is_some_and(|k| k.hires_active())
+    }
+
     /// Lines `from..=to` as the wire shape. `text` formats an instruction (the daemon owns
     /// the disassembler).
+    ///
+    /// Spec 927 — with Kawari each cycle carries a `kawari` block (the hires fetches with
+    /// their VRAM addresses, the hires counters and badline, a DMA slot) and each line its
+    /// `hiresBadLine`; `fbX` is the 1040-wide framebuffer's column.
     pub fn lines_json(&self, from: u16, to: u16, text: impl Fn(&Instruction) -> String) -> Value {
         let mut out = Vec::new();
         let g = &self.geometry;
+        let scale = self.scale() as u32;
         for line in from..=to.min(g.lines_per_frame as u16 - 1) {
             let base = g.line_offset(line as u64);
             let Some(row) = self.cycles.get(base..base + g.cycles_per_line as usize) else { continue };
@@ -525,7 +676,7 @@ impl LineTraceFrame {
                         "mcbase": c.mcbase,
                         "mainBorder": c.main_border,
                         "vBorder": c.vertical_border,
-                        "fbX": c.fb_x,
+                        "fbX": c.fb_x as u32 * scale,
                         "fbLine": c.fb_line,
                         "d011": c.d011,
                         "d016": c.d016,
@@ -534,6 +685,14 @@ impl LineTraceFrame {
                     })
                 })
                 .collect();
+            let mut cycles = cycles;
+            if self.kawari() {
+                for (c, v) in row.iter().zip(cycles.iter_mut()) {
+                    if let Some(k) = self.kw_at(c.clk) {
+                        v["kawari"] = kw_cycle_json(k);
+                    }
+                }
+            }
             let instructions: Vec<Value> = self
                 .instructions
                 .iter()
@@ -550,14 +709,21 @@ impl LineTraceFrame {
                     })
                 })
                 .collect();
-            out.push(json!({ "line": line, "badLine": row.iter().any(|c| c.bad_line), "cycles": cycles, "instructions": instructions }));
+            let mut l = json!({ "line": line, "badLine": row.iter().any(|c| c.bad_line), "cycles": cycles, "instructions": instructions });
+            if self.kawari() {
+                l["hiresBadLine"] = json!(row.iter().any(|c| self.kw_at(c.clk).is_some_and(|k| k.hires_badline)));
+            }
+            out.push(l);
         }
         json!(out)
     }
 
+    /// Spec 927 — with Kawari: `fbOrigin.x` and `displayWindow.width` are the 768-wide
+    /// frame's, and a `kawari` block says so.
     pub fn header_json(&self) -> Value {
         let g = &self.geometry;
-        json!({
+        let s = self.scale() as usize;
+        let mut h = json!({
             "which": match self.which { FrameWhich::Displayed => "displayed", FrameWhich::Next => "next" },
             "startClk": self.start_clk,
             "verified": self.verified,
@@ -568,15 +734,23 @@ impl LineTraceFrame {
             "cyclesPerLine": g.cycles_per_line,
             "linesPerFrame": g.lines_per_frame,
             "firstLine": g.first_line,
-            "fbOrigin": { "x": g.window.x0(), "y": g.window.first_line },
+            "fbOrigin": { "x": g.window.x0() * s, "y": g.window.first_line },
             "displayWindow": {
                 "firstLine": g.window.first_line,
                 "lastLine": g.window.last_line,
                 "wraps": g.window.wraps(),
-                "width": g.window.width(),
+                "width": g.window.width() * s,
                 "height": g.window.height(),
             },
-        })
+        });
+        if self.kawari() {
+            h["kawari"] = json!({
+                "frameFormat": "rgb1040",
+                "fbWidth": crate::kawari::video::KW_FB_W,
+                "canvasScale": s,
+            });
+        }
+        h
     }
 }
 
@@ -599,6 +773,12 @@ pub mod cell {
     pub const BAD_LINE: u16 = 1 << 10;
     pub const VIC_WRITE: u16 = 1 << 11;
     pub const IDLE_G: u16 = 1 << 12;
+    /// Spec 927 — the cycle's phi1 slot carried a Kawari DMA byte.
+    pub const KAWARI_DMA: u16 = 1 << 13;
+    /// Spec 927 — Kawari fetched hires data from VRAM in the cycle while a hires mode draws.
+    pub const HIRES_FETCH: u16 = 1 << 14;
+    /// Spec 927 — the line is a hires badline.
+    pub const HIRES_BAD_LINE: u16 = 1 << 15;
 }
 
 /// Registers whose value shapes the picture: a store to one inside the visible part of a line
@@ -716,14 +896,20 @@ impl LineTraceFrame {
             .iter()
             .map(|c| {
                 let x = c.fb_x as i64 - g.vis_x0();
-                (c.fb_line == row100 && (0..g.vis_w()).contains(&x)).then_some(x)
+                (c.fb_line == row100 && (0..g.vis_w()).contains(&x)).then_some(x * self.scale())
             })
             .collect()
     }
 
     /// Spec 860 — everything the frozen-frame view draws, from one recorded frame.
+    ///
+    /// Spec 927 — with Kawari every x and width is the 768-wide frame's; the cells carry
+    /// the hires fetch, hires badline and DMA bits; the lines their DMA slots; and the
+    /// objects the hires pictures with their VRAM ranges (`kind: "kawari"`).
     pub fn frame_map_json(&self, include_cells: bool) -> Value {
         let cyc_x = self.cycle_x();
+        let sx = self.scale();
+        let kawari = self.kawari();
         let geo = &self.geometry;
         let n = geo.cycles_per_line as usize;
         let nl = geo.lines_per_frame as usize;
@@ -752,6 +938,7 @@ impl LineTraceFrame {
             let bad = row.iter().any(|c| c.bad_line);
             let (mut stalled, mut owned, mut ba_n) = (0u32, 0u32, 0u32);
             let mut dma = 0u8;
+            let (mut kw_dma, mut kw_bad) = (0u32, false);
             let mut out = Vec::with_capacity(n);
             for c in row {
                 let (w, r) = acc_at.get(&c.clk).copied().unwrap_or((false, false));
@@ -793,10 +980,28 @@ impl LineTraceFrame {
                 if vic_write_at.contains(&c.clk) {
                     b |= cell::VIC_WRITE;
                 }
+                if let Some(k) = kawari.then(|| self.kw_at(c.clk)).flatten() {
+                    if k.dma.is_some() {
+                        b |= cell::KAWARI_DMA;
+                        kw_dma += 1;
+                    }
+                    if k.hires_active() && k.fetch.iter().any(|f| f.is_some()) {
+                        b |= cell::HIRES_FETCH;
+                    }
+                    if k.hires_badline {
+                        b |= cell::HIRES_BAD_LINE;
+                        kw_bad = true;
+                    }
+                }
                 dma |= c.sprite_dma;
                 out.push(b);
             }
-            lines.push(json!({ "line": l, "badLine": bad, "ba": ba_n, "stalled": stalled, "vicOwned": owned, "spriteDma": dma }));
+            let mut ln = json!({ "line": l, "badLine": bad, "ba": ba_n, "stalled": stalled, "vicOwned": owned, "spriteDma": dma });
+            if kawari {
+                ln["hiresBadLine"] = json!(kw_bad);
+                ln["kawariDma"] = json!(kw_dma);
+            }
+            lines.push(ln);
             cells.push(out);
         }
 
@@ -927,9 +1132,9 @@ impl LineTraceFrame {
             let mut chars = std::collections::BTreeSet::new();
             for &k in ks {
                 let c = &cells_list[k];
-                let x = 32 + 8 * c.col as i64 + c.xscroll as i64;
+                let x = (32 + 8 * c.col as i64 + c.xscroll as i64) * sx;
                 x0 = x0.min(x);
-                x1 = x1.max(x + 8);
+                x1 = x1.max(x + 8 * sx);
                 y0 = y0.min(geo.canvas_y(c.l0 as u64));
                 y1 = y1.max(geo.canvas_y(c.l1 as u64) + 1);
                 let vc = (c.vc & 0x3ff) as u32;
@@ -948,7 +1153,7 @@ impl LineTraceFrame {
             let rng = |v: Vec<(u32, u32)>| -> Vec<Value> {
                 coalesce(v).into_iter().map(|(a, b)| json!({ "addr": a, "length": b - a + 1 })).collect()
             };
-            let cols = (x1 - x0) / 8;
+            let cols = (x1 - x0) / (8 * sx);
             let label = format!(
                 "{} · {} ${:04x}{} · screen ${:04x} · bank ${:04x} · {} cells",
                 c0.mode,
@@ -959,7 +1164,7 @@ impl LineTraceFrame {
                 c0.bank,
                 ks.len()
             );
-            objects.push(json!({
+            let mut obj = json!({
                 "kind": "display",
                 "mode": c0.mode,
                 "label": label,
@@ -976,7 +1181,13 @@ impl LineTraceFrame {
                     "colour": rng(color),
                     (if bitmap { "bitmap" } else { "charset" }): rng(data),
                 },
-            }));
+            });
+            // Spec 927 — the VIC fetched these cells, but a hires mode drew the picture over
+            // them (badlines allowed in hires, `$D037` bit 3).
+            if kawari && self.hires_line(c0.l0 as usize) {
+                obj["hiddenByHires"] = json!(true);
+            }
+            objects.push(obj);
         }
 
         // ── sprites: one frame per appearance ──
@@ -998,7 +1209,7 @@ impl LineTraceFrame {
                         "kind": "sprite",
                         "sprite": i,
                         "label": format!("sprite {i}{}{} · ptr ${ptr:02x} → ${block:04x} · x {x}", if mc { " · MC" } else { "" }, if xexp || yexp { " · expanded" } else { "" }),
-                        "x": x as i64 - 24 + 32, "y": geo.canvas_y(a as u64), "w": w, "h": (b - a + 1) as i64,
+                        "x": (x as i64 - 24 + 32) * sx, "y": geo.canvas_y(a as u64), "w": w * sx, "h": (b - a + 1) as i64,
                         "lines": [a, b],
                         "pointer": ptr,
                         "mc": mc, "xExpand": xexp, "yExpand": yexp, "color": color,
@@ -1044,6 +1255,9 @@ impl LineTraceFrame {
             flush(run, &mut objects);
         }
 
+        if kawari {
+            self.kawari_objects(&mut objects);
+        }
         let techniques = self.techniques(&objects, &writes);
 
         let mut out = json!({
@@ -1051,7 +1265,7 @@ impl LineTraceFrame {
             "techniques": techniques,
             "geometry": {
                 "visible": {
-                    "fbX": geo.vis_x0(), "fbY": geo.window.first_line, "w": geo.vis_w(), "h": geo.window.height(),
+                    "fbX": geo.vis_x0() * sx, "fbY": geo.window.first_line, "w": geo.vis_w() * sx, "h": geo.window.height(),
                     "lastLine": geo.window.last_line, "wraps": geo.window.wraps(),
                 },
                 "cycleX": cyc_x,
@@ -1066,10 +1280,100 @@ impl LineTraceFrame {
             "writes": writes,
             "objects": objects,
         });
+        if kawari {
+            out["cellBits"]["kawariDma"] = json!(cell::KAWARI_DMA);
+            out["cellBits"]["hiresFetch"] = json!(cell::HIRES_FETCH);
+            out["cellBits"]["hiresBadLine"] = json!(cell::HIRES_BAD_LINE);
+        }
         if include_cells {
             out["cells"] = json!(cells);
         }
         out
+    }
+
+    /// Spec 927 — the hires pictures: runs of lines a hires mode drew with the same
+    /// `$D037`/`$D038`, each with the VRAM ranges its fetches read (`space: "vram"`). Mode 0
+    /// reads the matrix, the attributes (`colour`) and the glyph rows (`charset`); mode 1
+    /// the colour cells and the bitmap; modes 2-4 the bitmap.
+    fn kawari_objects(&self, objects: &mut Vec<Value>) {
+        let geo = &self.geometry;
+        let nl = geo.lines_per_frame as usize;
+        let sx = self.scale();
+        type Run = (usize, usize, u8, u8, [Vec<(u32, u32)>; 4]);
+        let mut run: Option<Run> = None;
+        let flush = |run: Option<Run>, objects: &mut Vec<Value>| {
+            let Some((l0, l1, m1, m2, spans)) = run else { return };
+            let mode = m1 >> 5;
+            let name = crate::kawari::inspect::hires_mode_name(mode);
+            let names = ["matrix", "colour", "charset", "bitmap"];
+            let mut ranges = serde_json::Map::new();
+            let mut label = vec![name.to_string()];
+            for (n, sp) in names.iter().zip(spans) {
+                if sp.is_empty() {
+                    continue;
+                }
+                let r = coalesce(sp);
+                label.push(format!("{n} ${:04x}", r[0].0));
+                ranges.insert(
+                    n.to_string(),
+                    json!(r.into_iter().map(|(a, b)| json!({ "addr": a, "length": b - a + 1 })).collect::<Vec<_>>()),
+                );
+            }
+            label.push(format!("lines {l0}-{l1}"));
+            objects.push(json!({
+                "kind": "kawari",
+                "space": "vram",
+                "mode": name,
+                "label": label.join(" · "),
+                "x": 32 * sx, "y": geo.canvas_y(l0 as u64), "w": 320 * sx, "h": (l1 - l0 + 1) as i64,
+                "lines": [l0, l1],
+                "videoMode1": m1,
+                "videoMode2": m2,
+                "ranges": Value::Object(ranges),
+            }));
+        };
+        for l in 0..nl {
+            if !self.hires_line(l) {
+                flush(run.take(), objects);
+                continue;
+            }
+            let key = &self.row(l)[geo.key_index()];
+            let Some(kk) = self.kw_at(key.clk) else { continue };
+            let (m1, m2) = (kk.video_mode1, kk.video_mode2);
+            if !matches!(&run, Some((_, l1, a, b, _)) if *l1 + 1 == l && *a == m1 && *b == m2) {
+                flush(run.take(), objects);
+                run = Some((l, l, m1, m2, Default::default()));
+            }
+            let Some(r) = run.as_mut() else { continue };
+            r.1 = l;
+            for c in self.row(l) {
+                let Some(k) = self.kw_at(c.clk) else { continue };
+                let mode = k.video_mode1 >> 5;
+                for f in k.fetch.iter().flatten() {
+                    let mut put = |slot: usize, p: Option<(u16, u8)>| {
+                        if let Some((a, _)) = p {
+                            r.4[slot].push((a as u32, a as u32));
+                        }
+                    };
+                    match mode {
+                        0 => {
+                            put(0, f.matrix);
+                            put(1, f.color);
+                            put(2, f.pixel);
+                        }
+                        1 => {
+                            put(1, f.color);
+                            put(3, f.pixel);
+                        }
+                        _ => {
+                            put(3, f.color);
+                            put(3, f.pixel);
+                        }
+                    }
+                }
+            }
+        }
+        flush(run, objects);
     }
 }
 

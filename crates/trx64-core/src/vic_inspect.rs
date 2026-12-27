@@ -30,6 +30,8 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::kawari::inspect::{KawariFrozen, CANVAS_SCALE, HIRES_W};
+
 // ── checkpoint field accessors (vic-inspect.ts:20-22, :60) ──────────────────────
 
 /// vic-inspect.ts:20 — `reg(cp, i) = (cp.vic.regs[i] ?? 0) & 0xff`.
@@ -104,6 +106,9 @@ pub enum VicInspectMode {
     ExtendedBgText,
     HiresBitmap,
     MulticolorBitmap,
+    /// Spec 927 — a picture Kawari draws (`KawariRegs::mode_name`): a hires mode or the
+    /// enhanced multicolour chars.
+    Kawari(&'static str),
 }
 
 impl VicInspectMode {
@@ -114,6 +119,7 @@ impl VicInspectMode {
             VicInspectMode::ExtendedBgText => "extended_bg_text",
             VicInspectMode::HiresBitmap => "hires_bitmap",
             VicInspectMode::MulticolorBitmap => "multicolor_bitmap",
+            VicInspectMode::Kawari(name) => name,
         }
     }
     fn is_bitmap(self) -> bool {
@@ -138,6 +144,10 @@ pub struct MemoryRef {
     pub bytes: Option<Vec<u8>>,
     pub bank: Option<i64>,
     pub note: Option<String>,
+    /// Spec 927 — the address space when it is not the C64's: `"vram"` (Kawari's video
+    /// RAM) or `"overlay"` (its register overlay, `$00-$FF`). Absent for C64 memory, so a
+    /// ref without Kawari is the one it was.
+    pub space: Option<&'static str>,
 }
 
 impl MemoryRef {
@@ -146,6 +156,9 @@ impl MemoryRef {
         o.insert("kind".into(), json!(self.kind));
         o.insert("addr".into(), json!(self.addr));
         o.insert("length".into(), json!(self.length));
+        if let Some(sp) = self.space {
+            o.insert("space".into(), json!(sp));
+        }
         // Only emit value/bank/note when present (TS omits undefined keys).
         if let Some(v) = self.value {
             o.insert("value".into(), json!(v));
@@ -174,6 +187,12 @@ pub struct VisualNode {
     pub value: Option<i64>,
     pub color_index: Option<i64>,
     pub refs: Vec<MemoryRef>,
+    /// Spec 927 — with Kawari on: the pixel's RGB as the frame holds it (the colour the
+    /// draw resolved through the palette of that moment).
+    pub rgb: Option<[u8; 3]>,
+    /// Spec 927 — with Kawari on: the Kawari side of the answer (mode, registers, where
+    /// the RGB came from).
+    pub kawari: Option<Value>,
 }
 
 impl VisualNode {
@@ -200,6 +219,12 @@ impl VisualNode {
             o.insert("colorIndex".into(), json!(ci));
         }
         o.insert("refs".into(), Value::Array(self.refs.iter().map(|r| r.to_json()).collect()));
+        if let Some(c) = self.rgb {
+            o.insert("rgb".into(), json!(c));
+        }
+        if let Some(k) = &self.kawari {
+            o.insert("kawari".into(), k.clone());
+        }
         Value::Object(o)
     }
 }
@@ -216,11 +241,14 @@ pub struct VicInspectSnapshot {
     pub regs: Vec<i64>,
     pub border: i64,
     pub background: i64,
+    /// Spec 927 — with Kawari on: its registers and VRAM bases (`KawariRegs::
+    /// snapshot_json`). The display area is then 640 canvas pixels wide.
+    pub kawari: Option<Value>,
 }
 
 impl VicInspectSnapshot {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut o = json!({
             "mode": self.mode.as_str(),
             "bankBase": self.bank_base,
             "screenBase": self.screen_base,
@@ -233,7 +261,12 @@ impl VicInspectSnapshot {
             "background": self.background,
             "displayWidth": 320,
             "displayHeight": 200,
-        })
+        });
+        if let Some(k) = &self.kawari {
+            o["displayWidth"] = json!(320 * crate::kawari::inspect::CANVAS_SCALE);
+            o["kawari"] = k.clone();
+        }
+        o
     }
 }
 
@@ -301,6 +334,10 @@ pub fn build_vic_inspect_snapshot(cp: &Value) -> VicInspectSnapshot {
         regs: (0..0x40).map(|i| reg(cp, i)).collect(),
         border: reg(cp, 0x20) & 0x0f,
         background: reg(cp, 0x21) & 0x0f,
+        kawari: cp
+            .get("kawari")
+            .filter(|n| !n.is_null())
+            .map(|n| crate::kawari::inspect::KawariRegs::from_node(n).snapshot_json()),
     }
 }
 
@@ -401,11 +438,11 @@ fn sprite_bounds_at(cp: &Value, ram: &[u8], snap: &VicInspectSnapshot, x: i64, y
             let ptr_addr = snap.screen_base + 0x3f8 + i;
             let ptr = ram_at(ram, ptr_addr);
             let refs = vec![
-                MemoryRef { kind: "sprite_ptr", addr: ptr_addr, length: 1, value: Some(ptr), bytes: None, bank: Some(snap.bank_base), note: None },
-                MemoryRef { kind: "sprite_data", addr: snap.bank_base + ptr * 64, length: 63, value: None, bytes: None, bank: Some(snap.bank_base), note: Some("bounding-box hit; not pixel-exact (no transparency/priority)".into()) },
-                MemoryRef { kind: "vic_reg", addr: 0xd000 + i * 2, length: 1, value: Some(sx & 0xff), bytes: None, bank: None, note: Some("sprite X".into()) },
-                MemoryRef { kind: "vic_reg", addr: 0xd001 + i * 2, length: 1, value: Some(sy), bytes: None, bank: None, note: Some("sprite Y".into()) },
-                MemoryRef { kind: "vic_reg", addr: 0xd027 + i, length: 1, value: Some(reg(cp, (0x27 + i) as usize) & 0x0f), bytes: None, bank: None, note: Some("sprite color".into()) },
+                MemoryRef { space: None, kind: "sprite_ptr", addr: ptr_addr, length: 1, value: Some(ptr), bytes: None, bank: Some(snap.bank_base), note: None },
+                MemoryRef { space: None, kind: "sprite_data", addr: snap.bank_base + ptr * 64, length: 63, value: None, bytes: None, bank: Some(snap.bank_base), note: Some("bounding-box hit; not pixel-exact (no transparency/priority)".into()) },
+                MemoryRef { space: None, kind: "vic_reg", addr: 0xd000 + i * 2, length: 1, value: Some(sx & 0xff), bytes: None, bank: None, note: Some("sprite X".into()) },
+                MemoryRef { space: None, kind: "vic_reg", addr: 0xd001 + i * 2, length: 1, value: Some(sy), bytes: None, bank: None, note: Some("sprite Y".into()) },
+                MemoryRef { space: None, kind: "vic_reg", addr: 0xd027 + i, length: 1, value: Some(reg(cp, (0x27 + i) as usize) & 0x0f), bytes: None, bank: None, note: Some("sprite color".into()) },
             ];
             return Some(VisualNode {
                 node_type: "sprite_bounds",
@@ -416,6 +453,8 @@ fn sprite_bounds_at(cp: &Value, ram: &[u8], snap: &VicInspectSnapshot, x: i64, y
                 value: Some(i),
                 color_index: Some(reg(cp, (0x27 + i) as usize) & 0x0f),
                 refs,
+                rgb: None,
+                kawari: None,
             });
         }
     }
@@ -425,10 +464,16 @@ fn sprite_bounds_at(cp: &Value, ram: &[u8], snap: &VicInspectSnapshot, x: i64, y
 /// vic-inspect.ts:112-161 — `resolveNodeAt(cp, x, y, provenance?)` public entry.
 /// DISPLAY-area coords (x in [0,320), y in [0,200)). Used by `vic/inspect/at_capture`
 /// (which sends display-area pixels, unlike `at`/`region` which send visible-frame).
+///
+/// Spec 927 — with Kawari on (the checkpoint has a `"kawari"` node) the display area is
+/// 640 wide in the frame the client sees: `x` in [0,640), a lores pixel two of them.
 pub fn resolve_node_at_display(cp: &Value, x: i64, y: i64, provenance: Option<&Value>) -> VisualNode {
     let ram = decode_ram(cp).unwrap_or_default();
     let prov = parse_provenance(provenance);
-    resolve_node_at(cp, &ram, x, y, &prov)
+    match KawariFrozen::from_checkpoint(cp) {
+        None => resolve_node_at(cp, &ram, x, y, &prov),
+        Some(k) => kawari_node_at_display(cp, &ram, &k, x, y, &prov),
+    }
 }
 
 /// vic-inspect.ts:112-161 — `resolveNodeAt(cp, x, y, provenance?)`. Display-area.
@@ -468,14 +513,14 @@ fn resolve_node_at(cp: &Value, ram: &[u8], x: i64, y: i64, provenance: &[Provena
 
     if bases.mode.is_bitmap() {
         let screen_addr = bases.screen_base + index;
-        refs.push(MemoryRef { kind: "screen_ram", addr: screen_addr, length: 1, value: Some(ram_at(ram, screen_addr)), bytes: None, bank: Some(bases.bank_base), note: Some("fg/bg colour nibbles".into()) });
+        refs.push(MemoryRef { space: None, kind: "screen_ram", addr: screen_addr, length: 1, value: Some(ram_at(ram, screen_addr)), bytes: None, bank: Some(bases.bank_base), note: Some("fg/bg colour nibbles".into()) });
         let bitmap_addr = bases.bitmap_base + index * 8;
-        refs.push(MemoryRef { kind: "bitmap", addr: bitmap_addr, length: 8, value: None, bytes: byte_run(ram, bitmap_addr, 8, false), bank: Some(bases.bank_base), note: None });
+        refs.push(MemoryRef { space: None, kind: "bitmap", addr: bitmap_addr, length: 8, value: None, bytes: byte_run(ram, bitmap_addr, 8, false), bank: Some(bases.bank_base), note: None });
         if bases.mode == VicInspectMode::MulticolorBitmap {
-            refs.push(MemoryRef { kind: "color_ram", addr: 0xd800 + index, length: 1, value: Some(color_ram(cp, index as usize)), bytes: None, bank: None, note: None });
+            refs.push(MemoryRef { space: None, kind: "color_ram", addr: 0xd800 + index, length: 1, value: Some(color_ram(cp, index as usize)), bytes: None, bank: None, note: None });
         }
-        refs.push(MemoryRef { kind: "vic_reg", addr: 0xd011, length: 1, value: Some(reg(cp, 0x11)), bytes: None, bank: None, note: None });
-        refs.push(MemoryRef { kind: "vic_reg", addr: 0xd018, length: 1, value: Some(reg(cp, 0x18)), bytes: None, bank: None, note: None });
+        refs.push(MemoryRef { space: None, kind: "vic_reg", addr: 0xd011, length: 1, value: Some(reg(cp, 0x11)), bytes: None, bank: None, note: None });
+        refs.push(MemoryRef { space: None, kind: "vic_reg", addr: 0xd018, length: 1, value: Some(reg(cp, 0x18)), bytes: None, bank: None, note: None });
         return VisualNode {
             node_type: "bitmap_cell",
             pixel: (x, y),
@@ -485,6 +530,8 @@ fn resolve_node_at(cp: &Value, ram: &[u8], x: i64, y: i64, provenance: &[Provena
             value: None,
             color_index: None,
             refs,
+            rgb: None,
+            kawari: None,
         };
     }
 
@@ -492,11 +539,11 @@ fn resolve_node_at(cp: &Value, ram: &[u8], x: i64, y: i64, provenance: &[Provena
     let screen_addr = bases.screen_base + index;
     let code = ram_at(ram, screen_addr);
     let color_index = color_ram(cp, index as usize);
-    refs.push(MemoryRef { kind: "screen_ram", addr: screen_addr, length: 1, value: Some(code), bytes: None, bank: Some(bases.bank_base), note: None });
-    refs.push(MemoryRef { kind: "color_ram", addr: 0xd800 + index, length: 1, value: Some(color_index), bytes: None, bank: None, note: None });
+    refs.push(MemoryRef { space: None, kind: "screen_ram", addr: screen_addr, length: 1, value: Some(code), bytes: None, bank: Some(bases.bank_base), note: None });
+    refs.push(MemoryRef { space: None, kind: "color_ram", addr: 0xd800 + index, length: 1, value: Some(color_index), bytes: None, bank: None, note: None });
     let char_addr = bases.char_base + code * 8;
-    refs.push(MemoryRef { kind: "charset", addr: char_addr, length: 8, value: None, bytes: byte_run(ram, char_addr, 8, bases.char_rom_shadow), bank: Some(bases.bank_base), note: if bases.char_rom_shadow { Some("char ROM shadow".into()) } else { None } });
-    refs.push(MemoryRef { kind: "vic_reg", addr: 0xd018, length: 1, value: Some(reg(cp, 0x18)), bytes: None, bank: None, note: None });
+    refs.push(MemoryRef { space: None, kind: "charset", addr: char_addr, length: 8, value: None, bytes: byte_run(ram, char_addr, 8, bases.char_rom_shadow), bank: Some(bases.bank_base), note: if bases.char_rom_shadow { Some("char ROM shadow".into()) } else { None } });
+    refs.push(MemoryRef { space: None, kind: "vic_reg", addr: 0xd018, length: 1, value: Some(reg(cp, 0x18)), bytes: None, bank: None, note: None });
     VisualNode {
         node_type: "text_cell",
         pixel: (x, y),
@@ -506,6 +553,8 @@ fn resolve_node_at(cp: &Value, ram: &[u8], x: i64, y: i64, provenance: &[Provena
         value: Some(code),
         color_index: Some(color_index),
         refs,
+        rgb: None,
+        kawari: None,
     }
 }
 
@@ -531,9 +580,13 @@ pub fn window_of(cp: &Value) -> crate::model::DisplayWindow {
 }
 
 /// The visible frame a checkpoint's picture is: `(width, height, display origin x, y)`.
+///
+/// Spec 927 — with Kawari on the frame is twice as wide (768 on every model): the width
+/// and the display origin's x are doubled, the rows stay.
 pub fn visible_frame(cp: &Value) -> (i64, i64, i64, i64) {
     let w = window_of(cp);
-    (w.width() as i64, w.height() as i64, w.border_left as i64, display_origin_y(&w))
+    let s = if cp.get("kawari").is_some_and(|n| !n.is_null()) { CANVAS_SCALE } else { 1 };
+    (s * w.width() as i64, w.height() as i64, s * w.border_left as i64, display_origin_y(&w))
 }
 
 /// vic-inspect.ts:211 — DISPLAY_ORIGIN.y: display row 0 (raster 51) on the canvas.
@@ -577,11 +630,11 @@ fn make_sprite_node(
         if in_border { "; OPEN BORDER" } else { "" }
     );
     let refs = vec![
-        MemoryRef { kind: "sprite_ptr", addr: ptr_addr, length: 1, value: Some(ptr), bytes: None, bank: Some(bank_base), note: None },
-        MemoryRef { kind: "sprite_data", addr: bank_base + ptr * 64, length: 63, value: None, bytes: None, bank: Some(bank_base), note: Some(data_note) },
-        MemoryRef { kind: "vic_reg", addr: 0xd000 + i * 2, length: 1, value: Some(sx & 0xff), bytes: None, bank: None, note: Some("sprite X".into()) },
-        MemoryRef { kind: "vic_reg", addr: 0xd001 + i * 2, length: 1, value: Some(sy), bytes: None, bank: None, note: Some("sprite Y (raster)".into()) },
-        MemoryRef { kind: "vic_reg", addr: 0xd027 + i, length: 1, value: Some(color & 0x0f), bytes: None, bank: None, note: Some("sprite color".into()) },
+        MemoryRef { space: None, kind: "sprite_ptr", addr: ptr_addr, length: 1, value: Some(ptr), bytes: None, bank: Some(bank_base), note: None },
+        MemoryRef { space: None, kind: "sprite_data", addr: bank_base + ptr * 64, length: 63, value: None, bytes: None, bank: Some(bank_base), note: Some(data_note) },
+        MemoryRef { space: None, kind: "vic_reg", addr: 0xd000 + i * 2, length: 1, value: Some(sx & 0xff), bytes: None, bank: None, note: Some("sprite X".into()) },
+        MemoryRef { space: None, kind: "vic_reg", addr: 0xd001 + i * 2, length: 1, value: Some(sy), bytes: None, bank: None, note: Some("sprite Y (raster)".into()) },
+        MemoryRef { space: None, kind: "vic_reg", addr: 0xd027 + i, length: 1, value: Some(color & 0x0f), bytes: None, bank: None, note: Some("sprite color".into()) },
     ];
     VisualNode {
         node_type: "sprite_bounds",
@@ -592,6 +645,8 @@ fn make_sprite_node(
         value: Some(i),
         color_index: Some(color & 0x0f),
         refs,
+        rgb: None,
+        kawari: None,
     }
 }
 
@@ -662,13 +717,32 @@ fn visible_to_display(vx: f64, vy: f64, origin_y: i64) -> (i64, i64) {
 
 /// vic-inspect.ts:298-317 — `resolveVisibleNodeAt(cp, vx, vy, provenance?)`.
 /// Sprite-first + border-aware. The public entry for the `vic/inspect/at` method.
+///
+/// Spec 927 — with Kawari on the visible frame is 768 wide ([`visible_frame`]); see
+/// [`kawari_visible_node`].
 pub fn resolve_visible_node_at(cp: &Value, vx: f64, vy: f64, provenance: Option<&Value>) -> VisualNode {
     let ram = decode_ram(cp).unwrap_or_default();
     let prov = parse_provenance(provenance);
-    resolve_visible_node_at_inner(cp, &ram, vx, vy, &prov)
+    let kw = KawariFrozen::from_checkpoint(cp);
+    resolve_visible_node_at_inner(cp, &ram, vx, vy, &prov, kw.as_ref())
 }
 
-fn resolve_visible_node_at_inner(cp: &Value, ram: &[u8], vx: f64, vy: f64, provenance: &[ProvenanceLine]) -> VisualNode {
+fn resolve_visible_node_at_inner(
+    cp: &Value,
+    ram: &[u8],
+    vx: f64,
+    vy: f64,
+    provenance: &[ProvenanceLine],
+    kw: Option<&KawariFrozen>,
+) -> VisualNode {
+    match kw {
+        None => resolve_visible_lores(cp, ram, vx, vy, provenance),
+        Some(k) => kawari_visible_node(cp, ram, k, vx, vy, provenance),
+    }
+}
+
+/// The stock VIC's visible-frame resolve (384 wide).
+fn resolve_visible_lores(cp: &Value, ram: &[u8], vx: f64, vy: f64, provenance: &[ProvenanceLine]) -> VisualNode {
     let snap = build_vic_inspect_snapshot(cp);
     if let Some(sprite) = sprite_bounds_at_visible(cp, ram, &snap, vx, vy, provenance) {
         return sprite;
@@ -683,7 +757,11 @@ fn resolve_visible_node_at_inner(cp: &Value, ram: &[u8], vx: f64, vy: f64, prove
         let (dx, dy) = visible_to_display(vx, vy, origin_y);
         return resolve_node_at(cp, ram, dx, dy, provenance);
     }
-    // open border, no sprite → border colour ($D020)
+    border_node(&snap, vx, vy)
+}
+
+/// Open border, no sprite → the border colour (`$D020`).
+fn border_node(snap: &VicInspectSnapshot, vx: f64, vy: f64) -> VisualNode {
     VisualNode {
         node_type: "border",
         pixel: (vx.round() as i64, vy.round() as i64),
@@ -692,7 +770,9 @@ fn resolve_visible_node_at_inner(cp: &Value, ram: &[u8], vx: f64, vy: f64, prove
         mode: snap.mode,
         value: None,
         color_index: Some(snap.border),
-        refs: vec![MemoryRef { kind: "vic_reg", addr: 0xd020, length: 1, value: Some(snap.border), bytes: None, bank: None, note: Some("border colour".into()) }],
+        refs: vec![MemoryRef { space: None, kind: "vic_reg", addr: 0xd020, length: 1, value: Some(snap.border), bytes: None, bank: None, note: Some("border colour".into()) }],
+        rgb: None,
+        kawari: None,
     }
 }
 
@@ -715,20 +795,21 @@ fn resolve_visible_node_at_inner(cp: &Value, ram: &[u8], vx: f64, vy: f64, prove
 /// would claim bytes the selection never covered.
 pub fn coalesce_region_ranges(nodes: &[VisualNode]) -> Vec<Value> {
     use std::collections::BTreeMap;
-    // kind -> sorted (start, end_inclusive), carrying the bank of the first ref.
-    type Spans = (Option<i64>, Vec<(i64, i64)>);
+    // kind -> sorted (start, end_inclusive), carrying the bank of the first ref. Spec 927:
+    // and its address space (a VRAM kind is never a RAM kind, so one space per kind).
+    type Spans = (Option<i64>, Option<&'static str>, Vec<(i64, i64)>);
     let mut spans: BTreeMap<&'static str, Spans> = BTreeMap::new();
     for n in nodes {
         for r in &n.refs {
-            let e = spans.entry(r.kind).or_insert((r.bank, Vec::new()));
+            let e = spans.entry(r.kind).or_insert((r.bank, r.space, Vec::new()));
             if e.0.is_none() {
                 e.0 = r.bank;
             }
-            e.1.push((r.addr, r.addr + r.length.max(1) - 1));
+            e.2.push((r.addr, r.addr + r.length.max(1) - 1));
         }
     }
     let mut out = Vec::new();
-    for (kind, (bank, mut list)) in spans {
+    for (kind, (bank, space, mut list)) in spans {
         list.sort_unstable();
         let mut merged: Vec<(i64, i64)> = Vec::new();
         for (s, e) in list {
@@ -747,6 +828,9 @@ pub fn coalesce_region_ranges(nodes: &[VisualNode]) -> Vec<Value> {
             if let Some(b) = bank {
                 o.insert("bank".into(), json!(b));
             }
+            if let Some(sp) = space {
+                o.insert("space".into(), json!(sp));
+            }
             out.push(Value::Object(o));
         }
     }
@@ -755,6 +839,16 @@ pub fn coalesce_region_ranges(nodes: &[VisualNode]) -> Vec<Value> {
 
 /// Samples in VISIBLE space (8px step), dedups by type:value:cellIndex:rasterLine.
 pub fn resolve_visible_region(cp: &Value, region: (f64, f64, f64, f64), provenance: Option<&Value>) -> Vec<VisualNode> {
+    let kw = KawariFrozen::from_checkpoint(cp);
+    resolve_visible_region_kw(cp, region, provenance, kw.as_ref())
+}
+
+fn resolve_visible_region_kw(
+    cp: &Value,
+    region: (f64, f64, f64, f64),
+    provenance: Option<&Value>,
+    kw: Option<&KawariFrozen>,
+) -> Vec<VisualNode> {
     let ram = decode_ram(cp).unwrap_or_default();
     let prov = parse_provenance(provenance);
     let (rx, ry, rw, rh) = region;
@@ -766,7 +860,7 @@ pub fn resolve_visible_region(cp: &Value, region: (f64, f64, f64, f64), provenan
     while vy < y1 {
         let mut vx = rx;
         while vx < x1 {
-            let n = resolve_visible_node_at_inner(cp, &ram, vx, vy, &prov);
+            let n = resolve_visible_node_at_inner(cp, &ram, vx, vy, &prov, kw);
             let key = node_dedup_key_visible(&n);
             if seen.insert(key) {
                 nodes.push(n);
@@ -814,6 +908,257 @@ pub fn resolve_region(cp: &Value, region: (i64, i64, i64, i64), provenance: Opti
     nodes
 }
 
+// ── Spec 927 — Kawari ────────────────────────────────────────────────────────────
+//
+// With Kawari on the client sees the 768-wide frame (`kawari::inspect`): a lores pixel is
+// two canvas pixels, the display area starts at x 64 and is 640 wide. Sprites stay in
+// lores coordinates, so the sprite hit-test runs on x / 2. Inside the display a hires mode
+// answers with the VRAM bytes that drew the pixel (`KawariFrozen::resolve_hires`); a
+// locked Kawari or a lores mode answers as the stock VIC does, at x / 2. Every node gets
+// the RGB the frame shows at the pixel.
+
+/// The visible-frame resolve with Kawari on. `vx` in [0,768). As the stock resolve does,
+/// a node of the display area names its display pixel (here in the 640-wide display), a
+/// sprite or the border the visible pixel.
+fn kawari_visible_node(
+    cp: &Value,
+    ram: &[u8],
+    k: &KawariFrozen,
+    vx: f64,
+    vy: f64,
+    provenance: &[ProvenanceLine],
+) -> VisualNode {
+    let cx = vx.round() as i64;
+    let cy = vy.round() as i64;
+    let lx = cx.div_euclid(CANVAS_SCALE) as f64;
+    let snap = build_vic_inspect_snapshot(cp);
+    let win = window_of(cp);
+    let origin_y = display_origin_y(&win);
+    let mut node = if let Some(mut n) = sprite_bounds_at_visible(cp, ram, &snap, lx, vy, provenance) {
+        n.pixel = (cx, cy);
+        kawari_sprite(cp, k, n)
+    } else if lx >= DISPLAY_ORIGIN_X as f64
+        && lx < (DISPLAY_ORIGIN_X + 320) as f64
+        && vy >= origin_y as f64
+        && vy < (origin_y + 200) as f64
+    {
+        let (dx, dy) = visible_to_display(lx, vy, origin_y);
+        let hx = (cx - CANVAS_SCALE * DISPLAY_ORIGIN_X).clamp(0, HIRES_W - 1);
+        let mut n = kawari_display_node(cp, ram, k, hx, dx, dy, provenance);
+        n.pixel = (hx, dy);
+        n
+    } else {
+        let mut n = border_node(&snap, lx, vy);
+        n.pixel = (cx, cy);
+        n
+    };
+    kawari_finish(&mut node, k, cx, cy, &win);
+    node
+}
+
+/// The display-area resolve with Kawari on. `x` in [0,640).
+fn kawari_node_at_display(
+    cp: &Value,
+    ram: &[u8],
+    k: &KawariFrozen,
+    x: i64,
+    y: i64,
+    provenance: &[ProvenanceLine],
+) -> VisualNode {
+    let lx = x.div_euclid(CANVAS_SCALE);
+    let snap = build_vic_inspect_snapshot(cp);
+    let mut node = match sprite_bounds_at(cp, ram, &snap, lx, y) {
+        Some(n) => kawari_sprite(cp, k, n),
+        None => kawari_display_node(cp, ram, k, x.clamp(0, HIRES_W - 1), lx.clamp(0, 319), y.clamp(0, 199), provenance),
+    };
+    kawari_finish_node(&mut node, k, x, y, &window_of(cp));
+    node
+}
+
+/// A pixel inside the display area: `hx` the hires x (0..640), `(dx, dy)` the lores
+/// display pixel. A hires mode resolves to VRAM; otherwise the stock answer.
+#[allow(clippy::too_many_arguments)]
+fn kawari_display_node(
+    cp: &Value,
+    ram: &[u8],
+    k: &KawariFrozen,
+    hx: i64,
+    dx: i64,
+    dy: i64,
+    provenance: &[ProvenanceLine],
+) -> VisualNode {
+    let vic = [reg(cp, 0x11) as u8, reg(cp, 0x16) as u8, reg(cp, 0x18) as u8, reg(cp, 0x21) as u8];
+    if let Some(n) = hires_node_at(k, hx, dy, vic) {
+        return n;
+    }
+    let mut n = resolve_node_at(cp, ram, dx, dy, provenance);
+    // The enhanced multicolour chars: the cell's colour bits 2:0 pick one of the eight
+    // extended palettes, bit 3 two-bit or one-bit pixels; $D021-$D023 are not used
+    // (`video::enhanced_mc_colour`).
+    if k.regs.enhanced_mc_char() && n.mode == VicInspectMode::MulticolorText && n.node_type == "text_cell" {
+        let c = n.color_index.unwrap_or(0) as u8;
+        let p = c & 7;
+        n.mode = VicInspectMode::Kawari("kawari_enhanced_mc_text");
+        n.refs.push(MemoryRef {
+            space: Some("overlay"),
+            kind: "kawari_ext_palette",
+            addr: 0xd0 + 2 * p as i64,
+            length: 2,
+            value: None,
+            bytes: Some(vec![k.regs.extended_palettes[2 * p as usize], k.regs.extended_palettes[2 * p as usize + 1]]),
+            bank: None,
+            note: Some(format!(
+                "extended palette {p}, {}",
+                if c & 8 != 0 { "2-bit pixels: entries 0-3" } else { "1-bit pixels: entry 1 set, entry 0 clear" }
+            )),
+        });
+    }
+    n
+}
+
+/// Spec 927 — a pixel of the display area while a hires mode draws the picture: `hx` the
+/// hires x (0..640), `dy` the display row (0..200, raster 51 = row 0), `vic` the stock
+/// registers it depends on, `[$D011, $D016, $D018, $D021]`. `None` when no hires mode
+/// draws. The checkpoint resolve and the live `vic/inspect` both answer from here; the
+/// caller sets the pixel and the RGB ([`kawari_finish_node`]).
+pub fn hires_node_at(k: &KawariFrozen, hx: i64, dy: i64, vic: [u8; 4]) -> Option<VisualNode> {
+    if !k.regs.hires_active() {
+        return None;
+    }
+    let [d011, d016, d018, d021] = vic;
+    let raster = FIRST_DISPLAY_RASTER + dy;
+    // Display line 0 is the first hires badline, raster 48 + YSCROLL (H/vicii.v:570).
+    let line = raster - (48 + (d011 & 7) as i64);
+    Some(match k.resolve_hires(hx, line, d016 & 7, d018, d021) {
+        Some(h) => hires_node(k, h, raster),
+        // Above the first hires badline (or past the 200th line) no row is fetched: the
+        // counters stand, and every slot of the line reads the same bytes.
+        None => VisualNode {
+            node_type: "kawari_idle",
+            pixel: (hx, dy),
+            cell: None,
+            raster: Some((raster, None)),
+            mode: VicInspectMode::Kawari(k.regs.mode_name().unwrap_or("kawari")),
+            value: None,
+            color_index: None,
+            refs: Vec::new(),
+            rgb: None,
+            kawari: Some(json!({
+                "hiresMode": k.regs.hires_mode,
+                "videoMode1": k.regs.video_mode1(),
+                "videoMode2": k.regs.video_mode2(),
+                "note": "no hires row is fetched on this line (before the first hires badline or after the 200th line): the counters stand",
+            })),
+        },
+    })
+}
+
+/// Spec 927 — finish a node of a machine with Kawari: the pixel in the 768-wide frame's
+/// display coordinates `(x, y)`, the RGB at that canvas pixel, the `kawari` block.
+pub fn kawari_finish_node(n: &mut VisualNode, k: &KawariFrozen, x: i64, y: i64, win: &crate::model::DisplayWindow) {
+    n.pixel = (x, y);
+    kawari_finish(n, k, x + CANVAS_SCALE * DISPLAY_ORIGIN_X, y + display_origin_y(win), win);
+}
+
+/// A resolved hires pixel as a node.
+fn hires_node(k: &KawariFrozen, h: crate::kawari::inspect::HiresHit, raster: i64) -> VisualNode {
+    let r = &k.regs;
+    let mut refs: Vec<MemoryRef> = h
+        .refs
+        .iter()
+        .map(|x| MemoryRef {
+            space: Some("vram"),
+            kind: x.kind,
+            addr: x.addr as i64,
+            length: x.length as i64,
+            value: x.value.map(|v| v as i64),
+            bytes: x.bytes.clone(),
+            bank: None,
+            note: x.note.clone(),
+        })
+        .collect();
+    refs.push(MemoryRef { space: None, kind: "kawari_reg", addr: 0xd037, length: 1, value: Some(r.video_mode1() as i64), bytes: None, bank: None, note: Some("video mode 1: hires mode, hires on, badlines allowed, char pixel base".into()) });
+    refs.push(MemoryRef { space: None, kind: "kawari_reg", addr: 0xd038, length: 1, value: Some(r.video_mode2() as i64), bytes: None, bank: None, note: Some("video mode 2: colour base, matrix base".into()) });
+    let idx = h.color_index & 0x0f;
+    refs.push(MemoryRef {
+        space: Some("overlay"),
+        kind: "kawari_palette",
+        addr: 0x40 + 4 * idx as i64,
+        length: 4,
+        value: None,
+        bytes: Some(r.rgb[idx as usize].to_vec()),
+        bank: None,
+        note: Some(format!("palette entry {idx}: R, G, B (6 bits) and an unused byte, as the registers hold it now")),
+    });
+    let (dkind, daddr, dlen) = h.data;
+    let mut kw = json!({
+        "hiresMode": h.mode,
+        "videoMode1": r.video_mode1(),
+        "videoMode2": r.video_mode2(),
+        "data": { "kind": dkind, "space": "vram", "addr": daddr, "length": dlen },
+    });
+    if let Some(n) = h.note {
+        kw["note"] = json!(n);
+    }
+    VisualNode {
+        node_type: h.node_type,
+        pixel: (0, 0),
+        cell: Some(h.cell),
+        raster: Some((raster, None)),
+        mode: VicInspectMode::Kawari(r.mode_name().unwrap_or("kawari")),
+        value: Some(h.value as i64),
+        color_index: Some(idx as i64),
+        refs,
+        rgb: None,
+        kawari: Some(kw),
+    }
+}
+
+/// A sprite hit with Kawari on: an enhanced sprite's planes 1 and 2 come from VRAM.
+fn kawari_sprite(cp: &Value, k: &KawariFrozen, mut n: VisualNode) -> VisualNode {
+    let i = n.value.unwrap_or(0) as usize & 7;
+    let pointer = n.refs.iter().find(|r| r.kind == "sprite_ptr").and_then(|r| r.value).unwrap_or(0) as u8;
+    let mc = reg(cp, 0x1c) & (1 << i) != 0;
+    if let Some((p1, p2)) = k.regs.sprite_planes(i, pointer, mc) {
+        for (a, plane) in [(p1, 1), (p2, 2)] {
+            n.refs.push(MemoryRef {
+                space: Some("vram"),
+                kind: "vram_sprite_plane",
+                addr: a as i64,
+                length: 63,
+                value: None,
+                bytes: Some(k.vram_range(a, 63).to_vec()),
+                bank: None,
+                note: Some(format!("enhanced sprite plane {plane}")),
+            });
+        }
+        let p = (reg(cp, 0x27 + i) & 7) as u8;
+        n.kawari = Some(json!({
+            "enhancedSprite": true,
+            "palettes": [p, (p + 1) & 7],
+            "note": "a pixel's 3-bit value picks entry {(colour[2:0] + v[2]) & 7, v[1:0]} of the extended palettes",
+        }));
+    }
+    n
+}
+
+/// Every Kawari node: the RGB the frame shows at canvas `(cx, cy)` (the palette's, as it
+/// stands, when the checkpoint carries no frame) and the `kawari` block.
+fn kawari_finish(n: &mut VisualNode, k: &KawariFrozen, cx: i64, cy: i64, win: &crate::model::DisplayWindow) {
+    let (rgb, source) = match k.frame_rgb(cx, cy, win) {
+        Some(c) => (Some(c), "frame"),
+        None => (n.color_index.map(|i| k.regs.palette_rgb(i as u8)), "palette"),
+    };
+    n.rgb = rgb;
+    let mut kw = n.kawari.take().unwrap_or_else(|| {
+        json!({ "videoMode1": k.regs.video_mode1(), "videoMode2": k.regs.video_mode2() })
+    });
+    kw["unlocked"] = json!(k.regs.activated);
+    kw["hires"] = json!(k.regs.hires_active());
+    kw["rgbSource"] = json!(source);
+    n.kawari = Some(kw);
+}
+
 // ── frozen-inspect evidence (vic-inspect.ts:172-200) ────────────────────────────
 
 /// vic-inspect.ts:172-200 — `assembleInspectEvidence(cp, checkpointId, opts)`.
@@ -831,12 +1176,13 @@ pub fn assemble_inspect_evidence(
 ) -> Value {
     let ram = decode_ram(cp).unwrap_or_default();
     let prov = parse_provenance(provenance);
+    let kw = KawariFrozen::from_checkpoint(cp);
     let mut selected: Vec<VisualNode> = Vec::new();
     for (x, y) in points {
-        selected.push(resolve_visible_node_at_inner(cp, &ram, *x, *y, &prov));
+        selected.push(resolve_visible_node_at_inner(cp, &ram, *x, *y, &prov, kw.as_ref()));
     }
     if let Some(r) = region {
-        selected.extend(resolve_visible_region(cp, r, provenance));
+        selected.extend(resolve_visible_region_kw(cp, r, provenance, kw.as_ref()));
     }
     let media_state = cp.get("media").cloned().unwrap_or(Value::Null);
     let provenance_out = provenance.filter(|p| !p.is_null()).cloned();
@@ -1014,10 +1360,20 @@ fn data_ref_of(node: &VisualNode) -> Option<(i64, i64)> {
 fn kind_for_node(node_type: &str) -> Option<&'static str> {
     match node_type {
         "sprite_bounds" => Some("sprite"),
-        "bitmap_cell" => Some("bitmap"),
-        "text_cell" => Some("charset"),
+        "bitmap_cell" | "kawari_bitmap_cell" => Some("bitmap"),
+        "text_cell" | "kawari_text_cell" => Some("charset"),
         _ => None,
     }
+}
+
+/// Spec 927 — the VRAM range a hires node's picture is (`kawari.data`: the 2 KiB charset
+/// half of a text cell, the whole bitmap of a bitmap mode), `None` for every other node.
+fn vram_data_ref_of(node: &VisualNode) -> Option<(u16, usize)> {
+    if !matches!(node.node_type, "kawari_text_cell" | "kawari_bitmap_cell") {
+        return None;
+    }
+    let d = node.kawari.as_ref()?.get("data")?;
+    Some((d.get("addr")?.as_u64()? as u16, d.get("length")?.as_u64()? as usize))
 }
 
 /// asset-join.ts:38-50 — the classification + the matched candidate + evidence.
@@ -1028,13 +1384,19 @@ pub struct AssetJoinResult {
     pub ram_hash: String,
     pub candidate: Option<AssetCandidate>,
     pub evidence: String,
+    /// Spec 927 — `Some("vram")` when the range is Kawari's video RAM; `None` for C64 RAM.
+    pub space: Option<&'static str>,
 }
 
 impl AssetJoinResult {
     fn to_json(&self) -> Value {
         let mut o = serde_json::Map::new();
         o.insert("classification".into(), json!(self.classification));
-        o.insert("memoryRange".into(), json!({ "addr": self.memory_range.0, "length": self.memory_range.1 }));
+        let mut mr = json!({ "addr": self.memory_range.0, "length": self.memory_range.1 });
+        if let Some(sp) = self.space {
+            mr["space"] = json!(sp);
+        }
+        o.insert("memoryRange".into(), mr);
         o.insert("ramHash".into(), json!(self.ram_hash));
         if let Some(c) = &self.candidate {
             o.insert("candidate".into(), c.to_json());
@@ -1054,11 +1416,35 @@ pub fn match_visual_node_to_asset(ram: &[u8], node: &VisualNode, candidates: &[A
             ram_hash: String::new(),
             candidate: None,
             evidence: format!("{} has no resolvable data range", node.node_type),
+            space: None,
         };
     };
     let ram_hash = hash_ram_range(ram, addr, hash_len);
+    join_by_hash(node, addr, hash_len, ram_hash, candidates, None)
+}
+
+/// Spec 927 — the join of a hires node: the bytes are Kawari's VRAM (`vram`, the range
+/// [`vram_data_ref_of`] names), hashed and matched against the candidates exactly as RAM
+/// bytes are. `None` when the node is not a hires node.
+pub fn match_vram_node_to_asset(vram: &[u8], node: &VisualNode, candidates: &[AssetCandidate]) -> Option<AssetJoinResult> {
+    let (addr, len) = vram_data_ref_of(node)?;
+    let end = (addr as usize + len).min(vram.len());
+    let bytes = vram.get(addr as usize..end).unwrap_or(&[]);
+    Some(join_by_hash(node, addr as i64, len as i64, sha256_hex(bytes), candidates, Some("vram")))
+}
+
+/// J1 over a hashed range: an exact candidate, or an honest `runtime_generated`.
+fn join_by_hash(
+    node: &VisualNode,
+    addr: i64,
+    hash_len: i64,
+    ram_hash: String,
+    candidates: &[AssetCandidate],
+    space: Option<&'static str>,
+) -> AssetJoinResult {
     let memory_range = (addr, hash_len);
     let want_kind = kind_for_node(node.node_type);
+    let where_mem = if space == Some("vram") { "VRAM" } else { "RAM" };
 
     // Step 1 (J1) — exact: runtime bytes == an extracted asset, placed verbatim.
     let exact = candidates
@@ -1072,9 +1458,10 @@ pub fn match_visual_node_to_asset(ram: &[u8], node: &VisualNode, candidates: &[A
             ram_hash,
             candidate: Some(c.clone()),
             evidence: format!(
-                "RAM ${:x}..+{} == {} ({} {} @ {}+${:x})",
+                "{where_mem} ${:x}..+{} == {} ({} {} @ {}+${:x})",
                 addr, hash_len, c.id, c.kind, c.format, where_, c.offset
             ),
+            space,
         };
     }
 
@@ -1084,7 +1471,11 @@ pub fn match_visual_node_to_asset(ram: &[u8], node: &VisualNode, candidates: &[A
         memory_range,
         ram_hash,
         candidate: None,
-        evidence: "no exact asset hash match (no trace source supplied)".to_string(),
+        evidence: match space {
+            Some("vram") => format!("VRAM ${addr:x}..+{hash_len}: no exact asset hash match (no trace source supplied)"),
+            _ => "no exact asset hash match (no trace source supplied)".to_string(),
+        },
+        space,
     }
 }
 
@@ -1096,6 +1487,9 @@ fn hx(n: i64) -> String {
 
 /// asset-join-knowledge.ts:49-104 — `assetJoinToKnowledge(r, ctx)`.
 pub fn asset_join_to_knowledge(r: &AssetJoinResult, artifact_id: &str) -> Value {
+    if r.space == Some("vram") {
+        return vram_join_to_knowledge(r, artifact_id);
+    }
     let (mr_addr, mr_len) = r.memory_range;
     let mem_ref = format!("{artifact_id}:mem:{}+{}", hx(mr_addr), mr_len);
     let vis_ref = format!("{artifact_id}:visual:{}", hx(mr_addr));
@@ -1178,14 +1572,75 @@ pub fn asset_join_to_knowledge(r: &AssetJoinResult, artifact_id: &str) -> Value 
     })
 }
 
+/// Spec 927 — the knowledge of a join over Kawari's VRAM. The chain names the range as
+/// `<artifact>:vram:$addr+len`, never `:mem:`. No annotation is proposed and the finding
+/// carries no `addressRange`: both name C64 addresses for the disassembly, and a VRAM
+/// address is none.
+fn vram_join_to_knowledge(r: &AssetJoinResult, artifact_id: &str) -> Value {
+    let (addr, len) = r.memory_range;
+    let mem_ref = format!("{artifact_id}:vram:{}+{}", hx(addr), len);
+    let vis_ref = format!("{artifact_id}:visual:vram:{}", hx(addr));
+    let mut relations: Vec<Value> = vec![json!({
+        "from": { "kind": "VisualElement", "ref": vis_ref },
+        "to": { "kind": "MemoryRange", "ref": mem_ref },
+        "relation": "maps-to",
+        "evidence": format!("frozen-inspect node @ VRAM {}", hx(addr)),
+    })];
+    let mut tags = vec![json!("vic-inspect"), json!("asset-join"), json!("kawari"), json!("vram"), json!(r.classification)];
+    let title = match &r.candidate {
+        Some(c) => {
+            let art_ref = format!("{}:file:{}+{}", c.artifact_id, hx(c.offset), c.length);
+            relations.push(json!({
+                "from": { "kind": "MemoryRange", "ref": mem_ref },
+                "to": { "kind": "ArtifactRange", "ref": art_ref },
+                "relation": "derived-from",
+                "evidence": r.evidence,
+            }));
+            if let Some(m) = &c.medium_ref {
+                relations.push(json!({
+                    "from": { "kind": "ArtifactRange", "ref": art_ref },
+                    "to": { "kind": "MediaRegion", "ref": format!("{}@{}", m, hx(c.offset)) },
+                    "relation": "contains",
+                    "evidence": format!("{} {} on {}", c.kind, c.format, m),
+                }));
+            }
+            tags.push(json!(c.kind));
+            format!("{}: VRAM {} ⇐ {} ({} {})", r.classification, hx(addr), c.id, c.kind, c.format)
+        }
+        None => format!("No static origin for VRAM {} ({})", hx(addr), r.classification),
+    };
+    json!({
+        "classification": r.classification,
+        "relations": relations,
+        "annotations": [],
+        "finding": {
+            "kind": "observation",
+            "title": title,
+            "summary": r.evidence,
+            "tags": tags,
+        },
+    })
+}
+
 // ── resolveVisualOrigin (asset-origin.ts) ───────────────────────────────────────
 
 /// asset-origin.ts:22-32 — `resolveVisualOrigin(cp, node, candidates, ctx)`.
 /// Returns `{ result, knowledge }` JSON values (the node is supplied by the
 /// caller; the WS handler echoes it alongside). 1:1 wire shape.
+///
+/// Spec 927 — a hires node's origin is in Kawari's VRAM: the checkpoint's VRAM is hashed
+/// over the range the node names ([`match_vram_node_to_asset`]).
 pub fn resolve_visual_origin(cp: &Value, node: &VisualNode, candidates: &[AssetCandidate], artifact_id: &str) -> (Value, Value) {
-    let ram = decode_ram(cp).unwrap_or_default();
-    let result = match_visual_node_to_asset(&ram, node, candidates);
+    let vram_join = vram_data_ref_of(node)
+        .and_then(|_| KawariFrozen::from_checkpoint(cp))
+        .and_then(|k| match_vram_node_to_asset(&k.vram, node, candidates));
+    let result = match vram_join {
+        Some(r) => r,
+        None => {
+            let ram = decode_ram(cp).unwrap_or_default();
+            match_visual_node_to_asset(&ram, node, candidates)
+        }
+    };
     let knowledge = asset_join_to_knowledge(&result, artifact_id);
     (result.to_json(), knowledge)
 }
