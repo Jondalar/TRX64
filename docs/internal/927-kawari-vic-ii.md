@@ -1,6 +1,6 @@
 # 927 — Kawari VIC-II
 
-**Status:** PROPOSED (2026-12-27) — assessed; §5.1 decided, §5.2–5.8 open; not built.
+**Status:** PROPOSED (2026-12-27) — assessed; §5.1, 5.2 and 5.8 decided, §5.3–5.7 and the variant name open; not built.
 **Source:** owner, 2026-12-27: "Ich möchte, dass wir Kawari in vollem Umfang supporten … Neuer
 Bildpfad dazu, I/O register, Coprozessor".
 **Inventory:** [`inventory-927-kawari.md`](inventory-927-kawari.md) — every feature, register,
@@ -98,12 +98,11 @@ the inventory's §11.1 (A–N) is built or decided against here.
 1. **Reference — DECIDED (owner, 2026-12-27):** the fork gives the structure and the names,
    because it patches the `viciisc` that TRX64 ported. Where the fork and the RTL differ, the
    behaviour follows the RTL; each such place is listed in the inventory's §6 and cited in the code.
-2. **Which Kawari.** Proposal:
-   - upstream main 1.20, the Large board, the full build: 64K, hires, math, blitter,
-     co-processor, enhanced sprites, configurable RGB and luma, EEPROM. This is the
-     configuration of `trx64uk`.
-   - It reports CAP $DF/$03 and version 1.20.
-   - The variant name is still open: upstream forbids "main" for forks.
+2. **Which Kawari — DECIDED (owner, 2026-12-27):** upstream main 1.20, the Large board, the full
+   build: 64K, hires, math, blitter, co-processor, enhanced sprites, configurable RGB and luma,
+   EEPROM (with HIRES_RESET). This is the configuration of `trx64uk`, so the two compare one to
+   one. It reports CAP $DF/$03 and version 1.20, as the board does, not the fork's values. The
+   variant name is still open: upstream forbids "main" for forks.
 3. **Canvas width with Kawari on.** 768 (2× today's 384, the same border), or the fork's 704
    (narrower border).
 4. **Palette pipeline.** Per raster line or per pixel. RGB only, or also a composite model from
@@ -114,8 +113,8 @@ the inventory's §11.1 (A–N) is built or decided against here.
 6. **Bulk flash** (`$D034` SPI flash, the bitstream updater): in or out. The settings EEPROM is in.
 7. **Turbo registers.** Proposal: as in the FPGA core, the U64/C128 registers answer only while
    Kawari is locked, and the unlock write always reaches Kawari.
-8. **Version pin and tracking:** pin upstream `914f725` and the fork `3a77c9f`. A later upstream
-   change is a new decision, not a silent drift.
+8. **Version pin — DECIDED (owner, 2026-12-27, with §5.2):** upstream `914f725` and the fork
+   `3a77c9f`. A later upstream change is a new decision, not a silent drift.
 
 ## 6. Build order, as proposed (each step complete, with its tests)
 
