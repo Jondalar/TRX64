@@ -15000,12 +15000,22 @@ pub(crate) fn stream_maybe_autocapture(st: &mut State, frame: u64, elapsed_cycle
     let cycles = st.session.machine.c64_core.clk;
     // Render-anchor: the framebuffer-omitted core payload. A capture Err is a ring gap,
     // swallowed — the advance continues.
-    let cp = capture_recorder_anchor_payload(&mut st.session);
+    // The cart blobs go to the ring raw: no base64 of the `.crt` and its flash per anchor,
+    // and an unchanged one is matched by comparison (`capture_with_blobs`).
+    let (cp, cart_flash) = capture_anchor_without_cart_blobs(&mut st.session);
+    let mut blobs: Vec<(&'static str, &[u8])> = Vec::with_capacity(2);
+    if let Some(b) = anchor_cart_bytes(&st.session.machine) {
+        blobs.push(("cartBytes", b));
+    }
+    if let Some(f) = cart_flash.as_deref() {
+        blobs.push(("cartFlash", f));
+    }
+    let captured = st.checkpoint_ring.capture_with_blobs(cp, frame, cycles, &blobs);
     // Spec 769.5a — store a downscaled thumbnail of the live frame keyed by the ring's
     // assigned id, in the SEPARATE thumb store (= c64re captureThumb at the auto-capture
     // point). The anchor itself stays framebuffer-omitted (BUG-049); the filmstrip reads the
     // picture from this store, so every auto-anchor gets a thumbnail.
-    if let Ok(r) = st.checkpoint_ring.capture(cp, frame, cycles) {
+    if let Ok(r) = captured {
         let (w, h, indices) = st.session.machine.render_canvas_indices();
         if let Some(thumb) = make_thumb_from_canvas(w, h, &indices) {
             store_checkpoint_thumb(st, r.id, thumb);
@@ -18281,6 +18291,28 @@ fn ring_dump_info_to_json(info: &trx64_core::ring_dump::RingDumpInfo) -> Value {
 /// NULLED — those ride the recorder's gen-gated medium stream. The small cart
 /// bank/control state still rides the anchor's `media` metadata (c64re semantics).
 fn capture_recorder_anchor_payload(session: &mut Session) -> Value {
+    let (mut cp, cart_flash) = capture_anchor_without_cart_blobs(session);
+    if let Some(b) = anchor_cart_bytes(&session.machine) {
+        cp["cartBytes"] = trx64_core::native_snapshot::ta_u8(b);
+    }
+    if let Some(f) = cart_flash {
+        cp["cartFlash"] = trx64_core::native_snapshot::ta_u8(&f);
+    }
+    cp
+}
+
+/// The cartridge's `.crt` bytes as an anchor carries them (`capture_cart_blobs`'s first
+/// half), borrowed: the ring's auto-capture hands them over raw.
+fn anchor_cart_bytes(machine: &trx64_core::Machine) -> Option<&[u8]> {
+    machine.cartridge.as_ref()?;
+    machine.cartridge_image.as_ref().map(|img| img.raw_bytes.as_slice())
+}
+
+/// [`capture_recorder_anchor_payload`] with `cartBytes`/`cartFlash` left null, and the
+/// writable flash returned beside it: the ring's auto-capture hands both blobs to the
+/// ring raw (`capture_with_blobs`), which stores the entry the full payload would give
+/// without a base64 round trip of up to 16 MiB per anchor.
+fn capture_anchor_without_cart_blobs(session: &mut Session) -> (Value, Option<Vec<u8>>) {
     let (disk_path, disk_format) = match session.machine.drive8.get_attached_disk() {
         Some(d) => (
             d.backing_path.clone().unwrap_or_default(),
@@ -18326,8 +18358,10 @@ fn capture_recorder_anchor_payload(session: &mut Session) -> Value {
     // The `.crt` bytes never change during a session, so the ring's content-addressed
     // pool stores exactly ONE copy for the whole window regardless of its length. The
     // flash rides for the separate reason in §7b (a game that writes it, plus the
-    // picture-regeneration frames).
-    let (cart_bytes, cart_flash) = capture_cart_blobs(&mut session.machine);
+    // picture-regeneration frames). Both are returned or borrowed beside the tree, not
+    // put in it (the function's doc).
+    let clk = session.machine.c64_core.clk;
+    let cart_flash = session.machine.cartridge.as_mut().and_then(|c| c.writable_image(clk));
     // Spec 853 D6 — the ring omits the expansion RAM as well as the framebuffer. This is
     // the ONE caller that does: every persisting path (dump, vsf, undump round-trips)
     // carries it, because a `.c64re` pays the 16 MB once and a ring entry would pay it
@@ -18338,8 +18372,8 @@ fn capture_recorder_anchor_payload(session: &mut Session) -> Value {
         &disk_format,
         None,
         None,
-        cart_bytes.as_deref(),
-        cart_flash.as_deref(),
+        None,
+        None,
         trx64_core::c64re_snapshot::CaptureOpts { omit_framebuffer: true, omit_expansion_ram: true },
     );
     // The GCR overlay is the only slot still omitted here (see above).
@@ -18362,7 +18396,7 @@ fn capture_recorder_anchor_payload(session: &mut Session) -> Value {
             .unwrap_or(true),
         "anchor payload carries a framebuffer — omit_framebuffer was not honoured"
     );
-    cp
+    (cp, cart_flash)
 }
 
 /// Build the live medium descriptors for the recorder gen-gate. Currently the
@@ -21079,6 +21113,33 @@ mod batch1_tests {
                 "the mutable GCR overlay stays out of the anchor by design"
             );
         }
+    }
+
+    /// The auto-capture hands the cart blobs to the ring raw; the entry must restore the
+    /// blobs the full anchor payload carries, byte for byte.
+    #[test]
+    fn an_auto_anchor_restores_the_cart_blobs_the_full_payload_carries() {
+        let st = make_state();
+        let mut g = st.lock().unwrap();
+        let crt = build_crt_for_test(
+            32, 1, 0, "EF",
+            &[(0, 0x8000, vec![0x11u8; 0x2000]), (0, 0xa000, vec![0x22u8; 0x2000])],
+        );
+        g.session.machine.attach_cart_from_bytes(&crt, "EF").expect("attach EF");
+        let want = capture_recorder_anchor_payload(&mut g.session);
+        assert!(!want["cartBytes"].is_null() && !want["cartFlash"].is_null());
+        let per = g.session.machine.timing().cycles_per_frame * g.checkpoint_cadence_frames.max(1);
+        for frame in 1..=2 {
+            stream_maybe_autocapture(&mut g, frame, per);
+        }
+        let ids: Vec<String> = g.checkpoint_ring.list().into_iter().map(|r| r.id).collect();
+        assert_eq!(ids.len(), 2);
+        for id in &ids {
+            let got = g.checkpoint_ring.restore_snapshot(id).unwrap();
+            assert_eq!(got["cartBytes"], want["cartBytes"]);
+            assert_eq!(got["cartFlash"], want["cartFlash"]);
+        }
+        assert_eq!(g.checkpoint_ring.stats().disk_image_versions, 2, "one .crt and one flash, pooled once");
     }
 
     /// PLAY after a rewind runs the EMULATION from here — it does not replay the anchors
