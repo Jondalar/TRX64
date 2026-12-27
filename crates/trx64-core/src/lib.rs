@@ -57,6 +57,7 @@ pub mod full_sc;
 pub mod gcr;
 pub mod iec;
 pub mod iec_device;
+pub mod kawari_cpu;
 pub mod keyboard;
 pub mod m93c86;
 pub mod model;
