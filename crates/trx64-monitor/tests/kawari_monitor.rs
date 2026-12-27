@@ -1,0 +1,281 @@
+//! Spec 927 C2 — the monitor's Kawari doors: the `vram` lens, `io`, the `coproc`
+//! device, the `kawari` switch and the help that names them.
+//!
+//! The host here has a machine and, for the switch, a stand-in for a host's run path:
+//! `run_to_frame_boundary` lands the VIC on line 0 the way a host's own advance would.
+//! A fresh `Machine::new()` stands on line 0, so most tests switch without running.
+
+use trx64_core::Machine;
+use trx64_monitor::addr_spans::{self, Space};
+use trx64_monitor::host::{Device, MonitorHost};
+use trx64_monitor::session::MonitorSession;
+use trx64_monitor::verbs::{classify, coproc_state_name, monitor_help_text, try_exec};
+use trx64_monitor::MachineEffect;
+
+struct KawariHost {
+    machine: Machine,
+    /// Whether this host can run its machine to the frame boundary; `false` takes the
+    /// trait's default (a refusal).
+    can_run: bool,
+    runs: usize,
+}
+
+impl KawariHost {
+    fn new() -> Self {
+        KawariHost { machine: Machine::new(), can_run: true, runs: 0 }
+    }
+
+    fn with_kawari() -> Self {
+        let mut h = Self::new();
+        assert_eq!(h.machine.vic.raster_line, 0);
+        h.machine.set_kawari(true).unwrap();
+        h
+    }
+}
+
+impl MonitorHost for KawariHost {
+    fn machine(&mut self) -> &mut Machine {
+        &mut self.machine
+    }
+
+    fn run_to_frame_boundary(&mut self) -> Result<(), String> {
+        if !self.can_run {
+            return Err(self.unavailable("running to the frame boundary"));
+        }
+        self.runs += 1;
+        // Stands in for the host's run path, which ends on line 0.
+        self.machine.vic.raster_line = 0;
+        Ok(())
+    }
+}
+
+/// Run a line, plain text (the address marks removed).
+fn run(mon: &mut MonitorSession, host: &mut KawariHost, line: &str) -> Result<String, String> {
+    try_exec(mon, host, line)
+        .unwrap_or_else(|| Err(format!("not a library verb: {line}")))
+        .map(|s| addr_spans::plain(&s))
+        .map_err(|e| addr_spans::plain(&e))
+}
+
+/// Run a line, marked text (for the spans).
+fn run_marked(mon: &mut MonitorSession, host: &mut KawariHost, line: &str) -> String {
+    try_exec(mon, host, line).expect("a library verb").expect(line)
+}
+
+#[test]
+fn without_kawari_the_lens_and_the_device_refuse_and_kawari_says_off() {
+    let mut mon = MonitorSession::new();
+    let mut host = KawariHost::new();
+    let k = run(&mut mon, &mut host, "kawari").unwrap();
+    assert!(k.starts_with("kawari: off"), "{k}");
+    for line in ["m vram 0000", "d vram 0000", "wr vram 0000 01", "f vram 0000 000f 01", "t vram 0 f 100", "c vram 0 f 100", "h vram 0 ffff 01"] {
+        let e = run(&mut mon, &mut host, line).unwrap_err();
+        assert!(e.contains("kawari on"), "{line}: {e}");
+    }
+    assert!(!host.devices().contains(&Device::Coproc));
+    assert!(run(&mut mon, &mut host, "device coproc").is_err());
+    assert!(!run(&mut mon, &mut host, "io").unwrap().contains("KAWARI"));
+}
+
+#[test]
+fn kawari_on_at_line_0_switches_without_running_and_off_switches_back() {
+    let mut mon = MonitorSession::new();
+    let mut host = KawariHost::new();
+    let on = run(&mut mon, &mut host, "kawari on").unwrap();
+    assert!(on.starts_with("kawari: on at line 0"), "{on}");
+    assert!(on.contains("locked"), "{on}");
+    assert_eq!(host.runs, 0, "already on line 0: nothing to run");
+    assert!(host.machine.kawari_enabled());
+    assert_eq!(run(&mut mon, &mut host, "kawari on").unwrap(), "kawari: already on");
+
+    let st = run(&mut mon, &mut host, "kawari").unwrap();
+    assert!(st.contains("kawari: on, locked (0 of 4"), "{st}");
+    assert!(st.contains("version 1.20") && st.contains("cap $df/$03"), "{st}");
+    assert!(st.contains("eeprom 2048 bytes") && st.contains("flash 2097152 bytes"), "{st}");
+    assert!(st.contains("coproc: pc $"), "{st}");
+
+    let off = run(&mut mon, &mut host, "kawari off").unwrap();
+    assert!(off.starts_with("kawari: off at line 0"), "{off}");
+    assert!(!host.machine.kawari_enabled());
+
+    assert_eq!(classify("kawari on"), MachineEffect::Mutates);
+    assert_eq!(classify("kawari off"), MachineEffect::Mutates);
+    assert_eq!(classify("kawari"), MachineEffect::Observes);
+    assert!(run(&mut mon, &mut host, "kawari sideways").unwrap_err().contains("usage"));
+}
+
+#[test]
+fn away_from_line_0_the_host_runs_to_the_frame_boundary_or_the_switch_refuses() {
+    let mut mon = MonitorSession::new();
+    let mut host = KawariHost::new();
+    host.machine.vic.raster_line = 100;
+    host.can_run = false;
+    let e = run(&mut mon, &mut host, "kawari on").unwrap_err();
+    assert!(e.contains("line 100") && e.contains("not available in this host"), "{e}");
+    assert!(!host.machine.kawari_enabled(), "a refused switch changes nothing");
+
+    host.can_run = true;
+    let on = run(&mut mon, &mut host, "kawari on").unwrap();
+    assert!(on.starts_with("kawari: on at line 0"), "{on}");
+    assert_eq!(host.runs, 1);
+}
+
+#[test]
+fn the_vram_lens_reads_writes_fills_moves_compares_and_hunts() {
+    let mut mon = MonitorSession::new();
+    let mut host = KawariHost::with_kawari();
+    let ram_before = host.machine.ram[0x1000..0x1003].to_vec();
+
+    run(&mut mon, &mut host, "wr vram 1000 a9 01 60").unwrap();
+    assert_eq!(host.machine.kawari_read_vram(0x1000), Some(0xa9));
+    assert_eq!(host.machine.kawari_read_vram(0x1002), Some(0x60));
+    assert_eq!(&host.machine.ram[0x1000..0x1003], ram_before.as_slice(), "C64 RAM untouched");
+
+    let m = run(&mut mon, &mut host, "m vram 1000 1002").unwrap();
+    assert!(m.starts_with(">V:1000  a9 01 60"), "{m}");
+    let marked = run_marked(&mut mon, &mut host, "m vram 1000 1002");
+    let (_, spans) = addr_spans::strip(&marked);
+    assert_eq!(spans[0].space, Space::Vram);
+    assert_eq!(spans[0].to_json()["space"], "vram");
+
+    let d = run(&mut mon, &mut host, "d vram 1000 1002").unwrap();
+    assert!(d.contains("LDA #$01") && d.contains("RTS"), "{d}");
+    assert!(!d.contains("<-- PC"), "the 6510's PC means nothing in VRAM: {d}");
+
+    let f = run(&mut mon, &mut host, "f vram 2000 2003 11 22").unwrap();
+    assert!(f.contains("(vram)"), "{f}");
+    let v = |h: &KawariHost, a: u16| h.machine.kawari_read_vram(a).unwrap();
+    assert_eq!([v(&host, 0x2000), v(&host, 0x2001), v(&host, 0x2002), v(&host, 0x2003)], [0x11, 0x22, 0x11, 0x22]);
+
+    run(&mut mon, &mut host, "t vram 2000 2003 3000").unwrap();
+    assert_eq!([v(&host, 0x3000), v(&host, 0x3003)], [0x11, 0x22]);
+    assert!(run(&mut mon, &mut host, "c vram 2000 2003 3000").unwrap().starts_with("identical"));
+    run(&mut mon, &mut host, "wr vram 3001 99").unwrap();
+    let c = run(&mut mon, &mut host, "c vram 2000 2003 3000").unwrap();
+    assert!(c.contains("$2001: 22 != 99 @$3001"), "{c}");
+
+    let h = run(&mut mon, &mut host, "h vram 0000 ffff 11 22 11").unwrap();
+    assert!(h.contains("$2000"), "{h}");
+    assert!(!h.contains("$3000"), "$3001 was changed: {h}");
+
+    // Without a lens the verbs stay on the cpu lens, as they always were.
+    run(&mut mon, &mut host, "f 4000 4001 5a").unwrap();
+    assert_eq!(host.machine.peek_lens(0x4000, "ram"), 0x5a);
+    assert_ne!(v(&host, 0x4000), 0x5a);
+
+    // The sticky lens.
+    assert_eq!(run(&mut mon, &mut host, "bank vram").unwrap(), "bank = vram");
+    assert!(run(&mut mon, &mut host, "m 1000 1000").unwrap().starts_with(">V:1000  a9"));
+}
+
+#[test]
+fn io_shows_the_kawari_block_and_its_lock_without_side_effects() {
+    let mut mon = MonitorSession::new();
+    let mut host = KawariHost::with_kawari();
+    let io = run(&mut mon, &mut host, "io").unwrap();
+    assert!(io.contains("KAWARI (locked, 0 of 4 unlock bytes seen):"), "{io}");
+    // Overlay $83/$84 = version 1.20, $87/$88 = CAP $df/$03.
+    let row80 = io.lines().find(|l| l.starts_with("  80    ")).expect("overlay row $80");
+    let b: Vec<&str> = row80.split_whitespace().skip(1).collect();
+    assert_eq!((b[3], b[4], b[7], b[8]), ("01", "14", "df", "03"), "{row80}");
+
+    for &c in b"VIC2" {
+        host.machine.write_full(0xd03f, c);
+    }
+    // Port 1 at $1234, increment 1: a CPU read of $D03B would step it, a peek must not.
+    host.machine.write_full(0xd039, 0x34);
+    host.machine.write_full(0xd03a, 0x12);
+    host.machine.write_full(0xd035, 0x01);
+    let before = host.machine.kawari_status().unwrap();
+    let io = run(&mut mon, &mut host, "io d02f").unwrap();
+    assert!(io.contains("KAWARI (unlocked):"), "{io}");
+    let regs = io.lines().find(|l| l.starts_with("  d02f  ")).expect("the $d02f row");
+    assert!(regs.contains(" 34 12 "), "port 1 lo/hi at $d039/$d03a: {regs}");
+    run(&mut mon, &mut host, "io 1").unwrap();
+    assert_eq!(host.machine.kawari_status().unwrap(), before, "io changed Kawari");
+
+    // A page without Kawari shows none.
+    assert!(!run(&mut mon, &mut host, "io dc00").unwrap().contains("KAWARI"));
+}
+
+#[test]
+fn the_coproc_device_shows_registers_memory_and_disassembly_read_only() {
+    let mut mon = MonitorSession::new();
+    let mut host = KawariHost::with_kawari();
+    assert!(host.devices().contains(&Device::Coproc));
+    assert_eq!(Device::Coproc.name(), "coproc");
+    assert!(run(&mut mon, &mut host, "device").unwrap().contains("coproc"));
+    host.machine.kawari_write_overlay(0x20, 0x00).unwrap();
+    host.machine.kawari_write_overlay(0x21, 0x10).unwrap();
+    host.machine.kawari_write_vram(0x1000, &[0xa9, 0x01, 0x60]).unwrap();
+    assert_eq!(run(&mut mon, &mut host, "device coproc").unwrap(), "device: coproc");
+
+    let r = run(&mut mon, &mut host, "r").unwrap();
+    assert!(r.starts_with("kawari co-processor"), "{r}");
+    assert!(r.contains("ctrl reset") && r.contains("start $1000"), "power-on holds it in reset: {r}");
+    assert!(r.contains("ADDR AC XR YR SP NV-BDIZC  state"), "{r}");
+    let marked = run_marked(&mut mon, &mut host, "r");
+    let (_, spans) = addr_spans::strip(&marked);
+    assert!(spans.iter().all(|s| s.space == Space::Vram), "{spans:?}");
+    assert!(run(&mut mon, &mut host, "r a=01").unwrap_err().contains("read-only"));
+
+    // Its view: VRAM, with CPU_START at $FFFC/$FFFD.
+    let m = run(&mut mon, &mut host, "m fffc fffd").unwrap();
+    assert!(m.contains("00 10"), "{m}");
+    let d = run(&mut mon, &mut host, "d 1000 1002").unwrap();
+    assert!(d.contains("LDA #$01"), "{d}");
+
+    // Read-inspect only.
+    assert!(run(&mut mon, &mut host, "wr 1000 00").unwrap_err().contains("read-inspect"));
+    assert!(run(&mut mon, &mut host, "kawari off").unwrap_err().contains("read-inspect"));
+
+    // Kawari gone: the device says so instead of answering for the C64.
+    host.machine.set_kawari(false).unwrap();
+    assert!(run(&mut mon, &mut host, "r").unwrap_err().contains("no Kawari now"));
+    assert_eq!(run(&mut mon, &mut host, "device c64").unwrap(), "device: c64");
+}
+
+#[test]
+fn the_coproc_state_names_follow_the_core() {
+    use trx64_core::kawari_cpu::{ABS0, BRK0, DECODE, FETCH, ZPX1};
+    assert_eq!(coproc_state_name(ABS0), "ABS0");
+    assert_eq!(coproc_state_name(BRK0), "BRK0");
+    assert_eq!(coproc_state_name(DECODE), "DECODE");
+    assert_eq!(coproc_state_name(FETCH), "FETCH");
+    assert_eq!(coproc_state_name(ZPX1), "ZPX1");
+}
+
+/// The help is the list of what answers. The daemon's walk
+/// (`every_verb_the_help_advertises_actually_dispatches`) asks it of every verb; this
+/// parses the help the same way and asks the library about the new one.
+#[test]
+fn the_help_names_the_new_verb_lens_and_device_and_the_verb_answers() {
+    let help = monitor_help_text();
+    for want in ["kawari [on|off]", "cpu|ram|rom|io|cart|vram", "coproc", "f [lens]", "t [lens]", "c [lens]", "h [lens]"] {
+        assert!(help.contains(want), "help lacks `{want}`");
+    }
+    let mut verbs: Vec<String> = Vec::new();
+    for line in help.lines() {
+        if !line.starts_with("    ") {
+            continue;
+        }
+        let mut toks = line.trim_start().split_whitespace();
+        let first = toks.next().unwrap_or("");
+        let second = toks.next().unwrap_or("");
+        if first.ends_with(':') || first.ends_with(',') || second.ends_with(':') {
+            continue;
+        }
+        for part in first.split('|') {
+            let v: String = part.chars().take_while(|c| c.is_ascii_lowercase() || *c == '_').collect();
+            if !v.is_empty() && !verbs.contains(&v) {
+                verbs.push(v);
+            }
+        }
+    }
+    assert!(verbs.iter().any(|v| v == "kawari"), "{verbs:?}");
+    assert!(!verbs.iter().any(|v| v == "vram" || v == "coproc"), "no help line may start with a non-verb: {verbs:?}");
+
+    let mut mon = MonitorSession::new();
+    let mut host = KawariHost::new();
+    assert!(run(&mut mon, &mut host, "kawari").is_ok());
+}
