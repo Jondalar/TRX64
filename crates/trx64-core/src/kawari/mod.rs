@@ -394,7 +394,7 @@ pub struct VramWriter {
     pub addr: u16,
     pub old_value: u8,
     pub new_value: u8,
-    /// `None`: a host door's write.
+    /// `None`: the ring did not name the writer (code 0).
     pub source: Option<VramSource>,
     /// The co-processor's instruction, for its own stores (when its store ring still
     /// holds it).
@@ -785,7 +785,7 @@ impl Kawari {
     }
 
     /// A VRAM write by the chip (port, engine, DMA, co-processor, flash), logged for
-    /// reverse-step with its source (`debug::VramSource`, 0 = a host door) in the space
+    /// reverse-step with its source (`debug::VramSource`) in the space
     /// mark, and offered to the VRAM watch.
     #[inline]
     fn vram_store(&mut self, addr: u16, value: u8, src: u8) {
@@ -1088,6 +1088,20 @@ impl crate::Machine {
             k.coproc_history(n, &mut out);
         }
         out
+    }
+
+    /// The co-processor's instructions completed in the C64 cycles `lo..=hi`, oldest first.
+    pub fn kawari_coproc_history_window(&self, lo: u64, hi: u64) -> Vec<crate::CpuHistEntry> {
+        let mut out = Vec::new();
+        if let Some(k) = self.kawari.as_deref() {
+            k.coproc_history_window(lo, hi, &mut out);
+        }
+        out
+    }
+
+    /// The C64 cycles the co-processor's history ring covers, `None` when it is empty.
+    pub fn kawari_coproc_history_span(&self) -> Option<(u64, u64)> {
+        self.kawari.as_deref().and_then(|k| k.coproc_history_span())
     }
 
     /// The writers of a VRAM byte the delta ring still holds, newest first: the C64

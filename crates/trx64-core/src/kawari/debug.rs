@@ -36,7 +36,8 @@ pub const WATCH_LOAD: u8 = 1;
 pub const WATCH_STORE: u8 = 2;
 
 /// Who touched VRAM. The code rides in the delta ring's space mark (`SPACE_VRAM | code << 4`)
-/// so `whowrote vram` names the writer; 0 is a host door's write (no bus cycle).
+/// so `whowrote vram` names the writer. 0 names none: a ring recorded before the writer was
+/// kept. A host door (`kawari_write_vram`, the monitor) is no bus cycle and is not logged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum VramSource {
@@ -97,6 +98,9 @@ pub struct WatchHit {
     pub clk: u64,
     /// The co-processor instruction that made it (source `Coproc`), else 0.
     pub insn_pc: u16,
+    /// Source `Coproc`: its A, X, Y, S, P at the access, the registers its instruction
+    /// sees (the previous one's write-back landed on the DECODE edge). Else zero.
+    pub regs: [u8; 5],
 }
 
 /// What one completed co-processor instruction was, for the monitor's flow tracker and
@@ -526,6 +530,8 @@ impl Kawari {
             let on_vram = !shadow && d.vram.as_ref().is_some_and(|w| w[t.addr as usize] & bit != 0);
             if on_bus || on_vram {
                 let insn_pc = self.cp_cur.map_or(0, |c| c.pc);
+                let c = &self.cpu;
+                let regs = [c.a(), c.x(), c.y(), c.s(), c.p()];
                 for vram in [false, true] {
                     if (vram && on_vram) || (!vram && on_bus) {
                         d.hits.push(WatchHit {
@@ -536,6 +542,7 @@ impl Kawari {
                             source: VramSource::Coproc,
                             clk: self.clk,
                             insn_pc,
+                            regs,
                         });
                     }
                 }
@@ -728,7 +735,7 @@ impl Kawari {
         if source == VramSource::Coproc {
             return; // the RDY clock records the co-processor's own accesses
         }
-        d.hits.push(WatchHit { vram: true, store, addr, value, source, clk: self.clk, insn_pc: 0 });
+        d.hits.push(WatchHit { vram: true, store, addr, value, source, clk: self.clk, insn_pc: 0, regs: [0; 5] });
         self.dbg_attention = true;
     }
 
@@ -755,6 +762,7 @@ impl Kawari {
                     source: VramSource::Vic,
                     clk: self.clk,
                     insn_pc: 0,
+                    regs: [0; 5],
                 });
             }
             self.dbg_attention = true;

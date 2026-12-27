@@ -317,13 +317,13 @@ pub const SPACE_VRAM: u8 = 1;
 pub const SPACE_RAM: u8 = 2;
 
 /// The space of a mark: a VRAM mark carries its writer in the high nibble
-/// (`kawari::VramSource`, 0 = a host door).
+/// (`kawari::VramSource`, 0 = none named).
 #[inline]
 pub fn space_of(mark: u8) -> u8 {
     mark & 0x0f
 }
 
-/// The writer of a VRAM mark (`kawari::VramSource` code, 0 = a host door).
+/// The writer of a VRAM mark (`kawari::VramSource` code, 0 = none named).
 #[inline]
 pub fn vram_source_of(mark: u8) -> u8 {
     mark >> 4
