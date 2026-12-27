@@ -1,0 +1,10176 @@
+{
+  "scenario": "iso-cia-tod",
+  "responses": [
+    {
+      "label": "create",
+      "method": "session/create",
+      "result": {
+        "sessionId": "integrated-1",
+        "mode": "true-drive",
+        "diskPath": "",
+        "attached": true,
+        "c64Cycles": 0,
+        "pc": 64738,
+        "trace": null
+      }
+    },
+    {
+      "label": "inject",
+      "method": "monitor/exec",
+      "result": {
+        "output": "wrote 48 byte(s) @ $0800 (cpu)"
+      }
+    },
+    {
+      "label": "setpc",
+      "method": "monitor/exec",
+      "result": {
+        "output": "set pc=$0800"
+      }
+    },
+    {
+      "label": "trace-start",
+      "method": "trace/start_domains",
+      "result": {
+        "run": {
+          "runId": "run_live-capture_mqqhc639",
+          "definitionId": "live-capture",
+          "definitionVersion": 1,
+          "cycleStart": 0,
+          "marks": [],
+          "evidenceRef": "/var/folders/jm/4_60prd1441ddr0hxx6_sb0m0000gn/T/trx64-oracle-ts-lgXU7F/runtime/integrated-1/live_mqqhc638.duckdb",
+          "eventCount": 0,
+          "bytesWritten": 0
+        },
+        "outputPath": "/var/folders/jm/4_60prd1441ddr0hxx6_sb0m0000gn/T/trx64-oracle-ts-lgXU7F/runtime/integrated-1/live_mqqhc638.duckdb",
+        "domains": [
+          "c64-cpu",
+          "memory"
+        ]
+      }
+    },
+    {
+      "label": "run",
+      "method": "session/run",
+      "result": {
+        "c64Cycles": 2002
+      }
+    },
+    {
+      "label": "trace-status",
+      "method": "trace/run/status",
+      "result": {
+        "active": false
+      }
+    }
+  ],
+  "trace": [
+    {
+      "family": "cpu",
+      "cycle": 1,
+      "fields": {
+        "pc": 2048,
+        "opcode": 120,
+        "a": 0,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 0,
+        "b2": 0
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 3,
+      "fields": {
+        "pc": 2049,
+        "opcode": 169,
+        "a": 18,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 18,
+        "b2": 0
+      }
+    },
+    {
+      "family": "ram",
+      "cycle": 7,
+      "fields": {
+        "addr": 56331,
+        "value": 18,
+        "pc": 2054,
+        "access": 1,
+        "old": 0
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 7,
+      "fields": {
+        "pc": 2051,
+        "opcode": 141,
+        "a": 18,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 11,
+        "b2": 220
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 9,
+      "fields": {
+        "pc": 2054,
+        "opcode": 169,
+        "a": 52,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 52,
+        "b2": 0
+      }
+    },
+    {
+      "family": "ram",
+      "cycle": 13,
+      "fields": {
+        "addr": 56330,
+        "value": 52,
+        "pc": 2059,
+        "access": 1,
+        "old": 0
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 13,
+      "fields": {
+        "pc": 2056,
+        "opcode": 141,
+        "a": 52,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 10,
+        "b2": 220
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 15,
+      "fields": {
+        "pc": 2059,
+        "opcode": 169,
+        "a": 86,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 86,
+        "b2": 0
+      }
+    },
+    {
+      "family": "ram",
+      "cycle": 19,
+      "fields": {
+        "addr": 56329,
+        "value": 86,
+        "pc": 2064,
+        "access": 1,
+        "old": 0
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 19,
+      "fields": {
+        "pc": 2061,
+        "opcode": 141,
+        "a": 86,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 9,
+        "b2": 220
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 21,
+      "fields": {
+        "pc": 2064,
+        "opcode": 169,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 9,
+        "b2": 0
+      }
+    },
+    {
+      "family": "ram",
+      "cycle": 25,
+      "fields": {
+        "addr": 56328,
+        "value": 9,
+        "pc": 2069,
+        "access": 1,
+        "old": 0
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 25,
+      "fields": {
+        "pc": 2066,
+        "opcode": 141,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 8,
+        "b2": 220
+      }
+    },
+    {
+      "family": "ram",
+      "cycle": 29,
+      "fields": {
+        "addr": 56331,
+        "value": 146,
+        "pc": 2072,
+        "access": 0,
+        "old": 0
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 29,
+      "fields": {
+        "pc": 2069,
+        "opcode": 173,
+        "a": 146,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 11,
+        "b2": 220
+      }
+    },
+    {
+      "family": "ram",
+      "cycle": 33,
+      "fields": {
+        "addr": 512,
+        "value": 146,
+        "pc": 2075,
+        "access": 129,
+        "old": 0
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 33,
+      "fields": {
+        "pc": 2072,
+        "opcode": 141,
+        "a": 146,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 0,
+        "b2": 2
+      }
+    },
+    {
+      "family": "ram",
+      "cycle": 37,
+      "fields": {
+        "addr": 56330,
+        "value": 52,
+        "pc": 2078,
+        "access": 0,
+        "old": 0
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 37,
+      "fields": {
+        "pc": 2075,
+        "opcode": 173,
+        "a": 52,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 10,
+        "b2": 220
+      }
+    },
+    {
+      "family": "ram",
+      "cycle": 41,
+      "fields": {
+        "addr": 513,
+        "value": 52,
+        "pc": 2081,
+        "access": 129,
+        "old": 0
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 41,
+      "fields": {
+        "pc": 2078,
+        "opcode": 141,
+        "a": 52,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 1,
+        "b2": 2
+      }
+    },
+    {
+      "family": "ram",
+      "cycle": 45,
+      "fields": {
+        "addr": 56329,
+        "value": 86,
+        "pc": 2084,
+        "access": 0,
+        "old": 0
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 45,
+      "fields": {
+        "pc": 2081,
+        "opcode": 173,
+        "a": 86,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 9,
+        "b2": 220
+      }
+    },
+    {
+      "family": "ram",
+      "cycle": 49,
+      "fields": {
+        "addr": 514,
+        "value": 86,
+        "pc": 2087,
+        "access": 129,
+        "old": 0
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 49,
+      "fields": {
+        "pc": 2084,
+        "opcode": 141,
+        "a": 86,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 2,
+        "b2": 2
+      }
+    },
+    {
+      "family": "ram",
+      "cycle": 53,
+      "fields": {
+        "addr": 56328,
+        "value": 9,
+        "pc": 2090,
+        "access": 0,
+        "old": 0
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 53,
+      "fields": {
+        "pc": 2087,
+        "opcode": 173,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 8,
+        "b2": 220
+      }
+    },
+    {
+      "family": "ram",
+      "cycle": 57,
+      "fields": {
+        "addr": 515,
+        "value": 9,
+        "pc": 2093,
+        "access": 129,
+        "old": 0
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 57,
+      "fields": {
+        "pc": 2090,
+        "opcode": 141,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 3,
+        "b2": 2
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 60,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 63,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 66,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 69,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 72,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 75,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 78,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 81,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 84,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 87,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 90,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 93,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 96,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 99,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 102,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 105,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 108,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 111,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 114,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 117,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 120,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 123,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 126,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 129,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 132,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 135,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 138,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 141,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 144,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 147,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 150,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 153,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 156,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 159,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 162,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 165,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 168,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 171,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 174,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 177,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 180,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 183,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 186,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 189,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 192,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 195,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 198,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 201,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 204,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 207,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 210,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 213,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 216,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 219,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 222,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 225,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 228,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 231,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 234,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 237,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 240,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 243,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 246,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 249,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 252,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 255,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 258,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 261,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 264,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 267,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 270,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 273,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 276,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 279,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 282,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 285,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 288,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 291,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 294,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 297,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 300,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 303,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 306,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 309,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 312,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 315,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 318,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 321,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 324,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 327,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 330,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 333,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 336,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 339,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 342,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 345,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 348,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 351,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 354,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 357,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 360,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 363,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 366,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 369,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 372,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 375,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 378,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 381,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 384,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 387,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 390,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 393,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 396,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 399,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 402,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 405,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 408,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 411,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 414,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 417,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 420,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 423,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 426,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 429,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 432,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 435,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 438,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 441,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 444,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 447,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 450,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 453,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 456,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 459,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 462,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 465,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 468,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 471,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 474,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 477,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 480,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 483,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 486,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 489,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 492,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 495,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 498,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 501,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 504,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 507,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 510,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 513,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 516,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 519,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 522,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 525,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 528,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 531,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 534,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 537,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 540,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 543,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 546,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 549,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 552,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 555,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 558,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 561,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 564,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 567,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 570,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 573,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 576,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 579,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 582,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 585,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 588,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 591,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 594,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 597,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 600,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 603,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 606,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 609,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 612,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 615,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 618,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 621,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 624,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 627,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 630,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 633,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 636,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 639,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 642,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 645,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 648,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 651,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 654,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 657,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 660,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 663,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 666,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 669,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 672,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 675,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 678,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 681,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 684,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 687,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 690,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 693,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 696,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 699,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 702,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 705,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 708,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 711,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 714,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 717,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 720,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 723,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 726,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 729,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 732,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 735,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 738,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 741,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 744,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 747,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 750,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 753,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 756,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 759,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 762,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 765,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 768,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 771,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 774,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 777,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 780,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 783,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 786,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 789,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 792,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 795,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 798,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 801,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 804,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 807,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 810,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 813,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 816,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 819,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 822,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 825,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 828,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 831,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 834,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 837,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 840,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 843,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 846,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 849,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 852,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 855,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 858,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 861,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 864,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 867,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 870,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 873,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 876,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 879,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 882,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 885,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 888,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 891,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 894,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 897,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 900,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 903,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 906,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 909,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 912,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 915,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 918,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 921,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 924,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 927,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 930,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 933,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 936,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 939,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 942,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 945,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 948,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 951,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 954,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 957,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 960,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 963,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 966,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 969,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 972,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 975,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 978,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 981,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 984,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 987,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 990,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 993,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 996,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 999,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1002,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1005,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1008,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1011,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1014,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1017,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1020,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1023,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1026,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1029,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1032,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1035,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1038,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1041,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1044,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1047,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1050,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1053,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1056,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1059,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1062,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1065,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1068,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1071,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1074,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1077,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1080,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1083,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1086,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1089,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1092,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1095,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1098,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1101,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1104,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1107,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1110,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1113,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1116,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1119,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1122,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1125,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1128,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1131,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1134,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1137,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1140,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1143,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1146,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1149,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1152,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1155,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1158,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1161,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1164,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1167,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1170,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1173,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1176,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1179,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1182,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1185,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1188,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1191,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1194,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1197,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1200,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1203,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1206,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1209,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1212,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1215,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1218,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1221,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1224,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1227,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1230,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1233,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1236,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1239,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1242,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1245,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1248,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1251,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1254,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1257,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1260,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1263,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1266,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1269,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1272,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1275,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1278,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1281,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1284,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1287,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1290,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1293,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1296,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1299,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1302,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1305,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1308,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1311,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1314,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1317,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1320,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1323,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1326,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1329,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1332,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1335,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1338,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1341,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1344,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1347,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1350,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1353,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1356,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1359,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1362,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1365,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1368,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1371,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1374,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1377,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1380,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1383,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1386,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1389,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1392,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1395,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1398,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1401,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1404,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1407,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1410,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1413,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1416,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1419,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1422,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1425,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1428,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1431,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1434,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1437,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1440,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1443,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1446,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1449,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1452,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1455,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1458,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1461,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1464,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1467,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1470,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1473,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1476,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1479,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1482,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1485,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1488,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1491,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1494,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1497,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1500,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1503,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1506,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1509,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1512,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1515,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1518,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1521,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1524,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1527,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1530,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1533,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1536,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1539,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1542,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1545,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1548,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1551,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1554,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1557,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1560,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1563,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1566,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1569,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1572,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1575,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1578,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1581,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1584,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1587,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1590,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1593,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1596,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1599,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1602,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1605,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1608,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1611,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1614,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1617,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1620,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1623,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1626,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1629,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1632,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1635,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1638,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1641,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1644,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1647,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1650,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1653,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1656,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1659,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1662,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1665,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1668,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1671,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1674,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1677,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1680,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1683,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1686,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1689,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1692,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1695,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1698,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1701,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1704,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1707,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1710,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1713,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1716,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1719,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1722,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1725,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1728,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1731,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1734,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1737,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1740,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1743,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1746,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1749,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1752,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1755,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1758,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1761,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1764,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1767,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1770,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1773,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1776,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1779,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1782,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1785,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1788,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1791,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1794,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1797,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1800,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1803,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1806,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1809,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1812,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1815,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1818,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1821,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1824,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1827,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1830,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1833,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1836,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1839,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1842,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1845,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1848,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1851,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1854,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1857,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1860,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1863,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1866,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1869,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1872,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1875,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1878,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1881,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1884,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1887,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1890,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1893,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1896,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1899,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1902,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1905,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1908,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1911,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1914,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1917,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1920,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1923,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1926,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1929,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1932,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1935,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1938,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1941,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1944,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1947,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1950,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1953,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1956,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1959,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1962,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1965,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1968,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1971,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1974,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1977,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1980,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1983,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1986,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1989,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1992,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1995,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 1998,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    },
+    {
+      "family": "cpu",
+      "cycle": 2001,
+      "fields": {
+        "pc": 2093,
+        "opcode": 76,
+        "a": 9,
+        "x": 0,
+        "y": 0,
+        "sp": 255,
+        "p": 36,
+        "b1": 45,
+        "b2": 8
+      }
+    }
+  ]
+}
