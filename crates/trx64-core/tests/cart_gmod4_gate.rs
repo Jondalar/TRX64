@@ -234,10 +234,7 @@ fn spi_flash_identify_runs_through_the_registers() {
     // Deselect → select, so the device resets its shift registers.
     m.write(CTRL, BITBANG | 0x20 | 0x0e, &bi(CFG7), 0); // CS high (inactive)
     m.write(CTRL, BITBANG | 0x00 | 0x0e, &bi(CFG7), 0); // CS low (selected)
-    spi_xfer(&mut m, 0x9f);
-    for _ in 0..3 {
-        spi_xfer(&mut m, 0);
-    }
+    spi_xfer(&mut m, 0x9f); // the ID follows the opcode directly, no address bytes
     let id = [spi_xfer(&mut m, 0), spi_xfer(&mut m, 0), spi_xfer(&mut m, 0)];
     // W25Q64CV (Winbond, 8 MiB) — manufacturer $EF, memory type $40, capacity $17.
     assert_eq!(id, [0xef, 0x40, 0x17], "JEDEC ID through the cartridge registers");
