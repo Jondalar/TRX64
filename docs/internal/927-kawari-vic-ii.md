@@ -168,6 +168,25 @@ the inventory's §11.1 (A–N) is built or decided against here.
    chips (C64C, PAL-N) keeps its model the same way. **Not built, by this decision:** the
    6567R56A model itself (64 cycles per line, the old light-pen IRQ, the old luminances). It is
    a VIC model of its own, missing without Kawari too, and gets its own spec if wanted.
+10. **The monitor — DECIDED (owner, 2026-12-27): the full program for the co-processor.**
+    `device coproc` becomes a debug target like the C64 CPU (the drives stay read-inspect):
+    - `r` reads and sets its registers; a set lands at a co-processor instruction boundary.
+    - `z`, `n`, `ret`, `until`, `sd`: the machine runs (the C64 and all that is clocked with
+      it) until the co-processor reaches its next instruction, steps over a JSR, returns, or
+      reaches the address. A co-processor in reset or held refuses by name.
+    - `bk` and `obs … when exec|load|store` on the co-processor's PC and bus, with conditions
+      on its registers and every action (`break`, `log`, `mark`, `cmd`, `trace`).
+    - VRAM watchpoints from every source (`obs … when load|store vram …`): the C64's ports,
+      the copy, fill, DMA and blitter engines, the co-processor, the bulk flash, and for a load
+      the VIC's own fetch; the stop and the log name the source.
+    - `d`, `df`, `sd` decode as Arlet's core executes, undocumented opcodes included, from the
+      core's own decode.
+    - `a`, `asm`, `asm-file` assemble into the co-processor's space.
+    - `flow`, `focus`, `sf`, `nf`, `bt` for its IRQ, NMI and stack; `chis` from a live history
+      ring; a `kawari-coproc` trace domain; `whowrote vram <addr>`.
+    - The VIC tools see Kawari: `vic/inspect`, `vic/line_trace`, `vic/frame_map` and the origin
+      join work in the 768-wide frame and the hires modes with their VRAM addresses; `screen`
+      and `bitmap` read the hires text and bitmap modes.
 
 ## 6. Build order, as proposed (each step complete, with its tests)
 
