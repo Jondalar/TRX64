@@ -180,6 +180,11 @@ pub struct KawariStatus {
     pub dma_busy: bool,
     pub blit_busy: bool,
     pub chip: u8,
+    /// The chip the EEPROM's saved model asks for, when Kawari runs another one: the
+    /// model row for it cannot run in this build (6567R56A, or 6569R1 without its ROM
+    /// set), or the machine is on a row that is none of the four chips. `None` when the
+    /// saved chip runs, or the EEPROM has no magic.
+    pub chip_wanted: Option<u8>,
     /// `$D03F` bit 4: an EEPROM write (or its poll) is in progress.
     pub eeprom_busy: bool,
     /// `$D034` bits 2/1: a bulk flash operation runs; the last one failed verify.
@@ -277,6 +282,9 @@ pub struct Kawari {
     /// The live chip model (`chip`, 0 6567R8, 1 6569R3, 2 6567R56A, 3 6569R1). A
     /// CHIP_MODEL write only persists; the live chip changes at Kawari power-on (`boot`).
     pub chip: u8,
+    /// The chip the boot's saved model asked for when `resolve` ran another (see
+    /// [`KawariStatus::chip_wanted`]); `None` otherwise.
+    pub chip_wanted: Option<u8>,
     /// The board's standard switch (`standard_sw`), 1 as trx64uk ties it.
     pub standard_sw: bool,
     /// The board's three jumpers, as on a board with nothing locked: `spi_lock` 1 (open:
@@ -452,6 +460,7 @@ impl Kawari {
             display_flags2: 0,
             eeprom_bank: chip & 3,
             chip: chip & 3,
+            chip_wanted: None,
             standard_sw: true,
             // The jumpers as on a board with nothing locked (spi.rs): SPI open, the
             // extensions and the persistence allowed.
@@ -660,6 +669,7 @@ impl Kawari {
             dma_busy: !self.dma_done,
             blit_busy: !self.blit.done,
             chip: self.chip,
+            chip_wanted: self.chip_wanted,
             eeprom_busy: self.spi.eeprom_busy,
             flash_busy: self.spi.flash_busy,
             flash_verify_error: self.spi.flash_verify_error,
@@ -862,11 +872,13 @@ impl crate::Machine {
     /// magic in the EEPROM the live chip is the model's VIC. With it, the saved chip
     /// model (`$1F`) selects the machine's model, as on the board: 0 6567R8 → `c64-ntsc`,
     /// 1 6569R3 → `c64-pal`, 2 6567R56A → `c64-old-ntsc`, 3 6569R1 → `c64-old-pal`, through
-    /// the frame-boundary switch (`switch_model`), never a power cycle. A row this build
-    /// cannot run (`C64Model::refusal`, e.g. a missing ROM) refuses the switch-on by name
-    /// and nothing changes. The four rows are the four chips; a machine on another row
-    /// (C64C 8565/8562, PAL-N 6572) keeps its model and Kawari runs the chip that row's
-    /// VIC maps to — that case is not decided by spec 927 and is reported as open.
+    /// the frame-boundary switch (`switch_model`), never a power cycle. When that row
+    /// cannot run in this build (`C64Model::refusal`: TRX64 has no 6567R56A, and
+    /// `c64-old-pal` needs its ROM set), Kawari switches on anyway: the machine keeps its
+    /// model, Kawari runs the chip the model's VIC maps to, and the status names the chip
+    /// the EEPROM asked for (`chip_wanted`) — spec 927 §5.2, an owner decision. The EEPROM
+    /// keeps the saved model. A machine on a row that is none of the four chips (C64C
+    /// 8565/8562, PAL-N 6572) keeps its model the same way.
     ///
     /// Off: today's VIC-II, with IDMA/EDMA and the slot hook cleared.
     pub fn set_kawari_with(&mut self, on: bool, eeprom: Option<&[u8]>, flash: Option<&[u8]>) -> Result<(), String> {
@@ -885,7 +897,17 @@ impl crate::Machine {
             let four = model_of_chip(model_chip).is_some_and(|row| {
                 crate::model::find(row).is_some_and(|m| m.vicii == vicii)
             });
-            let k = Kawari::power_on_with(model_chip, eeprom, flash, |saved| if four { saved } else { model_chip });
+            // The saved chip runs only where its row runs here; otherwise the model stays.
+            let runs = |chip: u8| {
+                model_of_chip(chip).and_then(crate::model::find).is_some_and(|m| m.refusal().is_none())
+            };
+            let k = Kawari::power_on_with(model_chip, eeprom, flash, |saved| {
+                if four && runs(saved) {
+                    saved
+                } else {
+                    model_chip
+                }
+            });
             if k.chip != model_chip {
                 let row = model_of_chip(k.chip).and_then(crate::model::find).ok_or("no model row for the chip")?;
                 self.switch_model(row)?;

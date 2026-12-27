@@ -673,11 +673,17 @@ pub struct KawariStatus {
     pub version: Option<String>,
     #[serde(default)]
     pub variant: Option<String>,
-    /// The chip the EEPROM selects (0 6567R8, 1 6569R3, 2 6567R56A, 3 6569R1).
+    /// The chip Kawari runs (0 6567R8, 1 6569R3, 2 6567R56A, 3 6569R1).
     #[serde(default)]
     pub chip: Option<u8>,
     #[serde(default)]
     pub chip_name: Option<String>,
+    /// The chip the EEPROM's saved model asks for when that model cannot run here; the
+    /// machine then keeps its model. `nil` when the saved chip runs.
+    #[serde(default)]
+    pub chip_wanted: Option<u8>,
+    #[serde(default)]
+    pub chip_wanted_name: Option<String>,
 }
 
 /// Which Kawari image a call means.

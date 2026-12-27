@@ -362,7 +362,9 @@ when Kawari is switched or a restore crosses a switch.
 `enabled: Bool`, `installed: Bool` (the setting; survives a power cycle),
 `frameFormat: FrameFormat`, `images: KawariImages`, `switched: Bool?`,
 `switchedAt: UInt64?` (the cycle), `atPowerOn: Bool?`, and with Kawari on `locked: Bool?`,
-`version: String?`, `variant: String?`, `chip: UInt8?`, `chipName: String?`.
+`version: String?`, `variant: String?`, `chip: UInt8?`, `chipName: String?` (the chip
+Kawari runs), `chipWanted: UInt8?`, `chipWantedName: String?` (the chip the EEPROM asks for
+when that model cannot run here; the machine keeps its model, `nil` otherwise).
 
 ### ReverseResult
 `stepsTaken: UInt64`, `pc, a, x, y, sp, p: UInt32`, `cycle: UInt64`,

@@ -360,17 +360,20 @@ fn the_saved_chip_model_selects_the_machine_model_at_power_on() {
         let mut m = crate::Machine::new();
         let before = m.model().name.clone();
         let got = m.set_kawari_with(true, Some(&magic_eeprom(chip)), None);
+        got.unwrap();
+        let st = m.kawari_status().unwrap();
         match crate::model::find(row).unwrap().refusal() {
-            // A row this build cannot run: refused by name, nothing changes.
-            Some(why) => {
-                assert_eq!(got, Err(why), "chip {chip}");
-                assert!(!m.kawari_enabled());
-                assert_eq!(m.model().name, before);
+            // A row this build cannot run: Kawari is on, the model stays, the status
+            // names the chip the EEPROM asked for (§5.2).
+            Some(_) => {
+                assert_eq!(m.model().name, before, "chip {chip}");
+                assert_eq!(st.chip, chip_of_vicii(&m.model().vicii));
+                assert_eq!(st.chip_wanted, Some(chip));
             }
             None => {
-                got.unwrap();
                 assert_eq!(m.model().name, row, "chip {chip}");
-                assert_eq!(m.kawari_status().unwrap().chip, chip);
+                assert_eq!(st.chip, chip);
+                assert_eq!(st.chip_wanted, None);
             }
         }
     }
@@ -379,6 +382,7 @@ fn the_saved_chip_model_selects_the_machine_model_at_power_on() {
     let before = m.model().name.clone();
     m.set_kawari(true).unwrap();
     assert_eq!(m.model().name, before);
+    assert_eq!(m.kawari_status().unwrap().chip_wanted, None);
 }
 
 // ── $D034: SPI ──────────────────────────────────────────────────────────────────────

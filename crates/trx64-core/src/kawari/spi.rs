@@ -274,8 +274,10 @@ impl Kawari {
             self.spi_propagate();
             if was_rst && !self.spi.rst {
                 if let Some(f) = resolve.take() {
-                    let c = f(self.chip) & 3;
+                    let saved = self.chip;
+                    let c = f(saved) & 3;
                     self.chip = c;
+                    self.chip_wanted = (c != saved).then_some(saved);
                     self.eeprom_bank = c;
                 }
             }

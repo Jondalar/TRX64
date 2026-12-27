@@ -15747,6 +15747,9 @@ fn kawari_status_json(st: &State) -> Value {
         "variant": variant,
         "chip": s.chip,
         "chipName": kawari_chip_name(s.chip),
+        // The chip the EEPROM asks for when its model cannot run here; null otherwise.
+        "chipWanted": s.chip_wanted,
+        "chipWantedName": s.chip_wanted.map(kawari_chip_name),
         "flags": s.flags,
         "videoMode1": s.video_mode1,
         "videoMode2": s.video_mode2,

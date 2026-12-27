@@ -420,6 +420,15 @@ pub fn kawari_report(m: &Machine) -> String {
             trx64_core::kawari::CAP_LO,
             trx64_core::kawari::CAP_HI
         ),
+    ];
+    if let Some(w) = k.chip_wanted {
+        out.push(format!(
+            "  the EEPROM asks for chip {} ({w}); this machine keeps model {}",
+            kawari_chip_name(w),
+            m.model().name
+        ));
+    }
+    out.extend([
         format!(
             "  flags ${:02x}  video mode ${:02x}/${:02x}\n  port 1 ${:02x}{:02x} inc ${:02x}   port 2 ${:02x}{:02x} inc ${:02x}",
             k.flags, k.video_mode1, k.video_mode2, k.port1[1], k.port1[0], k.port1[2], k.port2[1], k.port2[0], k.port2[2]
@@ -428,7 +437,7 @@ pub fn kawari_report(m: &Machine) -> String {
             "  engines: copy {}  fill {}  dma {}  blit {}",
             busy(k.copy_busy), busy(k.fill_busy), busy(k.dma_busy), busy(k.blit_busy)
         ),
-    ];
+    ]);
     if let Some(c) = m.kawari_coproc_status() {
         out.push(format!(
             "  coproc: pc ${:04x}  {}{}{}{}  speed {}  start ${:04x}{}   (`device coproc` for r/m/d)",
@@ -2773,9 +2782,13 @@ fn exec_owned(
             let m = host.machine();
             let at = format!("line {}, cycle {}, c64 cycle {}", m.vic.raster_line, m.vic.raster_cycle + 1, m.clk);
             Ok(if on {
+                let st = m.kawari_status();
+                let wanted = st.as_ref().and_then(|k| k.chip_wanted).map_or(String::new(), |w| {
+                    format!("; the EEPROM asks for {}, this machine keeps model {}", kawari_chip_name(w), m.model().name)
+                });
                 format!(
-                    "kawari: on at {at} — locked until a program unlocks it ($d03f \"VIC2\"), chip {}",
-                    m.kawari_status().map_or("?", |k| kawari_chip_name(k.chip))
+                    "kawari: on at {at} — locked until a program unlocks it ($d03f \"VIC2\"), chip {}{wanted}",
+                    st.as_ref().map_or("?", |k| kawari_chip_name(k.chip))
                 )
             } else {
                 format!("kawari: off at {at} — the model's VIC-II")

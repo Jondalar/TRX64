@@ -155,6 +155,15 @@ the inventory's §11.1 (A–N) is built or decided against here.
 
 8. **Version pin — DECIDED (owner, 2026-12-27, with §5.2):** upstream `914f725` and the fork
    `3a77c9f`. A later upstream change is a new decision, not a silent drift.
+9. **A saved chip model TRX64 cannot run — DECIDED (owner, 2026-12-27):** at Kawari power-on
+   the EEPROM's saved chip (`$1F`) selects the machine's model, as on the board. When that model
+   cannot run in this build (6567R56A, `c64-old-ntsc`, always; 6569R1, `c64-old-pal`, when its
+   ROM set is missing), Kawari switches on anyway: the machine keeps its model, Kawari runs the
+   chip the model's VIC maps to, the EEPROM keeps the saved value, and every status door names
+   the chip the EEPROM asked for (`chip_wanted`). A machine on a row that is none of the four
+   chips (C64C, PAL-N) keeps its model the same way. **Not built, by this decision:** the
+   6567R56A model itself (64 cycles per line, the old light-pen IRQ, the old luminances). It is
+   a VIC model of its own, missing without Kawari too, and gets its own spec if wanted.
 
 ## 6. Build order, as proposed (each step complete, with its tests)
 
