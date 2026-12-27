@@ -46,6 +46,7 @@ One line per feature, as of 0.14.12. Details: [`README.md`](../README.md), monit
 - C64MegaCart (CRT type 88): M29F160FT top-boot sectors. A sector erase clears 8 banks up to bank 247, then banks 248-251, bank 252, bank 253, or banks 254-255.
 - Type 232: a 4 MB EasyFlash for development, TRX64 only.
 - Flash writes (EasyFlash, EasyFlash 3, GMod2, MegaByter, TwoMegabyter, C64MegaCart, GMod4 SPI) and the GMod2 EEPROM survive reset and snapshots.
+- Written flash goes back into the file it came from (`savecrt`, eject, automatic save): a `.crt` keeps its CHIP packets and gets new ones for new banks, a raw `.bin` stays a raw `.bin` (an EasyFlash 3 one becomes a `.crt`). A GMod2 `.crt` holds the EEPROM in a CHIP packet at `$DE00`; a GMod2 `.bin` holds the flash only.
 - `savecrt` writes the flash back to the `.crt` (an EasyFlash or TwoMegabyter bank programmed at runtime that the file had no CHIP packet for is appended as a new packet); `swapcrt` swaps the image with no reset. Mounting power-cycles, ejecting cold-resets.
 - Raw `.bin` images in the sandbox (`sandbox --cart --cart-type`).
 - REU 1700/1764/1750 and oversized up to 16 MB (`--reu`), GeoRAM (`--georam`), preload with `--reu-image`.
