@@ -1,6 +1,6 @@
 # 927 — Kawari VIC-II
 
-**Status:** PROPOSED (2026-12-27) — assessed; the owner's decisions (§5) are open; not built.
+**Status:** PROPOSED (2026-12-27) — assessed; §5.1 decided, §5.2–5.8 open; not built.
 **Source:** owner, 2026-12-27: "Ich möchte, dass wir Kawari in vollem Umfang supporten … Neuer
 Bildpfad dazu, I/O register, Coprozessor".
 **Inventory:** [`inventory-927-kawari.md`](inventory-927-kawari.md) — every feature, register,
@@ -95,9 +95,9 @@ the inventory's §11.1 (A–N) is built or decided against here.
 
 ## 5. Decisions for the owner (open; refined one at a time)
 
-1. **Reference.** Proposal: the fork gives the structure and the names, because it patches the
-   `viciisc` that TRX64 ported. Where the fork and the RTL differ, the behaviour follows the RTL;
-   each such place is listed in the inventory's §6 and cited in the code.
+1. **Reference — DECIDED (owner, 2026-12-27):** the fork gives the structure and the names,
+   because it patches the `viciisc` that TRX64 ported. Where the fork and the RTL differ, the
+   behaviour follows the RTL; each such place is listed in the inventory's §6 and cited in the code.
 2. **Which Kawari.** Proposal:
    - upstream main 1.20, the Large board, the full build: 64K, hires, math, blitter,
      co-processor, enhanced sprites, configurable RGB and luma, EEPROM. This is the
