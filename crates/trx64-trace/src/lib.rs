@@ -19,6 +19,8 @@
 //!       bytes(u32)                                                        — 20 bytes (Spec 785)
 //!   BLOCK_READ2 (0x37):     op(1) drv_clk f64(8) c64_clk f64(8) halftrack(u8) sector(u8)
 //!       header_bytes(u16) data_bytes(u16)                                 — 23 bytes (Spec 907)
+//!   KAWARI_CPU_STEP (0x38): same layout as CPU_STEP — 19 bytes; the Kawari co-processor's
+//!       instruction, stamped with the C64 master clock it completed in (Spec 927 §5.10)
 //!     (0x32/0x33 are RESERVED in binary-format.ts for VIA_REG_WRITE / GCR_EVENT.)
 //!
 //! access/oldValue (Spec 753): WRITE records carry the pre-write value for RAM
@@ -65,6 +67,11 @@ pub enum TraceOp {
     /// own (restarts at 0 on a drive cold reset) and the C64 master clock (comparable
     /// with every C64-side event). 0x35 stays decodable for old captures.
     BlockRead2 = 0x37,
+    /// Spec 927 §5.10 — the Kawari VIC-II co-processor's instruction retire (op 0x38):
+    /// CPU_STEP's layout, the registers as the next instruction sees them, the C64
+    /// master clock of the cycle it completed in. Emitted only when the `kawari-coproc`
+    /// channel is armed.
+    KawariCpuStep = 0x38,
 }
 
 pub const MAGIC: &[u8; 8] = b"C64RETR1";
@@ -155,6 +162,27 @@ impl FrameSink {
         self.buf.push(p);
         self.buf.push(0); // b1: not observable
         self.buf.push(0); // b2: not observable
+    }
+
+    /// Encode a KAWARI_CPU_STEP (0x38) record — CPU_STEP's layout, every field observed.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_kawari_cpu_step(
+        &mut self,
+        cycle: u64,
+        pc: u16,
+        opcode: u8,
+        a: u8,
+        x: u8,
+        y: u8,
+        sp: u8,
+        p: u8,
+        b1: u8,
+        b2: u8,
+    ) {
+        self.write_cpu_step(cycle, pc, opcode, a, x, y, sp, p, b1, b2);
+        let at = self.buf.len() - 19;
+        self.buf[at] = TraceOp::KawariCpuStep as u8;
     }
 
     /// Encode a DRIVE_HEAD (0x34) record: the 1541 disk-mechanism state — which
@@ -373,12 +401,24 @@ pub struct TraceChannels {
     /// `drive_mechanism` — a title that loads from disk AND banks a cart can arm
     /// both, and each lane answers for its own medium.
     pub cart_read: bool,
+    /// Spec 927 §5.10 — `kawari-coproc` channel: emits KAWARI_CPU_STEP (0x38), every
+    /// instruction of the Kawari VIC-II's co-processor. Its own domain, OFF by default.
+    pub kawari_coproc: bool,
 }
 
 impl TraceChannels {
     /// Map trace domains → channels (= TS domainsToChannels).
     pub fn from_domains<S: AsRef<str>>(domains: &[S]) -> Self {
-        let mut c = TraceChannels { cpu: false, mem: false, vic: false, sid: false, drive_cpu: false, drive_mechanism: false, cart_read: false };
+        let mut c = TraceChannels {
+            cpu: false,
+            mem: false,
+            vic: false,
+            sid: false,
+            drive_cpu: false,
+            drive_mechanism: false,
+            cart_read: false,
+            kawari_coproc: false,
+        };
         for d in domains {
             match d.as_ref() {
                 "c64-cpu" => c.cpu = true,
@@ -393,6 +433,7 @@ impl TraceChannels {
                 // CPU step + RAM/IO write).
                 "sid" => { c.sid = true; }
                 "drive8-cpu" => c.drive_cpu = true,
+                "kawari-coproc" => c.kawari_coproc = true,
                 _ => {}
             }
         }
@@ -401,7 +442,16 @@ impl TraceChannels {
 
     /// Default capture set (no domains given) = cpu + memory (TS daemon default).
     pub fn default_cpu_mem() -> Self {
-        TraceChannels { cpu: true, mem: true, vic: true, sid: false, drive_cpu: false, drive_mechanism: false, cart_read: false }
+        TraceChannels {
+            cpu: true,
+            mem: true,
+            vic: true,
+            sid: false,
+            drive_cpu: false,
+            drive_mechanism: false,
+            cart_read: false,
+            kawari_coproc: false,
+        }
     }
 
     /// Spec 708 §11 / 708.7 — mask the (domain-derived) channels by the DECLARED
@@ -424,6 +474,8 @@ impl TraceChannels {
         // The 1541 drive CPU row is a `cpu-row` capture with the drive8-cpu domain
         // (= TS CHANNEL_TO_CAPTURE drive_pc → cpu-row).
         self.drive_cpu &= has("cpu-row");
+        // Spec 927 — the co-processor's row is a `cpu-row` capture too.
+        self.kawari_coproc &= has("cpu-row");
         // Spec 784 — the 1541 disk-mechanism head row (drive-mechanism domain).
         self.drive_mechanism &= has("drive-mechanism-row");
         // Spec 785 C1 — the cartridge read-set row (cart-read domain).
@@ -464,6 +516,20 @@ impl TracingObserver {
             return;
         }
         self.sink.write_drive_cpu_step(drv_clk, pc, a, x, y, sp, p);
+        self.event_count += 1;
+    }
+
+    /// Spec 927 §5.10 — emit a KAWARI_CPU_STEP record (0x38), gated on the
+    /// `kawari-coproc` channel. Called from the daemon's run loops with the steps the
+    /// co-processor recorded during a segment (they come back from the machine, not
+    /// through the Observer trait).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_kawari_step(&mut self, cycle: u64, pc: u16, opcode: u8, a: u8, x: u8, y: u8, sp: u8, p: u8, b1: u8, b2: u8) {
+        if !self.channels.kawari_coproc {
+            return;
+        }
+        self.sink.write_kawari_cpu_step(cycle, pc, opcode, a, x, y, sp, p, b1, b2);
         self.event_count += 1;
     }
 
@@ -591,6 +657,27 @@ impl Observer for TracingObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Spec 927 §5.10 — the `kawari-coproc` domain arms only its channel; its record is
+    // CPU_STEP's layout under op 0x38, and the emit is gated.
+    #[test]
+    fn kawari_coproc_domain_and_record() {
+        let c = TraceChannels::from_domains(&["kawari-coproc"]);
+        assert!(c.kawari_coproc && !c.cpu && !c.mem && !c.drive_cpu);
+        assert!(!TraceChannels::default_cpu_mem().kawari_coproc);
+        assert!(!c.mask_by_captures(&["mem-row"]).kawari_coproc, "a cpu-row capture");
+        let mut on = TracingObserver::with_channels(FrameSink::events_only(), c);
+        on.emit_kawari_step(1000, 0x1007, 0x8d, 1, 2, 3, 0xfd, 0x24, 0x00, 0x20);
+        let mut off = TracingObserver::with_channels(FrameSink::events_only(), TraceChannels::from_domains(&["c64-cpu"]));
+        off.emit_kawari_step(1000, 0x1007, 0x8d, 1, 2, 3, 0xfd, 0x24, 0x00, 0x20);
+        assert_eq!(off.into_buf().len(), 0);
+        let b = on.into_buf();
+        let mut cpu = FrameSink::events_only();
+        cpu.write_cpu_step(1000, 0x1007, 0x8d, 1, 2, 3, 0xfd, 0x24, 0x00, 0x20);
+        assert_eq!(b.len(), 19);
+        assert_eq!(b[0], 0x38);
+        assert_eq!(&b[1..], &cpu.buf[1..], "the CPU_STEP layout");
+    }
 
     // Spec 784 A1 — the "drive-mechanism" domain arms ONLY the new head channel.
     #[test]

@@ -58,6 +58,8 @@ pub const OP_DRIVE_HEAD: u8 = 0x34;
 pub const OP_BLOCK_READ: u8 = 0x35;
 pub const OP_CART_READ: u8 = 0x36;
 pub const OP_BLOCK_READ2: u8 = 0x37;
+/// Spec 927 §5.10 — the Kawari co-processor's instruction (CPU_STEP's layout).
+pub const OP_KAWARI_CPU_STEP: u8 = 0x38;
 pub const OP_MEDIA_WRITE: u8 = 0x40;
 
 /// IEC line bit assignment (`IEC_BIT`, binary-format.ts:384). 9 meaningful bits.
@@ -81,7 +83,7 @@ pub const IEC_BIT_DRV_ATN_ACK: u16 = 1 << 8;
 #[inline]
 pub fn payload_size(op: u8, version: u16) -> Option<usize> {
     let base = match op {
-        OP_CPU_STEP | OP_DRIVE_CPU_STEP => 18,
+        OP_CPU_STEP | OP_DRIVE_CPU_STEP | OP_KAWARI_CPU_STEP => 18,
         OP_RAM_WRITE | OP_IO_WRITE | OP_DRIVE_RAM_WRITE => 15,
         OP_VIC_REG_WRITE | OP_CIA_EVENT | OP_VIA_REG_WRITE | OP_GCR_EVENT => 12,
         OP_SID_REG_WRITE => 11,
@@ -333,7 +335,7 @@ pub fn decode_file_header(buf: &[u8]) -> Result<ParsedHeader> {
 pub struct DecodedEvent {
     pub op: u8,
     /// The EMITTING side's clock: C64 master clock for 0x01/0x10/0x11/0x12/
-    /// 0x20/0x22/0x23/0x36, the DRIVE clock for 0x30/0x31/0x34/0x35/0x37 (0x37
+    /// 0x20/0x22/0x23/0x36/0x38, the DRIVE clock for 0x30/0x31/0x34/0x35/0x37 (0x37
     /// also carries the C64 clock, in `c64_clk`). The two lanes
     /// are different time bases — the stream is NOT globally cycle-monotonic.
     /// (0x36 CART_READ is C64-side: the cartridge is a bus hook on the main CPU,
@@ -447,7 +449,7 @@ pub fn decode_event(buf: &[u8], off: usize, version: u16) -> Result<Step> {
     let mut ev = DecodedEvent { op, cycle, ..Default::default() };
 
     match op {
-        OP_CPU_STEP | OP_DRIVE_CPU_STEP => {
+        OP_CPU_STEP | OP_DRIVE_CPU_STEP | OP_KAWARI_CPU_STEP => {
             ev.pc = Some(u16le(buf, o));
             o += 2;
             ev.opcode = Some(buf[o]);
@@ -1043,6 +1045,7 @@ mod tests {
         for (op, want_v2, want_v1) in [
             (OP_CPU_STEP, 19usize, 19usize),
             (OP_DRIVE_CPU_STEP, 19, 19),
+            (OP_KAWARI_CPU_STEP, 19, 19),
             (OP_RAM_WRITE, 16, 15),
             (OP_IO_WRITE, 16, 15),
             (OP_DRIVE_RAM_WRITE, 16, 15),

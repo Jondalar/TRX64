@@ -68,8 +68,12 @@ fn int_txt(v: f64) -> i64 {
 /// lane rather than inventing a second consumption path for it.
 pub fn event_to_row(ev: &DecodedEvent, seq: u64) -> Option<TraceEventRow> {
     match ev.op {
-        OP_CPU_STEP | OP_DRIVE_CPU_STEP => {
+        OP_CPU_STEP | OP_DRIVE_CPU_STEP | OP_KAWARI_CPU_STEP => {
             let drive = ev.op == OP_DRIVE_CPU_STEP;
+            // Spec 927 §5.10 — the Kawari co-processor's row: its own channel, stamped
+            // with the C64 master clock. It stays OUT of the `instructions` projection,
+            // which swimlane and taint read without a cpu filter as the C64's stream.
+            let kawari = ev.op == OP_KAWARI_CPU_STEP;
             // key order: pc, opcode, b1, b2, a, x, y, sp, p [, side, clk]
             let mut j = JsonBuf::new();
             j.num("pc", ev.pc.unwrap_or(0) as i64);
@@ -85,10 +89,19 @@ pub fn event_to_row(ev: &DecodedEvent, seq: u64) -> Option<TraceEventRow> {
                 j.str_lit("side", "drive");
                 j.num("clk", int_txt(ev.cycle));
             }
+            if kawari {
+                j.str_lit("side", "kawari-coproc");
+            }
             Some(TraceEventRow {
                 seq,
                 cycle: ev.cycle,
-                channel: if drive { "drive_pc" } else { "cpu" },
+                channel: if drive {
+                    "drive_pc"
+                } else if kawari {
+                    "kawari_pc"
+                } else {
+                    "cpu"
+                },
                 trigger_kind: "pc-range",
                 capture_kind: "cpu-row",
                 data_json: j.finish(),
@@ -291,6 +304,16 @@ mod tests {
             r#"{"pc":49152,"opcode":169,"b1":65,"b2":0,"a":1,"x":2,"y":3,"sp":253,"p":36}"#
         );
         assert_eq!(r.seq, 7);
+    }
+
+    #[test]
+    fn kawari_coproc_row_has_its_own_channel_and_side() {
+        let r = event_to_row(&cpu_ev(OP_KAWARI_CPU_STEP, 1000.0), 3).unwrap();
+        assert_eq!((r.channel, r.capture_kind), ("kawari_pc", "cpu-row"));
+        assert_eq!(
+            r.data_json,
+            r#"{"pc":49152,"opcode":169,"b1":65,"b2":0,"a":1,"x":2,"y":3,"sp":253,"p":36,"side":"kawari-coproc"}"#
+        );
     }
 
     #[test]
