@@ -19,7 +19,7 @@ use crate::assembler;
 use crate::host::Device;
 use crate::host::{MachineEffect, MonitorHost};
 use crate::observers;
-use crate::session::{sync_observers, BpEntry, MonitorSession, MonitorState, TrapRule};
+use crate::session::{BpEntry, MonitorSession, MonitorState, TrapRule};
 
 /// reverse-debug Phase 2 — render a [`TriageChain`] as monitor text lines (the JAM
 /// drop-in + the `triage` verb print this). The first line is the compact causal chain;
@@ -542,10 +542,11 @@ pub fn monitor_help_text() -> String {
         "    bk               list breakpoints (#num $addr)",
         "    bk <a> | bk -<a> set / remove breakpoint (by addr)",
         "    del <n..> | del  delete by #num / delete all",
-        "    obs <name> when exec|load|store <a[..b]> [if <cond>] do <action> [fields]",
+        "    obs <name> when exec|load|store [vram] <a[..b]> [if <cond>] do <action> [fields]",
+        "      vram: Kawari's video RAM from every source (c64 port, copy, fill, dma, blitter, coproc, flash; a load also the vic fetch) — the log and the stop name it",
         "      actions: break | log [fields] | mark [\"label\"] | cmd \"<cmd>\" | trace [domains]|off",
         "      log fields: a/x/y/sp/pc/fl or $addr[:w]  e.g. `do log $fd $fe $ff a x y`",
-        "      trace domains: c64-cpu|drive8-cpu|iec|vic|memory (default c64-cpu+memory)",
+        "      trace domains: c64-cpu|drive8-cpu|iec|vic|memory|kawari-coproc (default c64-cpu+memory)",
         "        bracket: `obs c when exec $4000 do trace` … `obs c2 when exec $4100 do trace off`",
         "    obs | obs log    list observers / show log lines",
         "    obs <name> on|off|del   (name may glob: `obs * del` = all, `obs c* off`)",
@@ -555,7 +556,14 @@ pub fn monitor_help_text() -> String {
         "    r                registers (+ flow + IRQ/NMI vectors)",
         "    r a=$42 x=$10    set registers (a/x/y/sp/pc/fl)",
         "    sidefx [on|off]  monitor read side effects (default off = peek)",
-        "    device [c64|drive<unit>|coproc]  target the C64, the drive CPU at a unit, 1541, 1570, 1571 or 1581 (drive8 … drive11), or the Kawari co-processor with Kawari on (coproc: its 6502 over the video RAM) — all but c64 are read-inspect r/m/d, no stepping or breakpoints",
+        "    device [c64|drive<unit>|coproc]  target the C64, the drive CPU at a unit, 1541, 1570, 1571 or 1581 (drive8 … drive11, read-inspect r/m/d), or the Kawari co-processor with Kawari on (coproc: its 6502 over the video RAM, a debug target — see CO-PROCESSOR)",
+        "  CO-PROCESSOR (`device coproc`, Kawari on: these verbs act on Kawari's 6502, every other verb is refused there)",
+        "    r [a=.. pc=..]   its registers and where it stands; a set lands at its next instruction boundary",
+        "    z|n|ret|until <a>  the machine runs (the C64 and all clocked with it) until the co-processor reaches its next instruction, steps over a JSR, returns, or reaches a; sd [n] steps and lists",
+        "    bk|del|obs       on its PC and bus (cond: its a/x/y/sp/fl); g runs on to the next stop",
+        "    d|df|a|asm|asm-file  decode as its core executes (undocumented opcodes included); assemble into VRAM",
+        "    flow|focus|sf|nf|bt|chis  its IRQ/NMI/BRK frames, its stack page in VRAM, its instruction history",
+        "      refused: a co-processor in reset or held (CPU_CTRL) does not run; rstep undoes the C64 only",
         "  STATE / TRACE",
         "    dump|snapshot <p>  write a .c64re snapshot; undump|loadsnapshot <p>  restore it",
         "    savecrt [\"<p>\"]  write live flash state to the mounted .crt (or to <p> as a copy)",
@@ -573,6 +581,7 @@ pub fn monitor_help_text() -> String {
         "  REVERSE-DEBUG (always-on full-delta ring — no pre-arming; inspect-backward only)",
         "    rstep [n] | reverse [n]   UNDO the last n instructions (default 1): restore CPU+RAM+IO bytes to before them; reports the landed regs + writes rolled back",
         "    whowrote <addr> [n]       last n writer(s) of <addr> from the ring (newest first): PC + cycle + old->new + caller chain (top return frames -> identifies the CALLER of a shared store). Emits `ring_exhausted: true` + a depth hint on a miss past a wrapped ring.",
+        "    whowrote [vram] <addr> [n]  the VRAM writer(s): the source (c64 port, copy, fill, dma, blitter, coproc and its instruction, flash) and the C64 PC and cycle; plain `whowrote <addr>` on `device coproc`",
         "    triage [pc]               guided crash-triage: causal chain (crash -> wild RTS/JMP transfer -> stack corruptor) from the rings; auto-printed on a JAM. Confidence-tagged. Surfaces a PINNED `loop entry: $SRC -> $DST` for a tight-loop/halt; `ring_exhausted` when the transfer is older than the ring.",
         "    traprules <path> | traprules [clear]   load/list/clear project on-trap dump rules (JSON {pc,label,dump:[[name,addr,len]],decode}); auto-emits `label: name=$XX (decode)` on reaching that PC (JAM / breakpoint)",
         "    revdepth [seconds]        report / set the always-on reverse-ring depth: rebuilds the delta+cpuhistory rings (DISCARDS history; future capture only; 1..=600s). TRX64_REVERSE_SECONDS = boot default",
@@ -733,15 +742,27 @@ pub fn assemble_at(
     text: &str,
 ) -> Result<String, String> {
     let r = assembler::assemble_line(text, addr).map_err(|e| format!("a: {e}"))?;
-    host.machine().poke(addr, &r.bytes);
-    host.on_machine_write("ram");
+    // Spec 927 §5.10 — on `device coproc` the instruction goes into the co-processor's
+    // space, VRAM.
+    let coproc = mon.state.device == Device::Coproc.name();
+    if coproc {
+        host.machine().kawari_write_vram(addr, &r.bytes).map_err(|e| format!("a: {e}"))?;
+        host.on_machine_write("vram");
+    } else {
+        host.machine().poke(addr, &r.bytes);
+        host.on_machine_write("ram");
+    }
     let next = addr.wrapping_add(r.size);
     mon.state.asm_cursor = Some(next);
     mon.state.disasm_cursor = Some(next);
     mon.state.pending_prompt = Some(asm_prompt(next));
     let bytes_col: String = r.bytes.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
     let m = host.machine();
-    let (_, back) = addr_spans::disasm_line(|a| m.peek_lens(a, "cpu"), addr, SpanSpace::C64);
+    let (_, back) = if coproc {
+        crate::coproc::disasm_line(m, addr)
+    } else {
+        addr_spans::disasm_line(|a| m.peek_lens(a, "cpu"), addr, SpanSpace::C64)
+    };
     Ok(format!("{:04x}  {:<11}  {}", addr, bytes_col, back))
 }
 
@@ -764,8 +785,15 @@ pub fn assemble_block_at(
     if b.bytes.is_empty() {
         return Ok(format!("{who}: the block assembled to no bytes — nothing written"));
     }
-    host.machine().poke(b.origin, &b.bytes);
-    host.on_machine_write("ram");
+    // Spec 927 §5.10 — on `device coproc` the block goes into VRAM, the co-processor's
+    // space.
+    if mon.state.device == Device::Coproc.name() {
+        host.machine().kawari_write_vram(b.origin, &b.bytes).map_err(|e| format!("{who}: {e}"))?;
+        host.on_machine_write("vram");
+    } else {
+        host.machine().poke(b.origin, &b.bytes);
+        host.on_machine_write("ram");
+    }
     mon.state.disasm_cursor = Some(b.origin);
     let last = b.origin.wrapping_add(b.bytes.len() as u16 - 1);
     let mut out = format!("{who}: ${:04x}-${:04x}  {} bytes", b.origin, last, b.bytes.len());
@@ -795,6 +823,38 @@ pub fn asm_file_origin(source: &str, path: &str, origin_tok: Option<&String>) ->
         Ok(0)
     } else {
         Err(format!("asm-file: no address — give one (`asm-file {path} c000`) or start the file with `*= $c000`"))
+    }
+}
+
+/// `focus [auto|main|irq|nmi|brk|clear]` over one CPU's flow tracker; `space` is where its
+/// addresses live.
+fn focus_verb(flow: &mut crate::session::FlowTracker, space: SpanSpace, arg: String) -> Result<String, String> {
+    if arg.is_empty() {
+        let stack = if flow.stack.is_empty() {
+            "  (main — no interrupt/trap frame active)".to_string()
+        } else {
+            flow.stack
+                .iter()
+                .map(|f| {
+                    // This port's frame records the RETURN pc where the reference
+                    // records the entry SP; report what we actually have.
+                    format!(
+                        "  {}  enter={} ret={}",
+                        f.kind.tag(),
+                        addr_spans::addr4(f.entered_at_pc, space, SpanRole::Pc),
+                        addr_spans::addr4(f.return_pc, space, SpanRole::Pc)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        return Ok(format!("focus = {} (current flow: {})\nflow stack:\n{stack}", flow.focus, flow.current_flow().tag()));
+    }
+    if matches!(arg.as_str(), "auto" | "main" | "irq" | "nmi" | "brk" | "none" | "clear") {
+        flow.focus = if arg == "clear" { "none".to_string() } else { arg };
+        Ok(format!("focus = {}", flow.focus))
+    } else {
+        Err(format!("focus: expected auto|main|irq|nmi|brk|clear, got '{arg}'"))
     }
 }
 
@@ -1155,9 +1215,8 @@ pub fn try_exec(
         let names = offered.iter().map(|d| d.name()).collect::<Vec<_>>().join(" | ");
         let arg = toks.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
         if arg.is_empty() {
-            return Some(Ok(format!(
-                "device: {device}   ({names} — anything but c64 is read-inspect r/m/d)"
-            )));
+            let coproc = if offered.contains(&Device::Coproc) { "; coproc debugs Kawari's co-processor" } else { "" };
+            return Some(Ok(format!("device: {device}   ({names} — the drives are read-inspect r/m/d{coproc})")));
         }
         match Device::from_name(&arg, &offered) {
             Some(d) => {
@@ -1201,6 +1260,16 @@ fn device_gate(device: &str, offered: &[Device], op: &str) -> Result<(), String>
         ));
     }
     let selected = Device::from_name(device, offered).unwrap_or(Device::C64);
+    // Spec 927 §5.10 — the co-processor is a debug target: its verbs act on it, every
+    // other verb would act on the C64.
+    if selected == Device::Coproc {
+        if !crate::coproc::VERBS.contains(&op) {
+            return Err(format!(
+                "device coproc: `{op}` acts on the C64, not the co-processor. `device c64` first."
+            ));
+        }
+        return Ok(());
+    }
     if selected.is_read_inspect() && !matches!(op, "r" | "m" | "d" | "help" | "?") {
         return Err(format!(
             "device {device}: read-inspect only (r/m/d). `device c64` first to use `{op}`."
@@ -1283,44 +1352,11 @@ fn exec_owned(
             // (read-only). 1:1 with monitor-shell.ts:481-488 (drive_pc / a / x / y / sp
             // / flags / drive_clk + track/halftrack), so the panel is unambiguously the
             // DRIVE core (header "1541 (drive 8)"), distinct from the C64 panel.
-            // Spec 927 — device coproc: the Kawari co-processor's registers, read-only,
-            // with its microcode state and the control bits the 6510 set.
+            // Spec 927 §5.10 — device coproc: the Kawari co-processor's registers, its
+            // place in the instruction and the control bits the 6510 set; `r a=05 pc=1000`
+            // sets them, landing at an instruction boundary.
             if device == Device::Coproc.name() {
-                if toks[1..].iter().any(|t| t.contains('=')) {
-                    return Err("r: the co-processor's registers are read-only here (its program sets them)".into());
-                }
-                let c = host.machine().kawari_coproc_status().ok_or("r: the machine has no Kawari")?;
-                let names = ['N', 'V', '-', 'B', 'D', 'I', 'Z', 'C'];
-                let flags_str: String = names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &f)| if (c.p >> (7 - i)) & 1 != 0 { f } else { f.to_ascii_lowercase() })
-                    .collect();
-                let mut ctrl: Vec<&str> = Vec::new();
-                for (on, name) in [(c.reset, "reset"), (c.irq, "irq"), (c.nmi, "nmi"), (c.hold, "hold")] {
-                    if on {
-                        ctrl.push(name);
-                    }
-                }
-                let ctrl = if ctrl.is_empty() { "running".to_string() } else { ctrl.join(" ") };
-                let next = format!("{} ${:04x}", if c.we_r { "write" } else { "read" }, c.addr_r);
-                return Ok(format!(
-                    "kawari co-processor\n  \
-                     ADDR AC XR YR SP NV-BDIZC  state\n\
-                     .;{} {:02x} {:02x} {:02x} {:02x} {}  {}{}\n  \
-                     ctrl {}  speed {} ({} clocks per access)  start {}{}\n  \
-                     next access: {}",
-                    addr_spans::mark(&format!("{:04x}", c.pc), c.pc, SpanSpace::Vram, SpanRole::Pc, None, 1),
-                    c.a, c.x, c.y, c.s, flags_str,
-                    coproc_state_name(c.state),
-                    if c.in_reset_sequence { " (reset sequence)" } else { "" },
-                    ctrl,
-                    c.speed,
-                    1 + (1u32 << c.speed),
-                    addr_spans::addr4(c.start, SpanSpace::Vram, SpanRole::Target),
-                    if c.stalled { "  stalled (the 6510 or an engine holds the port)" } else { "" },
-                    next
-                ));
+                return crate::coproc::registers(mon, host.machine(), toks);
             }
             if let Some(unit) = Device::drive_unit(&device) {
                 let m = host.machine();
@@ -1630,7 +1666,7 @@ fn exec_owned(
                 let m = host.machine();
                 m.drive(m.position_at_unit(unit).ok_or("no drive at that unit")?).cpu().reg_pc
             } else if let Some(c) = &coproc {
-                c.pc
+                c.insn_pc
             } else {
                 host.machine().cpu6510.reg_pc
             };
@@ -1651,7 +1687,7 @@ fn exec_owned(
             // The `<-- PC` marker belongs to the CPU whose space this is: the 6510's PC
             // means nothing in VRAM, so the vram lens marks none.
             let pc: Option<u16> = match &coproc {
-                Some(c) => Some(c.pc),
+                Some(c) => Some(c.insn_pc),
                 None if lens == "vram" => None,
                 None => Some(host.machine().cpu6510.reg_pc),
             };
@@ -1689,6 +1725,14 @@ fn exec_owned(
                     mach.peek_lens(x, &lens)
                 }
             };
+            // Spec 927 §5.10 — the co-processor's listing decodes as its core does.
+            let line_at = |a: u16| {
+                if coproc_start.is_some() {
+                    addr_spans::disasm_line_coproc(read, a)
+                } else {
+                    addr_spans::disasm_line_in(read, a, space, span_lens)
+                }
+            };
             let mut lines: Vec<String> = Vec::new();
             let mut a = start & 0xffff;
             const MAX: usize = 4096;
@@ -1696,7 +1740,7 @@ fn exec_owned(
             if let Some(e) = end {
                 let e = e & 0xffff;
                 while a <= e && n < MAX {
-                    let (size, line) = addr_spans::disasm_line_in(read, a, space, span_lens);
+                    let (size, line) = line_at(a);
                     lines.push(if Some(a) == pc { format!("{line} <-- PC") } else { line });
                     a = a.wrapping_add(size);
                     n += 1;
@@ -1712,7 +1756,7 @@ fn exec_owned(
                 }
             } else {
                 while n < 16 {
-                    let (size, line) = addr_spans::disasm_line_in(read, a, space, span_lens);
+                    let (size, line) = line_at(a);
                     lines.push(if Some(a) == pc { format!("{line} <-- PC") } else { line });
                     a = a.wrapping_add(size);
                     n += 1;
@@ -1999,10 +2043,12 @@ fn exec_owned(
             // Render one stored observer the way the c64re `fmt` closure does
             // (monitor-shell.ts:898): `  * name  trigger $lo[..hi] [if cond] do <do>  hits=N`.
             let fmt_obs = |spec: &observers::ObsSpec,
-                           reg: &observers::ObserverRegistry,
+                           mon: &MonitorSession,
                            disabled: &std::collections::HashSet<String>|
              -> String {
-                let live = reg.get(&spec.name);
+                // Spec 927 §5.10 — an observer lives in its space's registry, and the
+                // line says which space it watches.
+                let live = mon.registry(spec.space).get(&spec.name);
                 // A disabled DSL observer is absent from the live registry (not re-armed),
                 // so derive `enabled` from the persisted disable-set, not the registry.
                 let enabled = !disabled.contains(&spec.name);
@@ -2016,6 +2062,11 @@ fn exec_owned(
                     format!("${:04x}..${:04x}", spec.lo, spec.hi)
                 } else {
                     format!("${:04x}", spec.lo)
+                };
+                let trig = match spec.space {
+                    observers::ObsSpace::C64 => trig.to_string(),
+                    observers::ObsSpace::Coproc => format!("coproc {trig}"),
+                    observers::ObsSpace::Vram => format!("{trig} vram"),
                 };
                 let cond = spec
                     .cond_src
@@ -2042,10 +2093,10 @@ fn exec_owned(
                     None => return Err("ignore: usage: ignore <name> [n]".into()),
                 };
                 let n: i64 = toks.get(2).and_then(|t| t.parse().ok()).unwrap_or(1);
-                let found = mon.dsl_observers.iter().any(|o| o.name == name);
-                if !found {
-                    return Ok(format!("no observer '{name}'"));
-                }
+                let space = match mon.dsl_observers.iter().find(|o| o.name == name) {
+                    Some(o) => o.space,
+                    None => return Ok(format!("no observer '{name}'")),
+                };
                 // Mirror onto the live registry so the next run honours it; the count is
                 // preserved across rebuilds via sync_observers' `prior` snapshot.
                 //
@@ -2053,7 +2104,7 @@ fn exec_owned(
                 // it), so there is nothing to arm — `set_ignore` returns false and the
                 // count used to vanish while the reply still said "skip next N". Report
                 // the real state instead of a number that will never take effect.
-                if !mon.observers.set_ignore(&name, n) {
+                if !mon.registry_mut(space).set_ignore(&name, n) {
                     return Ok(format!(
                         "ignore {name}: observer is off — `obs {name} on` first, then set the count"
                     ));
@@ -2066,29 +2117,41 @@ fn exec_owned(
             // No args (or bare `reg`/`o`) → LIST.
             if rest.is_empty() {
                 // sync so the live registry reflects current enabled/hits state.
-                {
-                    let MonitorSession { breakpoints, dsl_observers, dsl_disabled, observers: reg, .. } = &mut *mon;
-                    sync_observers(breakpoints, dsl_observers, dsl_disabled, reg);
-                }
+                mon.sync_all_observers();
                 if mon.dsl_observers.is_empty() {
                     return Ok("no observers (obs <name> when exec|load|store <addr> [if <cond>] do break|log|mark|cmd|trace)".into());
                 }
                 let lines: Vec<String> = mon
                     .dsl_observers
                     .iter()
-                    .map(|s| fmt_obs(s, &mon.observers, &mon.dsl_disabled))
+                    .map(|s| fmt_obs(s, mon, &mon.dsl_disabled))
                     .collect();
                 return Ok(format!("observers:\n{}", lines.join("\n")));
             }
 
             // `obs log` → recent `do log` ring.
             if rest[0].eq_ignore_ascii_case("log") {
-                let logs = &mon.observers.logs;
-                if logs.is_empty() {
+                // Spec 927 §5.10 — the co-processor's and the VRAM observers keep their
+                // own rings; each follows the C64's under its name.
+                let mut out: Vec<String> = Vec::new();
+                for (head, logs) in [
+                    ("", &mon.observers.logs),
+                    ("co-processor:", &mon.coproc_observers.logs),
+                    ("vram:", &mon.vram_observers.logs),
+                ] {
+                    if logs.is_empty() {
+                        continue;
+                    }
+                    if !head.is_empty() {
+                        out.push(head.to_string());
+                    }
+                    let start = logs.len().saturating_sub(40);
+                    out.extend(logs[start..].iter().cloned());
+                }
+                if out.is_empty() {
                     return Ok("obs log: (empty)".into());
                 }
-                let start = logs.len().saturating_sub(40);
-                return Ok(logs[start..].join("\n"));
+                return Ok(out.join("\n"));
             }
 
             let name = rest[0].clone();
@@ -2124,10 +2187,7 @@ fn exec_owned(
                         if sub == "off" { mon.dsl_disabled.insert(m.clone()); }
                         else { mon.dsl_disabled.remove(m); }
                     }
-                    {
-                        let MonitorSession { breakpoints, dsl_observers, dsl_disabled, observers: reg, .. } = &mut *mon;
-                        sync_observers(breakpoints, dsl_observers, dsl_disabled, reg);
-                    }
+                    mon.sync_all_observers();
                     return Ok(format!("{sub} {}: {}", matches.len(), matches.join(", ")));
                 }
                 if !mon.dsl_observers.iter().any(|o| o.name == name) {
@@ -2138,10 +2198,7 @@ fn exec_owned(
                 } else {
                     mon.dsl_disabled.remove(&name);
                 }
-                {
-                    let MonitorSession { breakpoints, dsl_observers, dsl_disabled, observers: reg, .. } = &mut *mon;
-                    sync_observers(breakpoints, dsl_observers, dsl_disabled, reg);
-                }
+                mon.sync_all_observers();
                 return Ok(format!("obs {name} {sub}"));
             }
 
@@ -2154,16 +2211,16 @@ fn exec_owned(
                     }
                     for m in &matches {
                         mon.dsl_observers.retain(|o| &o.name != m);
-                        mon.observers.remove(m);
                         mon.dsl_disabled.remove(m);
                     }
+                    mon.sync_all_observers();
                     return Ok(format!("deleted {}: {}", matches.len(), matches.join(", ")));
                 }
                 let before = mon.dsl_observers.len();
                 mon.dsl_observers.retain(|o| o.name != name);
                 if mon.dsl_observers.len() != before {
-                    mon.observers.remove(&name);
                     mon.dsl_disabled.remove(&name);
+                    mon.sync_all_observers();
                     return Ok(format!("obs {name} deleted"));
                 }
                 return Ok(format!("no observer '{name}'"));
@@ -2179,7 +2236,7 @@ fn exec_owned(
                 (Some(wi), Some(di)) if wi == 1 && di > wi => (wi, di),
                 _ => {
                     return Err(
-                        "obs: usage: obs <name> when exec|load|store <addr[..end]> [if <cond>] do break|log|mark|cmd|trace [a/x/y/$addr ...]"
+                        "obs: usage: obs <name> when exec|load|store [vram] <addr[..end]> [if <cond>] do break|log|mark|cmd|trace [a/x/y/$addr ...]"
                             .into(),
                     )
                 }
@@ -2196,7 +2253,23 @@ fn exec_owned(
                     ))
                 }
             };
-            let addr_tok = rest.get(wi + 2).cloned().unwrap_or_default();
+            // Spec 927 §5.10 — `when load|store vram <addr>` watches Kawari's VRAM from
+            // every source; on `device coproc` the trigger is the co-processor's PC / bus.
+            let vram = lower.get(wi + 2).is_some_and(|t| t == "vram");
+            let space = if vram {
+                if trigger == observers::ObsTrigger::Exec {
+                    return Err("obs: nothing executes VRAM but the co-processor — `device coproc`, then `obs <name> when exec <addr> …`".into());
+                }
+                if !host.machine().kawari_enabled() {
+                    return Err("obs: the vram watch needs Kawari — `kawari on` first".into());
+                }
+                observers::ObsSpace::Vram
+            } else if device == Device::Coproc.name() {
+                observers::ObsSpace::Coproc
+            } else {
+                observers::ObsSpace::C64
+            };
+            let addr_tok = rest.get(wi + 2 + vram as usize).cloned().unwrap_or_default();
             let (lo_s, hi_s) = match addr_tok.split_once("..") {
                 Some((a, b)) => (a.to_string(), Some(b.to_string())),
                 None => (addr_tok.clone(), None),
@@ -2294,8 +2367,16 @@ fn exec_owned(
                     if args.first().map(|s| s == "off").unwrap_or(false) {
                         trace_scope = Some(observers::TraceScope { off: true, domains: vec![] });
                     } else {
-                        const ALL: [&str; 7] =
-                            ["c64-cpu", "drive8-cpu", "iec", "vic", "memory", "drive-mechanism", "cart-read"];
+                        const ALL: [&str; 8] = [
+                            "c64-cpu",
+                            "drive8-cpu",
+                            "iec",
+                            "vic",
+                            "memory",
+                            "drive-mechanism",
+                            "cart-read",
+                            "kawari-coproc",
+                        ];
                         if let Some(bad) = args.iter().find(|d| !ALL.contains(&d.as_str())) {
                             return Err(format!(
                                 "obs: trace: unknown domain '{bad}' (use {} or 'off')",
@@ -2328,6 +2409,7 @@ fn exec_owned(
 
             let spec = observers::ObsSpec {
                 name: name.clone(),
+                space,
                 trigger,
                 lo,
                 hi,
@@ -2346,15 +2428,17 @@ fn exec_owned(
             }
             // Apply onto the live registry immediately so a running --stream loop arms it
             // on the next frame (sync_observers re-applies it thereafter).
-            {
-                let MonitorSession { breakpoints, dsl_observers, dsl_disabled, observers: reg, .. } = &mut *mon;
-                sync_observers(breakpoints, dsl_observers, dsl_disabled, reg);
-            }
+            mon.sync_all_observers();
 
-            let trig_str = match trigger {
-                observers::ObsTrigger::Exec => "exec",
-                observers::ObsTrigger::Load => "load",
-                observers::ObsTrigger::Store => "store",
+            let trig_str = match (trigger, space) {
+                (observers::ObsTrigger::Exec, observers::ObsSpace::Coproc) => "coproc exec",
+                (observers::ObsTrigger::Load, observers::ObsSpace::Coproc) => "coproc load",
+                (observers::ObsTrigger::Store, observers::ObsSpace::Coproc) => "coproc store",
+                (observers::ObsTrigger::Load, observers::ObsSpace::Vram) => "load vram",
+                (observers::ObsTrigger::Store, observers::ObsSpace::Vram) => "store vram",
+                (observers::ObsTrigger::Exec, _) => "exec",
+                (observers::ObsTrigger::Load, _) => "load",
+                (observers::ObsTrigger::Store, _) => "store",
             };
             let range = if hi != lo {
                 format!("${lo:04x}..${hi:04x}")
@@ -2368,68 +2452,86 @@ fn exec_owned(
 
         "bk" | "break" | "b" => {
             let t1 = toks.get(1);
-            match t1 {
+            // Spec 927 §5.10 — on `device coproc` the breakpoints are the co-processor's:
+            // they stop at its instruction boundary, at its PC.
+            let coproc = device == Device::Coproc.name();
+            let space = if coproc { SpanSpace::Vram } else { SpanSpace::C64 };
+            let bps = if coproc { &mut mon.coproc_breakpoints } else { &mut mon.breakpoints };
+            let who = if coproc { "co-processor " } else { "" };
+            let out = match t1 {
                 None => {
-                    let list = &mon.breakpoints.entries;
+                    let list = &bps.entries;
                     Ok(if list.is_empty() {
-                        "no breakpoints (set: bk <addr>)".to_string()
+                        format!("no {who}breakpoints (set: bk <addr>)")
                     } else {
-                        let mut s = String::from("breakpoints:");
+                        let mut s = format!("{who}breakpoints:");
                         for e in list {
                             s.push_str(&format!(
                                 "\n  #{}  {}",
                                 e.num,
-                                addr_spans::addr4(e.pc, SpanSpace::C64, SpanRole::Pc)
+                                addr_spans::addr4(e.pc, space, SpanRole::Pc)
                             ));
                         }
                         s
                     })
                 }
                 Some(t1) if t1.eq_ignore_ascii_case("clear") => {
-                    mon.breakpoints.entries.clear();
-                    Ok("breakpoints cleared".to_string())
+                    bps.entries.clear();
+                    Ok(format!("{who}breakpoints cleared"))
                 }
                 Some(t1) if t1.starts_with('-') => {
                     let a = parse_addr(Some(&t1[1..].to_string()))
                         .ok_or_else(|| format!("bad address: {t1}"))?;
-                    mon.breakpoints.entries.retain(|e| e.pc != a);
-                    Ok(format!("removed bp ${:04x} ({} left)", a, mon.breakpoints.entries.len()))
+                    bps.entries.retain(|e| e.pc != a);
+                    Ok(format!("removed bp ${:04x} ({} left)", a, bps.entries.len()))
                 }
                 Some(t1) => {
                     let addr = parse_addr(Some(t1)).ok_or_else(|| format!("bad address: {t1}"))?;
-                    let num = mon.breakpoints.next_num;
-                    mon.breakpoints.next_num += 1;
-                    mon.breakpoints.entries.push(BpEntry { num, pc: addr, enabled: true });
+                    let num = bps.next_num;
+                    bps.next_num += 1;
+                    bps.entries.push(BpEntry { num, pc: addr, enabled: true });
                     Ok(format!(
-                        "bk #{} set at {} ({} total)",
+                        "{who}bk #{} set at {} ({} total)",
                         num,
-                        addr_spans::addr4(addr, SpanSpace::C64, SpanRole::Pc),
-                        mon.breakpoints.entries.len()
+                        addr_spans::addr4(addr, space, SpanRole::Pc),
+                        bps.entries.len()
                     ))
                 }
+            };
+            if coproc {
+                mon.sync_coproc_observers();
             }
+            out
         }
 
         // ---- Delete breakpoint(s): del | del <num> ... ----------------------
         "del" | "delete" => {
+            let coproc = device == Device::Coproc.name();
+            let bps = if coproc { &mut mon.coproc_breakpoints } else { &mut mon.breakpoints };
             if toks.get(1).is_none() {
-                mon.breakpoints.entries.clear();
-                return Ok("all breakpoints deleted".to_string());
+                bps.entries.clear();
+                if coproc {
+                    mon.sync_coproc_observers();
+                }
+                return Ok(format!("all {}breakpoints deleted", if coproc { "co-processor " } else { "" }));
             }
             let mut out: Vec<String> = Vec::new();
             for t in &toks[1..] {
                 match t.parse::<u32>() {
                     Err(_) => out.push(format!("bad checknum: {t}")),
                     Ok(num) => {
-                        let before = mon.breakpoints.entries.len();
-                        mon.breakpoints.entries.retain(|e| e.num != num);
-                        if mon.breakpoints.entries.len() < before {
+                        let before = bps.entries.len();
+                        bps.entries.retain(|e| e.num != num);
+                        if bps.entries.len() < before {
                             out.push(format!("deleted #{num}"));
                         } else {
                             out.push(format!("no breakpoint #{num}"));
                         }
                     }
                 }
+            }
+            if coproc {
+                mon.sync_coproc_observers();
             }
             Ok(out.join("\n"))
         }
@@ -2448,6 +2550,10 @@ fn exec_owned(
             //   `flow: current=<kind>  focus=<focus>\nframes:\n<lines | placeholder>`.
             // At the cold/rest state the stack is empty → current=main; after stepping
             // into an interrupt it is state-dependent (current=irq|nmi|brk + frames).
+            // Spec 927 §5.10 — on `device coproc`, the co-processor's own frames.
+            if device == Device::Coproc.name() {
+                return Ok(format!("co-processor {}", mon.coproc_flow.render()));
+            }
             Ok(mon.flow.render())
         }
 
@@ -2662,38 +2768,11 @@ fn exec_owned(
         // whatever main-line code it interrupted.
         "focus" => {
             let arg = toks.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
-            if arg.is_empty() {
-                let stack = if mon.flow.stack.is_empty() {
-                    "  (main — no interrupt/trap frame active)".to_string()
-                } else {
-                    mon.flow
-                        .stack
-                        .iter()
-                        .map(|f| {
-                            // This port's frame records the RETURN pc where the reference
-                            // records the entry SP; report what we actually have.
-                            format!(
-                                "  {}  enter={} ret={}",
-                                f.kind.tag(),
-                                addr_spans::addr4(f.entered_at_pc, SpanSpace::C64, SpanRole::Pc),
-                                addr_spans::addr4(f.return_pc, SpanSpace::C64, SpanRole::Pc)
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                };
-                return Ok(format!(
-                    "focus = {} (current flow: {})\nflow stack:\n{stack}",
-                    mon.flow.focus,
-                    mon.flow.current_flow().tag()
-                ));
+            // Spec 927 §5.10 — on `device coproc`, the co-processor's flow tracker.
+            if device == Device::Coproc.name() {
+                return focus_verb(&mut mon.coproc_flow, SpanSpace::Vram, arg);
             }
-            if matches!(arg.as_str(), "auto" | "main" | "irq" | "nmi" | "brk" | "none" | "clear") {
-                mon.flow.focus = if arg == "clear" { "none".to_string() } else { arg };
-                Ok(format!("focus = {}", mon.flow.focus))
-            } else {
-                Err(format!("focus: expected auto|main|irq|nmi|brk|clear, got '{arg}'"))
-            }
+            focus_verb(&mut mon.flow, SpanSpace::C64, arg)
         }
 
         "bt" => {
@@ -2701,6 +2780,9 @@ fn exec_owned(
             // 2-byte steps for JSR return-address candidates (ret = (hi<<8|lo)+1),
             // up to 16. Reads via the cpu lens (peek, no side effect). State-dependent
             // on the live SP + stack bytes — NOT a constant.
+            if device == Device::Coproc.name() {
+                return crate::coproc::bt(mon, host.machine());
+            }
             let m = &host.machine();
             let sp = (m.cpu6510.reg_sp & 0xff) as u32;
             let mut lines: Vec<String> =
@@ -2819,7 +2901,15 @@ fn exec_owned(
                         .into(),
                 );
             }
-            let default_addr = mon.state.disasm_cursor.unwrap_or(host.machine().cpu6510.reg_pc);
+            // Spec 927 §5.10 — device coproc: walk the co-processor's space, decoded as
+            // its core decodes (the lengths of its undocumented opcodes included).
+            let coproc = if device == Device::Coproc.name() {
+                Some(host.machine().kawari_coproc_status().ok_or("df: the machine has no Kawari")?)
+            } else {
+                None
+            };
+            let own_pc = coproc.as_ref().map_or(host.machine().cpu6510.reg_pc, |c| c.insn_pc);
+            let default_addr = mon.state.disasm_cursor.unwrap_or(own_pc);
             let addr = parse_addr(toks.get(i)).map(|a| {
                 i += 1;
                 a
@@ -2833,7 +2923,11 @@ fn exec_owned(
             // Reborrow the machine shared once: `host.machine()` is `&mut`, and a
             // closure that calls it is `FnMut` where the renderer wants `Fn`.
             let mach: &Machine = host.machine();
-            let read = |a: u16| mach.peek_lens(a, "cpu");
+            let coproc_start = coproc.as_ref().map(|c| c.start);
+            let read = |a: u16| match coproc_start {
+                Some(st) => coproc_peek(mach, st, a),
+                None => mach.peek_lens(a, "cpu"),
+            };
             let indent = |depth: usize| -> String { "  ".repeat(depth.min(8)) };
             let mut lines: Vec<String> = Vec::new();
             let mut a = addr & 0xffff;
@@ -2846,8 +2940,13 @@ fn exec_owned(
                     break;
                 }
                 visited.insert(a);
-                let cf = classify_cf(read, a);
-                let (_, line) = addr_spans::disasm_line(read, a, SpanSpace::C64);
+                let mut cf = classify_cf(read, a);
+                let (_, line) = if coproc_start.is_some() {
+                    cf.size = trx64_core::kawari_cpu::op_info(read(a)).len as u16;
+                    addr_spans::disasm_line_coproc(read, a)
+                } else {
+                    addr_spans::disasm_line(read, a, SpanSpace::C64)
+                };
                 lines.push(format!("{}{}", indent(stack.len()), line));
                 remaining -= 1;
                 match cf.kind {
@@ -2906,6 +3005,15 @@ fn exec_owned(
         // the always-on delta ring's writes BACKWARD for the last writer(s) of <addr>
         // → the instruction PC + cycle + old→new bytes, newest first.
         "whowrote" => {
+            // Spec 927 §5.10 — `whowrote vram <addr> [n]`, and on `device coproc` (whose
+            // whole space is VRAM) plain `whowrote <addr>`: the writer and its source.
+            let vram_tok = toks.get(1).is_some_and(|t| t.eq_ignore_ascii_case("vram"));
+            if vram_tok || device == Device::Coproc.name() {
+                let at = if vram_tok { 2 } else { 1 };
+                let addr = parse_addr(toks.get(at)).ok_or("whowrote vram: need an address, e.g. `whowrote vram 2000`")?;
+                let limit = toks.get(at + 1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(8).clamp(1, 64);
+                return crate::coproc::whowrote_vram(host.machine(), addr, limit);
+            }
             let addr = match parse_addr(toks.get(1)) {
                 Some(a) => a,
                 None => return Err("whowrote: need an address, e.g. `whowrote 01f5`".into()),

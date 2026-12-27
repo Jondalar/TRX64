@@ -26,6 +26,7 @@
 
 pub mod addr_spans;
 pub mod assembler;
+pub mod coproc;
 pub mod host;
 pub mod observers;
 pub mod session;
