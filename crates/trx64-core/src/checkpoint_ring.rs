@@ -73,8 +73,9 @@ pub fn checkpoint_ring_budget_for(max_entries: u64) -> u64 {
 }
 
 /// Spec 927 — an anchor of a machine with Kawari on also carries the 64 KiB video RAM
-/// (`kawari.vram`, a second raw slot) and Kawari's register state.
-pub const ANCHOR_BYTES_ESTIMATE_KAWARI: u64 = ANCHOR_BYTES_ESTIMATE + RAM_BYTES + 4 * 1024;
+/// (`kawari.vram`, a second raw slot), Kawari's register state, the co-processor and the
+/// settings EEPROM's 2 KiB (base64 in the node). The 2 MiB flash image is not in it.
+pub const ANCHOR_BYTES_ESTIMATE_KAWARI: u64 = ANCHOR_BYTES_ESTIMATE + RAM_BYTES + 8 * 1024;
 
 /// [`checkpoint_ring_budget_for`] for an anchor of `anchor_bytes`.
 pub fn checkpoint_ring_budget_for_anchor(max_entries: u64, anchor_bytes: u64) -> u64 {

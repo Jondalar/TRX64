@@ -1,5 +1,7 @@
-//! kawari — Spec 927: the Kawari VIC-II, part B1 (state, switch, dispatcher, register
-//! file, math, VRAM ports, overlay, engines and DMA, reset semantics, checkpoints).
+//! kawari — Spec 927: the Kawari VIC-II. B1: state, switch, dispatcher, register file,
+//! math, VRAM ports, overlay, engines and DMA, reset semantics, checkpoints. B3: the
+//! co-processor's wrapper (`coproc.rs`), the settings EEPROM with its persistence and boot
+//! load, `$D034`'s SPI lines and bulk flash (`spi.rs`), the chip model at Kawari power-on.
 //!
 //! SPDX-License-Identifier: GPL-3.0-only
 //!
@@ -34,26 +36,37 @@
 //! sprites, the hires collisions and the RGB palette resolved per pixel are in
 //! [`video`]; the VIC runs them from its tick and draw on the state `attach` gives it.
 //!
-//! # Not in B1
+//! # Clocking of B3
 //!
-//! The co-processor core, the EEPROM and its persistence, `$D034`'s
-//! SPI devices and bulk flash, the chip model at Kawari power-on (B3). Their registers
-//! are decoded, stored and read back here, and the places that drive them are hooks
-//! named `b3_*`.
+//! The engines (B1) run the 32 dot4x clocks of a 6510 cycle in [`Kawari::cycle`], before
+//! the 6510's access of that cycle. The co-processor and the two SPI engines run on the
+//! same 32 clocks per cycle, but from clock 23 of one cycle to clock 22 of the next: the
+//! 6510's port read holds port A from clock 23 of its own cycle (`coproc.rs`
+//! `TAIL_START`), so those clocks of a cycle run only once its access is known — at a
+//! Kawari register access, or at the start of the next cycle (`spi.rs` `b3_tail`).
 
 mod checkpoint;
+mod coproc;
 mod engines;
 mod regs;
+mod spi;
 #[cfg(test)]
 mod tests;
 pub mod video;
 #[cfg(test)]
 mod video_tests;
+#[cfg(test)]
+mod tests_b3;
 
-pub use checkpoint::{capture_node, capture_video, restore_node, restore_video};
+pub use checkpoint::{capture_node, capture_video, carry_flash, restore_node, restore_video};
+pub use coproc::{CoprocStatus, CoprocWrapper};
+pub use spi::{blank_flash, SpiMaster};
 
 use serde::{Deserialize, Serialize};
 
+use crate::kawari_cpu::KawariCpu;
+use crate::m95160::{M95160, M95160_SIZE};
+use crate::spi_flash::{SpiFlash, SpiFlashType};
 use crate::vic::VicII;
 
 /// `$83`/`$84` — VERSION_MAJOR / VERSION_MINOR of upstream main 1.20 (spec 927 §5.2).
@@ -134,8 +147,8 @@ pub struct Blitter {
 }
 
 /// The co-processor's control registers, overlay `$20-$2B` (H/registers_common.vi:
-/// 455-459, H/registers_ram.vi:520-530). Stored and read back in B1; the core that
-/// obeys them is B3. Never reset by a C64 reset.
+/// 455-459, H/registers_ram.vi:520-530). Never reset by a C64 reset; the core that obeys
+/// them is `coproc.rs`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CoprocRegs {
@@ -167,6 +180,11 @@ pub struct KawariStatus {
     pub dma_busy: bool,
     pub blit_busy: bool,
     pub chip: u8,
+    /// `$D03F` bit 4: an EEPROM write (or its poll) is in progress.
+    pub eeprom_busy: bool,
+    /// `$D034` bits 2/1: a bulk flash operation runs; the last one failed verify.
+    pub flash_busy: bool,
+    pub flash_verify_error: bool,
 }
 
 /// The whole Kawari state that is not the VIC's. One instance per machine with Kawari
@@ -257,11 +275,15 @@ pub struct Kawari {
     /// `$05`, 2 bits.
     pub eeprom_bank: u8,
     /// The live chip model (`chip`, 0 6567R8, 1 6569R3, 2 6567R56A, 3 6569R1). A
-    /// CHIP_MODEL write only persists; the live chip changes at Kawari power-on (B3).
+    /// CHIP_MODEL write only persists; the live chip changes at Kawari power-on (`boot`).
     pub chip: u8,
     /// The board's standard switch (`standard_sw`), 1 as trx64uk ties it.
     pub standard_sw: bool,
-    /// The board's three jumpers, as trx64uk ties them (`vicii_kawari.v:281-283`).
+    /// The board's three jumpers, as on a board with nothing locked: `spi_lock` 1 (open:
+    /// `$D034` may drive the SPI lines and the bulk flash), `extensions_lock` and
+    /// `persistence_lock` 0 (closed: the unlock and the persistence are allowed),
+    /// REGISTERS.md "Hardware Locks". trx64uk ties all three to 0 (`vicii_kawari.v:
+    /// 281-283`): it has no flash, and its `$D034` drives nothing.
     pub spi_lock: bool,
     pub extensions_lock: bool,
     pub persistence_lock: bool,
@@ -298,11 +320,35 @@ pub struct Kawari {
     pub write_log: Vec<(u8, u16, u8, u8)>,
     #[serde(skip)]
     pub log_writes: bool,
+
+    // ── B3: the co-processor (coproc.rs) ────────────────────────────────────────────
+    /// A1's core. Rides in the checkpoint node as `KawariCpu::to_bytes`.
+    #[serde(skip)]
+    pub cpu: KawariCpu,
+    /// `videoram_cpu.v`'s registers around it.
+    pub cp: CoprocWrapper,
+
+    // ── B3: SPI master and devices (spi.rs) ─────────────────────────────────────────
+    pub spi: SpiMaster,
+    /// The settings EEPROM. Rides in the checkpoint node with its 2 KiB image.
+    #[serde(skip)]
+    pub eeprom: M95160,
+    /// The 2 MiB bitstream flash. Its serial state rides in the checkpoint node; the image
+    /// does not: it stays with the persisted file, as the GMod4's flash does (A2), and a
+    /// restore keeps the image the machine has.
+    #[serde(skip, default = "blank_flash")]
+    pub flash: SpiFlash,
+    /// The B3 clocks of the current cycle from `TAIL_START` on have run (at an access).
+    pub tail_done: bool,
+    /// `l_busy` on those clocks, bit `i` = clock `TAIL_START + i`, as the engines left it
+    /// before the access.
+    pub tail_busy: u16,
 }
 
 impl Default for Kawari {
+    /// The configuration state (no boot): what serde fills missing fields from.
     fn default() -> Self {
-        Kawari::power_on(1)
+        Kawari::configuration(1)
     }
 }
 
@@ -319,12 +365,41 @@ pub fn chip_of_vicii(vicii: &str) -> u8 {
 }
 
 impl Kawari {
-    /// Kawari at configuration, as the bitstream comes up (spec 927 §6.1): locked, VRAM
-    /// zero, the `rst` block's values (H/registers_common.vi:863-1000) and the register
-    /// initialisers. `chip` is the live chip model; `eeprom_bank` follows it as the
-    /// boot's `handle_persist` sets it (registers_eeprom.vi:319-345), so palette writes
-    /// go live. Reading the EEPROM's saved settings over this is B3.
+    /// Kawari powered on with a blank EEPROM and a blank flash: [`configuration`] and the
+    /// boot load (`Kawari::boot`), which finds no magic and keeps `chip`.
+    ///
+    /// [`configuration`]: Self::configuration
     pub fn power_on(chip: u8) -> Self {
+        Kawari::power_on_with(chip, None, None, |c| c)
+    }
+
+    /// Kawari powered on with the given images (`None` = a blank part): the bitstream's
+    /// configuration, then the boot load from the EEPROM. `chip` is the chip until the
+    /// boot finds the magic and a saved chip model; `resolve` maps the chip the boot chose
+    /// to the chip that runs (the machine's model decides, `Machine::set_kawari_with`).
+    pub fn power_on_with(
+        chip: u8,
+        eeprom: Option<&[u8]>,
+        flash: Option<&[u8]>,
+        resolve: impl FnOnce(u8) -> u8,
+    ) -> Self {
+        let mut k = Kawari::configuration(chip);
+        if let Some(img) = eeprom {
+            k.eeprom.load_image(img);
+        }
+        if let Some(img) = flash {
+            k.flash.load_image(img);
+        }
+        k.boot(resolve);
+        k
+    }
+
+    /// Kawari at configuration, as the bitstream comes up (spec 927 §6.1), before the boot
+    /// load: locked, VRAM zero, the `rst` block's values (H/registers_common.vi:863-1000)
+    /// and the register initialisers, the co-processor held in reset, the SPI master in
+    /// reset with its read pending, blank devices. `chip` is the live chip model;
+    /// `eeprom_bank` follows it as the boot's chip pass sets it (registers_eeprom.vi).
+    pub fn configuration(chip: u8) -> Self {
         Kawari {
             vram: vec![0u8; VRAM_BYTES],
             activated: false,
@@ -378,7 +453,9 @@ impl Kawari {
             eeprom_bank: chip & 3,
             chip: chip & 3,
             standard_sw: true,
-            spi_lock: false,
+            // The jumpers as on a board with nothing locked (spi.rs): SPI open, the
+            // extensions and the persistence allowed.
+            spi_lock: true,
             extensions_lock: false,
             persistence_lock: false,
             coproc: CoprocRegs::default(),
@@ -399,6 +476,13 @@ impl Kawari {
             blit: Blitter { done: true, ..Blitter::default() },
             write_log: Vec::new(),
             log_writes: false,
+            cpu: coproc::fresh_core(),
+            cp: CoprocWrapper::default(),
+            spi: SpiMaster::default(),
+            eeprom: M95160::new(),
+            flash: blank_flash(),
+            tail_done: false,
+            tail_busy: 0,
         }
     }
 
@@ -410,19 +494,25 @@ impl Kawari {
     }
 
     /// `legacy_busy` (H/registers_common.vi:466-471): any engine running. The
-    /// co-processor (B3) is held off VRAM port A for its whole length.
+    /// co-processor is held off VRAM port A for its whole length.
     pub fn legacy_busy(&self) -> bool {
         !(self.copy_done && self.fill_done && self.dma_done && self.blit.done)
     }
 
-    /// A C64 reset (HIRES_RESET, H/registers_common.vi:1057-1080). Only while unlocked:
-    /// the hires mode, the bases, the cursor and the enhanced-sprite registers clear,
-    /// the SPI guard closes. The unlock, the VRAM, the ports, the math and the
-    /// co-processor registers survive (none of them is assigned there). The fork clears
-    /// none of this and resets the co-processor instead [927 §6.1.11].
+    /// A C64 reset (HIRES_RESET, H/registers_common.vi:1057-1080). Only while unlocked
+    /// and no EEPROM write is in progress: the hires mode, the bases, the cursor and the
+    /// enhanced-sprite registers clear, the SPI guard closes, and a READ pass of the
+    /// EEPROM starts, which writes the saved registers back over the live ones (the
+    /// palette among them) — if the EEPROM has the magic. The unlock, the VRAM, the ports,
+    /// the math and the co-processor survive (none of them is assigned there; but the
+    /// READ pass writes every register above `$03` the EEPROM bank holds, `$20-$2B`
+    /// included, exactly as at boot). The fork clears none of this and resets the
+    /// co-processor instead [927 §6.1.11].
+    ///
+    /// The RTL tests `!cpu_reset_i` on every clock the 6510's reset line is low; TRX64's
+    /// reset is one instant, so a write in progress at that instant suppresses it.
     pub fn cpu_reset(&mut self) {
-        // HAVE_EEPROM adds `&& !eeprom_busy`; the EEPROM is B3, never busy here.
-        if !self.activated {
+        if !self.activated || self.spi.eeprom_busy {
             return;
         }
         self.hires_mode = 0;
@@ -438,14 +528,9 @@ impl Kawari {
         self.sprite_enh_base_lo = [0; 8];
         self.sprite_enh_base_hi = 0;
         self.spi_activated = false;
-        // `state_ctr_reset_for_read <= 1`: the EEPROM's settings are read back over the
-        // live registers (the palette among them).
-        self.b3_reload_from_eeprom();
+        // `state_ctr_reset_for_read <= 1`: the warm-up pass, then the registers pass.
+        self.spi.reset_for_read = true;
     }
-
-    /// B3 — the EEPROM read pass a HIRES_RESET starts (`state_ctr_reset_for_read`).
-    /// Without the EEPROM there is nothing to read; the live registers stay.
-    fn b3_reload_from_eeprom(&mut self) {}
 
     /// Put the VIC's half back after the VIC was rebuilt or restored: the DMA slot hook
     /// from the transfer in progress, and the picture state (B2, `video::KawariVideo`)
@@ -462,28 +547,67 @@ impl Kawari {
     /// tick being the cycle's phi1 and the VIC's phi2 work, before the CPU's access in
     /// phi2). In order, as the RTL's clock process has them for one 6510 cycle:
     ///
+    /// 0. the B3 clocks 23-31 of the previous cycle, if no access ran them (`b3_tail`);
     /// 1. the auto inc/dec check at phi1 (`~clk_phi && phi_phase_start[DATA_DAV_PLUS_2]`);
     /// 2. the DRAM↔VRAM slot the VIC's phi1 fetch carried, if any;
-    /// 3. the VRAM engines for the cycle's 32 dot4x clocks.
+    /// 3. the cycle's 32 dot4x clocks: the VRAM engines on each, the B3 clocks (the
+    ///    co-processor, the EEPROM and flash engines) on 0-22.
     ///
     /// Engine progress is therefore counted in whole cycles: a register read in phi2
     /// sees the cycle's full 32 clocks where the RTL has ~20 by DAV. No instruction can
     /// tell: an engine's progress is only observable as VRAM bytes and the
     /// idx/`$D03D` completion marks, polled across whole cycles.
+    ///
+    /// `legacy_lock` for the co-processor on clock `t`: an engine (`l_busy`, as the
+    /// engine clocks before `t` left it); the 6510's port write of the last cycle, which
+    /// lands at DAV (clock 0) and holds port A on clock 1 (`l_we`); its port read, from
+    /// clock 23 of its cycle until the auto-increment block clears `video_ram_r2` on clock
+    /// 2 two cycles later (`l_read = video_ram_r | video_ram_r2`).
     #[inline]
     pub fn cycle(&mut self, vic: &mut VicII, ram: &mut [u8; 0x10000]) {
+        self.b3_tail();
+        self.tail_done = false;
+        let read_before = self.ram_r || self.ram_r2;
+        let wrote = self.ram_aw;
         if self.ram_r || self.ram_r2 || self.ram_aw || self.col_r || self.col_r2 || self.col_aw
             || self.luma_r || self.luma_r2 || self.luma_aw
         {
             self.autoinc_check();
         }
+        let read_after = self.ram_r || self.ram_r2;
         if !self.dma_done {
             self.dma_cycle(vic, ram);
         }
-        if !(self.copy_done && self.fill_done && self.blit.done) {
-            for _ in 0..32 {
-                self.clock(vic);
+        let engines = !(self.copy_done && self.fill_done && self.blit.done);
+        if self.b3_idle() {
+            if engines {
+                for _ in 0..32 {
+                    self.clock(vic);
+                }
             }
+            self.tail_busy = if self.legacy_busy() { (1 << coproc::TAIL_CLOCKS) - 1 } else { 0 };
+        } else {
+            let mut tail_busy = 0u16;
+            for t in 0..32 {
+                let busy = self.legacy_busy();
+                if t < coproc::TAIL_START {
+                    let read = if t <= 2 { read_before } else { read_after };
+                    self.b3_clock(busy || read || (wrote && t == 1));
+                } else if busy {
+                    tail_busy |= 1 << (t - coproc::TAIL_START);
+                }
+                if engines {
+                    self.clock(vic);
+                }
+            }
+            self.tail_busy = tail_busy;
+        }
+        // The devices' write/erase cycles are counted in 6510 cycles (A2).
+        if self.eeprom.is_busy() {
+            self.eeprom.advance(1);
+        }
+        if self.flash.is_busy() {
+            self.flash.advance(1);
         }
     }
 
@@ -512,6 +636,15 @@ impl Kawari {
         self.overlay_write(idx, value, false, false);
     }
 
+    /// Whether a turbo CPU's access to `addr` (in the VIC's `$D000-$D3FF`) must be a 6510
+    /// bus cycle: Kawari's own registers while it decodes them (`$D02F`, `$D030-$D03F`
+    /// unlocked) and every write to `$D03F`, the unlock sequence — trx64uk's
+    /// `c64_turbo.v` `c_kx` (PORT.md patch 29). The rest of the VIC stays fast.
+    pub fn turbo_bus_cycle(&self, addr: u16, write: bool) -> bool {
+        let reg = addr as u8 & 0x3f;
+        (self.activated && (reg & 0x30 == 0x30 || reg == 0x2f)) || (write && reg == 0x3f)
+    }
+
     /// The state a door shows.
     pub fn status(&self) -> KawariStatus {
         KawariStatus {
@@ -527,7 +660,50 @@ impl Kawari {
             dma_busy: !self.dma_done,
             blit_busy: !self.blit.done,
             chip: self.chip,
+            eeprom_busy: self.spi.eeprom_busy,
+            flash_busy: self.spi.flash_busy,
+            flash_verify_error: self.spi.flash_verify_error,
         }
+    }
+
+    // ── Images (part C persists them; the devices do no file I/O) ──────────────────
+
+    /// The settings EEPROM's 2 KiB.
+    pub fn eeprom_image(&self) -> &[u8] {
+        self.eeprom.image()
+    }
+
+    /// The bitstream flash's 2 MiB.
+    pub fn flash_image(&self) -> &[u8] {
+        self.flash.image()
+    }
+
+    /// Replace the EEPROM's bytes with a persisted image (padded with `$FF`, cut at 2 KiB)
+    /// and mark it clean. A loaded image is read at the next Kawari power-on, or by the
+    /// READ pass of the next C64 reset while unlocked; nothing re-reads it now.
+    pub fn load_eeprom_image(&mut self, bytes: &[u8]) {
+        self.eeprom.load_image(bytes);
+    }
+
+    /// Replace the flash's bytes with a persisted image (padded with `$FF`) and mark it clean.
+    pub fn load_flash_image(&mut self, bytes: &[u8]) {
+        self.flash.load_image(bytes);
+    }
+
+    /// Whether the EEPROM / the flash changed since its load or the last `clear_dirty`.
+    pub fn images_dirty(&self) -> (bool, bool) {
+        (self.eeprom.is_dirty(), self.flash.is_dirty())
+    }
+
+    /// A monotonic count of writes to either image, for an auto-persist debounce.
+    pub fn writable_generation(&self) -> u64 {
+        self.eeprom.writable_generation() + self.flash.writable_generation()
+    }
+
+    /// The host has written both images back.
+    pub fn clear_dirty(&mut self) {
+        self.eeprom.clear_dirty();
+        self.flash.clear_dirty();
     }
 
     /// Record a write for the reverse ring (see `write_log`).
@@ -605,7 +781,17 @@ pub fn io_read(vic: &mut VicII, kawari: Option<&mut Kawari>, addr: u16) -> u8 {
     };
     let reg = addr as u8 & 0x3f;
     let v = if k.owns(addr) {
-        k.read_reg(reg)
+        // B3's clocks 23-31 of this cycle: after a VRAM port read raised `video_ram_r`
+        // (it holds port A from clock 23), before any other read samples their state.
+        let port_read = matches!(reg, 0x3b | 0x3e) && !k.flag_regs_overlay;
+        if !port_read {
+            k.b3_tail();
+        }
+        let v = k.read_reg(reg);
+        if port_read {
+            k.b3_tail();
+        }
+        v
     } else {
         let v = legacy_read(vic, addr);
         patch_irq_read(k, vic, reg, v)
@@ -624,6 +810,11 @@ pub fn io_write(vic: &mut VicII, kawari: Option<&mut Kawari>, addr: u16, value: 
     };
     let reg = addr as u8 & 0x3f;
     if k.owns(addr) {
+        // A store lands at DAV, clock 0 of the next cycle: B3's clocks 23-31 of this one
+        // run before it. A door's store is no bus cycle and runs none.
+        if !host {
+            k.b3_tail();
+        }
         k.write_reg(vic, reg, value, !host);
         return;
     }
@@ -655,13 +846,30 @@ pub fn io_peek(vic: &VicII, kawari: Option<&Kawari>, addr: u16) -> u8 {
 // =================================================================================
 
 impl crate::Machine {
-    /// Spec 927 — put a Kawari VIC-II in, or take it out. The machine stands at the
-    /// frame boundary (raster line 0), as a model switch does (spec 863); nothing is
-    /// power-cycled — the C64 keeps running. On: Kawari as it comes up — locked, VRAM
-    /// zero, the power-on registers, the live chip from the model's VIC. Off: today's
-    /// VIC-II, with IDMA/EDMA and the slot hook cleared. Switching to the state it is
-    /// already in changes nothing.
+    /// Spec 927 — put a Kawari VIC-II in (with a blank EEPROM and flash), or take it out.
+    /// See [`set_kawari_with`](Self::set_kawari_with).
     pub fn set_kawari(&mut self, on: bool) -> Result<(), String> {
+        self.set_kawari_with(on, None, None)
+    }
+
+    /// Spec 927 — put a Kawari VIC-II in, or take it out. The machine stands at the frame
+    /// boundary (raster line 0), as a model switch does (spec 863); nothing is
+    /// power-cycled — the C64 keeps running. Switching to the state it is already in
+    /// changes nothing (the images are not loaded then).
+    ///
+    /// On: Kawari powers on with the given EEPROM and flash images (`None` = a blank
+    /// part): locked, VRAM zero, the power-on registers, then the boot load. Without the
+    /// magic in the EEPROM the live chip is the model's VIC. With it, the saved chip
+    /// model (`$1F`) selects the machine's model, as on the board: 0 6567R8 → `c64-ntsc`,
+    /// 1 6569R3 → `c64-pal`, 2 6567R56A → `c64-old-ntsc`, 3 6569R1 → `c64-old-pal`, through
+    /// the frame-boundary switch (`switch_model`), never a power cycle. A row this build
+    /// cannot run (`C64Model::refusal`, e.g. a missing ROM) refuses the switch-on by name
+    /// and nothing changes. The four rows are the four chips; a machine on another row
+    /// (C64C 8565/8562, PAL-N 6572) keeps its model and Kawari runs the chip that row's
+    /// VIC maps to — that case is not decided by spec 927 and is reported as open.
+    ///
+    /// Off: today's VIC-II, with IDMA/EDMA and the slot hook cleared.
+    pub fn set_kawari_with(&mut self, on: bool, eeprom: Option<&[u8]>, flash: Option<&[u8]>) -> Result<(), String> {
         if on == self.kawari.is_some() {
             return Ok(());
         }
@@ -672,8 +880,17 @@ impl crate::Machine {
             ));
         }
         if on {
-            let chip = chip_of_vicii(&self.model().vicii);
-            self.kawari = Some(Box::new(Kawari::power_on(chip)));
+            let vicii = self.model().vicii.clone();
+            let model_chip = chip_of_vicii(&vicii);
+            let four = model_of_chip(model_chip).is_some_and(|row| {
+                crate::model::find(row).is_some_and(|m| m.vicii == vicii)
+            });
+            let k = Kawari::power_on_with(model_chip, eeprom, flash, |saved| if four { saved } else { model_chip });
+            if k.chip != model_chip {
+                let row = model_of_chip(k.chip).and_then(crate::model::find).ok_or("no model row for the chip")?;
+                self.switch_model(row)?;
+            }
+            self.kawari = Some(Box::new(k));
         } else {
             self.kawari = None;
             self.vic.irq_status &= !0x10;
@@ -736,5 +953,72 @@ impl crate::Machine {
     /// What the doors show about Kawari, `None` with Kawari off.
     pub fn kawari_status(&self) -> Option<KawariStatus> {
         self.kawari.as_deref().map(|k| k.status())
+    }
+
+    /// The co-processor as a monitor device shows it, `None` with Kawari off.
+    pub fn kawari_coproc_status(&self) -> Option<CoprocStatus> {
+        self.kawari.as_deref().map(|k| k.coproc_status())
+    }
+
+    /// The settings EEPROM's 2 KiB, `None` with Kawari off.
+    pub fn kawari_eeprom_image(&self) -> Option<&[u8]> {
+        self.kawari.as_deref().map(|k| k.eeprom_image())
+    }
+
+    /// The bitstream flash's 2 MiB, `None` with Kawari off.
+    pub fn kawari_flash_image(&self) -> Option<&[u8]> {
+        self.kawari.as_deref().map(|k| k.flash_image())
+    }
+
+    /// Load a persisted EEPROM image into the running Kawari (clean afterwards). It is
+    /// read at the next Kawari power-on or C64 reset; to power on with it, pass it to
+    /// [`set_kawari_with`](Self::set_kawari_with). Refused with Kawari off.
+    pub fn kawari_load_eeprom(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() > M95160_SIZE {
+            return Err(format!("a Kawari EEPROM image is {M95160_SIZE} bytes, not {}", bytes.len()));
+        }
+        self.kawari.as_deref_mut().ok_or("Kawari is off")?.load_eeprom_image(bytes);
+        Ok(())
+    }
+
+    /// Load a persisted flash image into the running Kawari (clean afterwards). Refused
+    /// with Kawari off.
+    pub fn kawari_load_flash(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let k = self.kawari.as_deref_mut().ok_or("Kawari is off")?;
+        let size = SpiFlashType::W25q16jv.size() as usize;
+        if bytes.len() > size {
+            return Err(format!("a Kawari flash image is {size} bytes, not {}", bytes.len()));
+        }
+        k.load_flash_image(bytes);
+        Ok(())
+    }
+
+    /// `(eeprom, flash)` changed since loaded or last cleared, `None` with Kawari off.
+    pub fn kawari_images_dirty(&self) -> Option<(bool, bool)> {
+        self.kawari.as_deref().map(|k| k.images_dirty())
+    }
+
+    /// A monotonic write count over both images, `None` with Kawari off.
+    pub fn kawari_writable_generation(&self) -> Option<u64> {
+        self.kawari.as_deref().map(|k| k.writable_generation())
+    }
+
+    /// The host has written both images back.
+    pub fn kawari_clear_dirty(&mut self) {
+        if let Some(k) = self.kawari.as_deref_mut() {
+            k.clear_dirty();
+        }
+    }
+}
+
+/// The TRX64 row of a Kawari chip model (`$1F` / `chip`): the four discrete-board rows
+/// whose VIC is that chip.
+pub fn model_of_chip(chip: u8) -> Option<&'static str> {
+    match chip {
+        0 => Some("c64-ntsc"),
+        1 => Some("c64-pal"),
+        2 => Some("c64-old-ntsc"),
+        3 => Some("c64-old-pal"),
+        _ => None,
     }
 }

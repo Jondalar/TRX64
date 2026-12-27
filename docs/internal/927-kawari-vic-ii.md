@@ -1,11 +1,12 @@
 # 927 — Kawari VIC-II
 
-**Status:** IN PROGRESS (2026-12-27) — every decision in §5 taken. Built: B1, the core (switch,
-state, dispatcher, register file, math, ports, overlay, IRQ bit 4, engines and DMA, reset,
-checkpoint/ring/delta ring) in `crates/trx64-core/src/kawari/`; A1, the co-processor's 6502
-(`kawari_cpu.rs`, standalone); A2, the SPI devices behind `$D034` (W25Q16JV in `spi_flash.rs`,
-M95160 in `m95160.rs`, standalone). Open: B2 picture, B3 co-processor/EEPROM/SPI wiring, C doors
-(monitor lens, `io`, daemon, FFI, CLI).
+**Status:** IN PROGRESS (2026-12-27) — every decision in §5 taken. Built on branch `spec-927-kawari`:
+the core (switch, state, dispatcher, register file, math, ports, overlay, IRQ bit 4, engines and DMA,
+reset, checkpoint/ring/delta ring), the picture (hires fetch and badline gate, modes 0–4, RGB per
+pixel, enhanced MC chars and sprites, collisions, the 1040/768 frame), the co-processor (Arlet's
+6502 in `kawari_cpu.rs` behind the `videoram_cpu.v` wrapper), the EEPROM with persistence and the
+chip model at Kawari power-on, `$D034` with the M95160 and the W25Q16 flash — all in
+`crates/trx64-core`. Open: the doors (daemon, FFI, CLI, monitor, stream format, image files).
 **Source:** owner, 2026-12-27: "Ich möchte, dass wir Kawari in vollem Umfang supporten … Neuer
 Bildpfad dazu, I/O register, Coprozessor".
 **Kawari is a TRX64 feature:** a setting of the machine in TRX64 itself, not a separate build or
@@ -128,7 +129,9 @@ the inventory's §11.1 (A–N) is built or decided against here.
 6. **Flash — DECIDED (owner, 2026-12-27): in.** `$D034` in full:
    - the "SPI" unlock and the bit-bang path to both chips: the settings EEPROM (M95160) and the
      2 MiB SPI flash (W25Q16);
-   - the bulk transfer between flash and VRAM, in the RTL's 16 KiB blocks, not the VICE fork's 4 KiB;
+   - the bulk transfer between flash and VRAM, in the RTL's blocks: 16 pages of 256 bytes = 4 KiB
+     (`H/common.vh` `FLASH_PAGE_RANGE 3:0` in every build; its comments and `FLASH_WRITE`'s say 16 KiB,
+     the code does not);
    - the busy, verify and lock bits.
 
    How:
