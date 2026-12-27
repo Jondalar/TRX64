@@ -237,11 +237,27 @@ pub struct FlashCartState {
     /// GMod4: the serial-flash command FSM. The image itself rides
     /// in the separate writable image, as with the parallel-flash families.
     pub spi: Option<crate::spi_flash::SpiFlashSnapState>,
+    /// GMod4: the bank registers of both contexts and the serial lines.
+    pub gmod4: Option<Gmod4CartState>,
     pub easyflash_jumper: u8,
     pub easyflash_ram: Vec<u8>, // 256 bytes IO2 RAM
     /// EasyFlash 3: slot, `$DE02`, boot flag, mode enables — everything the CPLD holds
     /// beside the flash and the IO2 RAM. The chip is `flash_lo`.
     pub ef3: Option<crate::ef3::Ef3State>,
+}
+
+/// What a GMod4 holds beside its CONTROL register and the flash chip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gmod4CartState {
+    /// The live bank context: 0 = A, 1 = B.
+    pub context: u8,
+    pub rom8000_bank_a: u8,
+    pub roma000_bank_a: u8,
+    pub rom8000_bank_b: u8,
+    pub roma000_bank_b: u8,
+    pub spi_cs: u8,
+    pub spi_data_in: u8,
+    pub spi_clock: u8,
 }
 
 // ── Spec 785 C1 — the cartridge READ-SET ─────────────────────────────────────
@@ -516,7 +532,7 @@ pub trait CartMapper: Send {
     /// and families without a writable port return `false` (default) and stay
     /// reject-on-dirty. (= the TS `persistsWritableState?(): boolean`,
     /// cartridge.ts:67; the writable families EasyFlash/Megabyter/TwoMegabyter/
-    /// Gmod2/C64MegaCart and EasyFlash 3 return true.)
+    /// Gmod2/C64MegaCart, EasyFlash 3 and GMod4 return true.)
     fn persists_writable_state(&self) -> bool {
         false
     }
@@ -1655,6 +1671,7 @@ impl CartMapper for EasyFlashMapper {
                 flash_hi: Some(hi.snapshot_state(0)),
                 eeprom: None,
                 spi: None,
+                gmod4: None,
                 ef3: None,
                 easyflash_jumper: self.jumper,
                 easyflash_ram: self.io_ram.to_vec(),
@@ -1959,6 +1976,7 @@ impl CartMapper for Gmod2Mapper {
                 flash_hi: None,
                 eeprom: Some(self.eeprom.snapshot_state()),
                 spi: None,
+                gmod4: None,
                 ef3: None,
                 easyflash_jumper: 0,
                 easyflash_ram: Vec::new(),
@@ -2121,6 +2139,7 @@ impl CartMapper for MegabyterMapper {
                 flash_hi: None,
                 eeprom: None,
                 spi: None,
+                gmod4: None,
                 ef3: None,
                 easyflash_jumper: 0,
                 easyflash_ram: Vec::new(),
@@ -2262,6 +2281,7 @@ impl CartMapper for TwoMegabyterMapper {
                 flash_hi: None,
                 eeprom: None,
                 spi: None,
+                gmod4: None,
                 ef3: None,
                 easyflash_jumper: 0,
                 easyflash_ram: Vec::new(),
@@ -2512,6 +2532,7 @@ impl CartMapper for C64MegaCartMapper {
                 flash_hi: None,
                 eeprom: None,
                 spi: None,
+                gmod4: None,
                 ef3: None,
                 easyflash_jumper: 0,
                 easyflash_ram: Vec::new(),
@@ -2643,6 +2664,8 @@ pub struct Gmod4Mapper {
     /// registers.
     first_gen: bool,
     flash: crate::spi_flash::SpiFlash,
+    /// The file it was attached from, for the write-back. Shared: a checkpoint clones the mapper.
+    raw_bytes: std::sync::Arc<Vec<u8>>,
 
     // ── CONTROL register ──────────────────────────────────────────────────────
     bitbang: bool,
@@ -2686,6 +2709,7 @@ impl Gmod4Mapper {
         Gmod4Mapper {
             first_gen,
             flash: SpiFlash::new(data, chip), // pads to the device capacity
+            raw_bytes: std::sync::Arc::new(image.raw_bytes.clone()),
             bitbang: false,
             // The ROM-enable bits are INVERTED in the register: 0 = enabled. After a
             // power-up the register reads as 0, so all three windows are live.
@@ -3057,6 +3081,16 @@ impl CartMapper for Gmod4Mapper {
             ),
             flash: Some(FlashCartState {
                 spi: Some(self.flash.snap_state()),
+                gmod4: Some(Gmod4CartState {
+                    context: self.context,
+                    rom8000_bank_a: self.rom8000_bank_a,
+                    roma000_bank_a: self.roma000_bank_a,
+                    rom8000_bank_b: self.rom8000_bank_b,
+                    roma000_bank_b: self.roma000_bank_b,
+                    spi_cs: self.spi_cs,
+                    spi_data_in: self.spi_data_in,
+                    spi_clock: self.spi_clock,
+                }),
                 ..Default::default()
             }),
         }
@@ -3077,10 +3111,27 @@ impl CartMapper for Gmod4Mapper {
                 self.agr = (cr & 0x80) != 0;
             }
         }
-        if let Some(f) = state.flash.as_ref() {
-            if let Some(spi) = f.spi.as_ref() {
-                self.flash.restore_snap_state(spi);
+        match state.flash.as_ref().and_then(|f| f.gmod4) {
+            Some(g) => {
+                self.context = g.context;
+                self.rom8000_bank_a = g.rom8000_bank_a;
+                self.roma000_bank_a = g.roma000_bank_a;
+                self.rom8000_bank_b = g.rom8000_bank_b;
+                self.roma000_bank_b = g.roma000_bank_b;
+                self.spi_cs = g.spi_cs;
+                self.spi_data_in = g.spi_data_in;
+                self.spi_clock = g.spi_clock;
             }
+            // An older checkpoint, or a swap to a new build of the cartridge, names the $8000
+            // bank only. Both windows get it, as with a write to the register for both.
+            None => {
+                self.context = 0;
+                self.rom8000_bank_a = state.current_bank as u8;
+                self.roma000_bank_a = state.current_bank as u8;
+            }
+        }
+        if let Some(spi) = state.flash.as_ref().and_then(|f| f.spi.as_ref()) {
+            self.flash.restore_snap_state(spi);
         }
     }
 
@@ -3090,6 +3141,72 @@ impl CartMapper for Gmod4Mapper {
 
     fn is_writable_dirty(&self) -> bool {
         self.flash.is_dirty()
+    }
+    fn persists_writable_state(&self) -> bool {
+        true
+    }
+    fn writable_generation(&self) -> u64 {
+        self.flash.writable_generation()
+    }
+    fn writable_image(&mut self, _clk: u64) -> Option<Vec<u8>> {
+        Some(self.flash.image().to_vec())
+    }
+    fn set_writable_image(&mut self, bytes: &[u8]) {
+        self.flash.load_data(bytes);
+    }
+    /// The live flash in the file it was attached from: header and CHIP packets stay, their
+    /// data is replaced. Programmed flash that no packet covers gets packets of its own, in
+    /// the layout of the file (see `linear_image`). A raw `.bin` stays one and grows if needed.
+    fn crt_image(&mut self, _clk: u64) -> Option<Vec<u8>> {
+        const HALF: usize = 0x2000;
+        let flash = self.flash.image();
+        if !is_crt(&self.raw_bytes) {
+            let used = flash.iter().rposition(|&b| b != 0xff).map_or(0, |i| i + 1);
+            let len = used.next_multiple_of(2 * HALF).max(self.raw_bytes.len()).min(flash.len());
+            return Some(flash[..len].to_vec());
+        }
+        let mut out = self.raw_bytes.to_vec();
+        let mut chips = Vec::new(); // (bank, load address, data offset, size)
+        let mut offset = read_u32_be(&out, 0x10) as usize;
+        while out.get(offset..offset + 4) == Some(b"CHIP") && offset + 0x10 <= out.len() {
+            let size = read_u16_be(&out, offset + 14) as usize;
+            chips.push((
+                read_u16_be(&out, offset + 10) as usize,
+                read_u16_be(&out, offset + 12),
+                offset + 0x10,
+                size,
+            ));
+            offset += (read_u32_be(&out, offset + 4) as usize).max(0x10 + size);
+        }
+        let banks_16k = chips.iter().any(|&(_, load, _, size)| load == 0xa000 || size > HALF);
+        let bank_size = if banks_16k { 2 * HALF } else { HALF };
+        let mut covered = vec![false; flash.len() / HALF];
+        for (bank, load, data, size) in chips {
+            let at = bank * bank_size + if load == 0xa000 { HALF } else { 0 };
+            if at + size > flash.len() || data + size > out.len() {
+                continue;
+            }
+            out[data..data + size].copy_from_slice(&flash[at..at + size]);
+            covered[at / HALF..(at + size).div_ceil(HALF)].fill(true);
+        }
+        for (bank, bytes) in flash.chunks_exact(bank_size).enumerate() {
+            let halves = &covered[bank * bank_size / HALF..(bank + 1) * bank_size / HALF];
+            // A bank without any packet gets one of the full size, else each half its own.
+            let chunk = if halves.contains(&true) { HALF } else { bank_size };
+            for (i, part) in bytes.chunks_exact(chunk).enumerate() {
+                if halves[i] || part.iter().all(|&b| b == 0xff) {
+                    continue;
+                }
+                out.extend_from_slice(b"CHIP");
+                out.extend_from_slice(&(0x10 + chunk as u32).to_be_bytes());
+                out.extend_from_slice(&2u16.to_be_bytes()); // chip type: flash
+                out.extend_from_slice(&(bank as u16).to_be_bytes());
+                out.extend_from_slice(&(0x8000 + (i * HALF) as u16).to_be_bytes());
+                out.extend_from_slice(&(chunk as u16).to_be_bytes());
+                out.extend_from_slice(part);
+            }
+        }
+        Some(out)
     }
 }
 

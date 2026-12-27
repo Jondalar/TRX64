@@ -1290,11 +1290,109 @@ pub struct CartStateSnapshot {
     /// command state, `easyflashRam` the IO2 RAM). Absent for every other cartridge.
     #[serde(rename = "ef3State", default, skip_serializing_if = "Option::is_none")]
     pub ef3_state: Option<Ef3StateSnapshot>,
+    /// GMod4: the banks of both contexts, the serial lines and the serial flash's command
+    /// state. Absent for every other cartridge, and in a checkpoint that predates it.
+    #[serde(rename = "gmod4State", default, skip_serializing_if = "Option::is_none")]
+    pub gmod4_state: Option<Gmod4StateSnapshot>,
     /// A freezer cartridge (Action Replay): registers, lines, /NMI, the pending freeze and
     /// the cartridge RAM. Absent for every other cartridge, and in a checkpoint that
     /// predates it — which then restores the bank and register only.
     #[serde(rename = "freezerState", default, skip_serializing_if = "Option::is_none")]
     pub freezer_state: Option<FreezerStateSnapshot>,
+}
+
+/// A GMod4's continuation (`cart::Gmod4CartState` + `spi_flash::SpiFlashSnapState`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Gmod4StateSnapshot {
+    pub context: u8,
+    pub rom8000_bank_a: u8,
+    pub roma000_bank_a: u8,
+    pub rom8000_bank_b: u8,
+    pub roma000_bank_b: u8,
+    pub spi_cs: u8,
+    pub spi_data_in: u8,
+    pub spi_clock: u8,
+    pub flash: SpiFlashStateSnapshot,
+}
+
+/// The serial flash's command state. The contents ride in `cartFlash`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpiFlashStateSnapshot {
+    pub cs: u8,
+    pub clock: u8,
+    pub data_in: u8,
+    pub data_out: u8,
+    pub input_shiftreg: u32,
+    pub input_count: u32,
+    pub output_shiftreg: u32,
+    pub output_count: u32,
+    pub command: u32,
+    pub addr: u32,
+    pub write_enable: u8,
+    pub ready_busy: u8,
+    pub dirty: bool,
+}
+
+fn gmod4_to_json(f: &FlashCartState) -> Option<Gmod4StateSnapshot> {
+    let (g, s) = (f.gmod4?, f.spi?);
+    Some(Gmod4StateSnapshot {
+        context: g.context,
+        rom8000_bank_a: g.rom8000_bank_a,
+        roma000_bank_a: g.roma000_bank_a,
+        rom8000_bank_b: g.rom8000_bank_b,
+        roma000_bank_b: g.roma000_bank_b,
+        spi_cs: g.spi_cs,
+        spi_data_in: g.spi_data_in,
+        spi_clock: g.spi_clock,
+        flash: SpiFlashStateSnapshot {
+            cs: s.cs,
+            clock: s.clock,
+            data_in: s.data_in,
+            data_out: s.data_out,
+            input_shiftreg: s.input_shiftreg,
+            input_count: s.input_count,
+            output_shiftreg: s.output_shiftreg,
+            output_count: s.output_count,
+            command: s.command,
+            addr: s.addr,
+            write_enable: s.write_enable_status,
+            ready_busy: s.ready_busy_status,
+            dirty: s.dirty,
+        },
+    })
+}
+
+fn gmod4_from_json(g: &Gmod4StateSnapshot) -> (crate::cart::Gmod4CartState, crate::spi_flash::SpiFlashSnapState) {
+    let s = &g.flash;
+    (
+        crate::cart::Gmod4CartState {
+            context: g.context,
+            rom8000_bank_a: g.rom8000_bank_a,
+            roma000_bank_a: g.roma000_bank_a,
+            rom8000_bank_b: g.rom8000_bank_b,
+            roma000_bank_b: g.roma000_bank_b,
+            spi_cs: g.spi_cs,
+            spi_data_in: g.spi_data_in,
+            spi_clock: g.spi_clock,
+        },
+        crate::spi_flash::SpiFlashSnapState {
+            cs: s.cs,
+            clock: s.clock,
+            data_in: s.data_in,
+            data_out: s.data_out,
+            input_shiftreg: s.input_shiftreg,
+            input_count: s.input_count,
+            output_shiftreg: s.output_shiftreg,
+            output_count: s.output_count,
+            command: s.command,
+            addr: s.addr,
+            write_enable_status: s.write_enable,
+            ready_busy_status: s.ready_busy,
+            dirty: s.dirty,
+        },
+    )
 }
 
 /// A freezer cartridge's continuation (`cart::FreezerCartState`). The RAM is a `$ta`
@@ -1519,6 +1617,7 @@ pub fn capture_cart_state(cart: &dyn CartMapper) -> CartStateSnapshot {
         flash_hi_state: hi,
         eeprom_state: eeprom,
         ef3_state: ef3,
+        gmod4_state: st.flash.as_ref().and_then(gmod4_to_json),
         freezer_state: st.freezer.as_ref().map(freezer_to_json),
     }
 }
@@ -1534,13 +1633,16 @@ pub fn restore_cart_state(cart: &mut Box<dyn CartMapper>, s: &CartStateSnapshot)
         || s.eeprom_state.is_some()
         || s.easyflash_ram.is_some()
         || s.easyflash_jumper.is_some()
-        || s.ef3_state.is_some();
+        || s.ef3_state.is_some()
+        || s.gmod4_state.is_some();
+    let (gmod4, spi) = s.gmod4_state.as_ref().map(gmod4_from_json).unzip();
     let flash = if has_flash {
         Some(FlashCartState {
             flash_lo: s.flash_lo_state.as_ref().map(flash_state_from_json),
             flash_hi: s.flash_hi_state.as_ref().map(flash_state_from_json),
             eeprom: s.eeprom_state.as_ref().map(eeprom_state_from_json),
-            spi: None,
+            spi,
+            gmod4,
             ef3: s.ef3_state.as_ref().map(ef3_from_json),
             easyflash_jumper: s.easyflash_jumper.unwrap_or(0) as u8,
             easyflash_ram: s
