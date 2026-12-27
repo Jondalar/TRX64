@@ -138,8 +138,10 @@ shadow where VICE writes RAM underneath. Upstream has an open TODO in the same r
 
 Original scope:
 
-CRT hardware type **87** — free in our table, right after MegaByter's 86. (The number has moved
-twice; an older summary says 83. The current patch defines 87.)
+CRT hardware type **91** (unofficial, first **87**). VICE 3.11 gives 87 to Magic Desk Plus, so
+GMod4 moved to the next number no one uses. The number in VICE patch #368 has been 83,
+84, 85, 87 and 88 and is not settled; 88 is the C64MegaCart here. An image with 87 and the GMod4
+header lines (EXROM 1 / GAME 0) still loads.
 
 8 MB as 512 × 8K banks. Registers, per the vendor header:
 

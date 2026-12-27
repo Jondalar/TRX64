@@ -9,9 +9,11 @@
 //! Reference: VICE patch #368 `c64/cart/gmod4.c` + the vendor register header
 //! `include/gmod4.inc`. AGR is intentionally absent — see Spec 803 §6.
 
-use trx64_core::cart::{parse_crt, BankInfo, CartMapper, MapperType};
+use trx64_core::cart::{parse_crt, resolve_cart_type, BankInfo, CartMapper, CartType, CrtError, MapperType};
 
-const HW_GMOD4: u16 = 87;
+const HW_GMOD4: u16 = 91;
+/// The number TRX64 used before; VICE 3.11 gives it to Magic Desk Plus.
+const HW_OLD_GMOD4: u16 = 87;
 
 /// A minimal valid CRT header + N CHIP packets.
 fn build_crt(hw: u16, exrom: u8, game: u8, name: &str, chips: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
@@ -73,10 +75,30 @@ const CTRL: u16 = 0xde04;
 const BANKING_ON: u8 = 0x40;
 
 #[test]
-fn crt_type_87_is_recognised() {
+fn crt_type_91_is_recognised() {
     let crt = build_crt(HW_GMOD4, 1, 0, "GMOD4", &[(0, 0x8000, vec![0xaa; 0x2000])]);
     let img = parse_crt(&crt, "g.crt", None).expect("parse");
     assert_eq!(img.mapper_type, MapperType::Gmod4);
+}
+
+#[test]
+fn cart_type_91_selects_gmod4_and_87_no_longer_does() {
+    assert_eq!(resolve_cart_type("91").unwrap(), CartType::Forced(MapperType::Gmod4));
+    assert!(matches!(resolve_cart_type("87"), Err(CrtError::UnknownCartType(_))));
+}
+
+/// A GMod4 image made while TRX64 used 87 has the GMod4 lines in its header.
+#[test]
+fn an_old_gmod4_image_with_type_87_still_loads() {
+    let crt = build_crt(HW_OLD_GMOD4, 1, 0, "GMOD4", &[(0, 0x8000, vec![0xaa; 0x4000])]);
+    assert_eq!(parse_crt(&crt, "old.crt", None).expect("parse").mapper_type, MapperType::Gmod4);
+}
+
+/// VICE 3.11 `cartconv -t mdp` writes 87 with EXROM 0 / GAME 1 and 8K chips.
+#[test]
+fn a_magic_desk_plus_image_is_not_taken_for_a_gmod4() {
+    let crt = build_crt(87, 0, 1, "MDP", &[(0, 0x8000, vec![0xaa; 0x2000])]);
+    assert!(matches!(parse_crt(&crt, "mdp.crt", None), Err(CrtError::UnknownHardware(87))));
 }
 
 #[test]
