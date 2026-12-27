@@ -1,6 +1,7 @@
 # 927 — Kawari VIC-II
 
-**Status:** PROPOSED (2026-12-27) — assessed; §5.1–5.6 and 5.8 decided, §5.7 open; not built.
+**Status:** READY (2026-12-27) — assessed and refined with the owner, every decision in §5 taken;
+not built.
 **Source:** owner, 2026-12-27: "Ich möchte, dass wir Kawari in vollem Umfang supporten … Neuer
 Bildpfad dazu, I/O register, Coprozessor".
 **Kawari is a TRX64 feature:** a setting of the machine in TRX64 itself, not a separate build or
@@ -97,7 +98,7 @@ the inventory's §11.1 (A–N) is built or decided against here.
   - checkpoints and the ring with VRAM.
   - The `.vsf` export drops Kawari, as VICE has no module for it.
 
-## 5. Decisions for the owner (open; refined one at a time)
+## 5. Decisions (owner, 2026-12-27)
 
 1. **Reference — DECIDED (owner, 2026-12-27):** the fork gives the structure and the names,
    because it patches the `viciisc` that TRX64 ported. Where the fork and the RTL differ, the
@@ -131,8 +132,17 @@ the inventory's §11.1 (A–N) is built or decided against here.
      `spi-flash.c`), with W25Q16 as a further type and the commands the RTL and the updater need.
    - Both images persist like a cartridge's flash and EEPROM.
    - An updater runs as on a board; what it writes changes nothing but the image.
-7. **Turbo registers.** Proposal: as in the FPGA core, the U64/C128 registers answer only while
-   Kawari is locked, and the unlock write always reaches Kawari.
+7. **Turbo registers — DECIDED (owner, 2026-12-27): one dispatcher.**
+   - **Where:** one place in TRX64 decodes `$D02F-$D03F` (every mirror in `$D000-$D3FF`) and
+     `$D07A/$D07B` and decides who answers each access.
+   - **Kawari unlocked:** Kawari owns them all.
+   - **Kawari locked:** the active speed profile's registers answer (U64: `$D030`, `$D031`, the
+     `$D03C` SCPU detect, `$D07A/B`; C128: `$D02F/$D030`), each only when its own switch is on.
+   - **`$D03F` writes:** they always reach Kawari's sequence detector, so the unlock ("VIC2", a
+     sequence, not one value) gets through in every profile.
+   - **Same rule as `trx64uk`:** PORT.md patch 29 there, `c64_turbo.v` `kw_ext`.
+   - **Tests:** Kawari's `ball.prg` (`inc $D03C`) and the U64/C128 turbo gates.
+
 8. **Version pin — DECIDED (owner, 2026-12-27, with §5.2):** upstream `914f725` and the fork
    `3a77c9f`. A later upstream change is a new decision, not a silent drift.
 
