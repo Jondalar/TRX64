@@ -1,6 +1,6 @@
 # 927 — Kawari VIC-II
 
-**Status:** PROPOSED (2026-12-27) — assessed; §5.1, 5.2 and 5.8 decided, §5.3–5.7 and the variant name open; not built.
+**Status:** PROPOSED (2026-12-27) — assessed; §5.1, 5.2 and 5.8 decided, §5.3–5.7 open; not built.
 **Source:** owner, 2026-12-27: "Ich möchte, dass wir Kawari in vollem Umfang supporten … Neuer
 Bildpfad dazu, I/O register, Coprozessor".
 **Inventory:** [`inventory-927-kawari.md`](inventory-927-kawari.md) — every feature, register,
@@ -102,7 +102,8 @@ the inventory's §11.1 (A–N) is built or decided against here.
    build: 64K, hires, math, blitter, co-processor, enhanced sprites, configurable RGB and luma,
    EEPROM (with HIRES_RESET). This is the configuration of `trx64uk`, so the two compare one to
    one. It reports CAP $DF/$03 and version 1.20, as the board does, not the fork's values. The
-   variant name is still open: upstream forbids "main" for forks.
+   variant name ($90-$9F) is "TRX64" (owner, 2026-12-27): upstream forbids "main" for forks,
+   programs test the CAP bits, and an updater does not take TRX64 for a board.
 3. **Canvas width with Kawari on.** 768 (2× today's 384, the same border), or the fork's 704
    (narrower border).
 4. **Palette pipeline.** Per raster line or per pixel. RGB only, or also a composite model from
