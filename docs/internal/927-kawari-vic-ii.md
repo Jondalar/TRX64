@@ -2,8 +2,10 @@
 
 **Status:** IN PROGRESS (2026-12-27) — every decision in §5 taken. Built: B1, the core (switch,
 state, dispatcher, register file, math, ports, overlay, IRQ bit 4, engines and DMA, reset,
-checkpoint/ring/delta ring) in `crates/trx64-core/src/kawari/`. Open: B2 picture, B3
-co-processor/EEPROM/SPI, C doors (monitor lens, `io`, daemon, FFI, CLI).
+checkpoint/ring/delta ring) in `crates/trx64-core/src/kawari/`; A1, the co-processor's 6502
+(`kawari_cpu.rs`, standalone); A2, the SPI devices behind `$D034` (W25Q16JV in `spi_flash.rs`,
+M95160 in `m95160.rs`, standalone). Open: B2 picture, B3 co-processor/EEPROM/SPI wiring, C doors
+(monitor lens, `io`, daemon, FFI, CLI).
 **Source:** owner, 2026-12-27: "Ich möchte, dass wir Kawari in vollem Umfang supporten … Neuer
 Bildpfad dazu, I/O register, Coprozessor".
 **Kawari is a TRX64 feature:** a setting of the machine in TRX64 itself, not a separate build or
