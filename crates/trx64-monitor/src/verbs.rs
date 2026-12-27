@@ -282,6 +282,35 @@ pub fn text_screen(m: &Machine) -> TextScreen {
     TextScreen { base, vic_bank, d018, rows }
 }
 
+/// Spec 927 — Kawari's 80 × 25 text screen (hires mode 0): the matrix in VRAM at
+/// `matrix_base << 11`, 80 cells a row (`KawariVideo::fetch_addrs`: the char pointer is
+/// `{matrix_base, vc}`, `vc` counting 80 a row). `None` without a Kawari.
+pub fn kawari_text_screen(m: &Machine) -> Option<KawariTextScreen> {
+    let k = m.kawari.as_deref()?;
+    let base = (k.hires_matrix_base as u16) << 11;
+    let at = |vc: u16| k.vram[(base | (vc & 0x7ff)) as usize];
+    let rows = (0u16..25).map(|row| (0u16..80).map(|col| sc_to_ascii(at(row * 80 + col))).collect()).collect();
+    Some(KawariTextScreen {
+        matrix: base,
+        colour: (k.hires_color_base as u16) << 11,
+        charset: (k.hires_char_pixel_base as u16) << 12,
+        drawn: k.activated && k.hires_enabled && k.hires_mode == 0,
+        rows,
+    })
+}
+
+/// [`kawari_text_screen`]'s answer.
+pub struct KawariTextScreen {
+    /// The VRAM addresses of the matrix, the attributes and the charset (both halves).
+    pub matrix: u16,
+    pub colour: u16,
+    pub charset: u16,
+    /// Kawari draws this screen now (unlocked, hires on, mode 0).
+    pub drawn: bool,
+    /// 25 rows of 80 characters.
+    pub rows: Vec<String>,
+}
+
 /// A monitor read through the bank lens, honouring the `sidefx` toggle.
 ///
 /// Default (`sidefx off`) is the peek lane — looking must not change the machine. With
@@ -522,13 +551,13 @@ pub fn monitor_help_text() -> String {
         "    d [lens] [a] [end] disassemble: a..end range (VICE), or ~16 from a/PC",
         "    sd [n]           step+disasm: the REAL executed path, loops folded (dynamic)",
         "    df [-i] [a] [n]  follow-disasm: walk control flow (static); -i asks at branches (df t|f|b)",
-        "    screen           decode the 40x25 text screen (real screen pointer)",
+        "    screen [vram]    decode the 40x25 text screen (real screen pointer); Kawari's 80x25 from VRAM",
         "    io [1|addr]      I/O area per device: register hex (peek) + state details (VICE io); with Kawari on also its $d02f-$d03f, the lock and the 256-byte overlay, side-effect free",
         "    iec              the serial bus: ATN/CLK/DATA, their level, and WHICH side is pulling each one low, plus both ends as their CPUs see them ($DD00 and the 1541's $1800). A released line is high and any device may pull it low, so \"who is low\" is per-device, not a bus-wide state. Answers the only question an IEC stall ever asks.",
         "    folder [unit]    a folder device on the bus: its protocol state, open channels and last status",
         "    folder attach <unit> <path> [ultimate|vice|sd2iec] [ro] [boot=<file>] [open_us=<N>] [sector_us=<N>] · folder detach <unit>  put a folder (or, with sd2iec, a card of .d64/.d81 images) on the bus at unit 8-11, or take it off. A powered drive at that unit refuses: `drivepower <unit> off` first",
         "    pot [<1|2> <x> <y> | <1|2> off]  the POT lines ($D419/$D41A): the selection CIA1 drives, each port's value or open, what a read answers now, cycles to the next sample, reads. With a port: set its x/y bytes (final, $FF = open) or clear it",
-        "    bitmap <a> [w h] [hires|charset|sprite]  render a RAM range to a PNG (scrub gfx)",
+        "    bitmap [vram] <a> [w h] [hires|charset|sprite|640x200|640x200x4|320x200x16|160x200x16]  render a memory range to a PNG (scrub gfx); vram and the Kawari hires layouts",
         "    bank [lens]      show/set the sticky default lens for m/d/wr",
         "    wr [lens] <a> <b..>  write exactly these bytes from a",
         "    f [lens] <a> <b> <d..>  fill range a..b with repeating data (lens default cpu, e.g. `f vram 0000 03ff 20`)",
@@ -1728,13 +1757,39 @@ fn exec_owned(
         // (screen-code → ASCII) into a `|<40 chars>|` grid. 1:1 with monitor-shell.ts
         // :731-742 (base computation, scToAscii, header, grid). $DD00/$D018 are read
         // via the io lens; the matrix is read from RAM (the VIC reads RAM directly).
+        //
+        // Spec 927 — `screen vram` decodes Kawari's 80×25 text screen from VRAM; while
+        // Kawari draws it (unlocked, hires mode 0) a plain `screen` does too. In a hires
+        // bitmap mode the stock screen is decoded with a line saying what draws over it.
         "screen" => {
-            let t = text_screen(host.machine());
+            let want_vram = toks.get(1).is_some_and(|t| t.eq_ignore_ascii_case("vram"));
+            if want_vram {
+                need_vram(host.machine(), "screen", "vram")?;
+            }
+            let m = host.machine();
+            if let Some(t) = kawari_text_screen(m).filter(|t| want_vram || t.drawn) {
+                let mut lines: Vec<String> = vec![format!(
+                    "screen @ vram ${:04x}  (Kawari 80x25, attributes vram ${:04x}, charset vram ${:04x}{})",
+                    t.matrix,
+                    t.colour,
+                    t.charset,
+                    if t.drawn { "" } else { ", not drawn now" }
+                )];
+                lines.extend(t.rows.iter().map(|r| format!("|{r}|")));
+                return Ok(lines.join("\n"));
+            }
+            let t = text_screen(m);
             let mut lines: Vec<String> = vec![format!(
                 "screen @ ${:04x}  (VIC bank ${:04x}, $D018=${:02x})",
                 t.base, t.vic_bank, t.d018
             )];
             lines.extend(t.rows.iter().map(|r| format!("|{r}|")));
+            if let Some(k) = m.kawari.as_deref().filter(|k| k.activated && k.hires_enabled) {
+                lines.push(format!(
+                    "(Kawari draws {} over this screen — `bitmap vram` renders it)",
+                    trx64_core::kawari::inspect::hires_mode_name(k.hires_mode)
+                ));
+            }
             Ok(lines.join("\n"))
         }
 

@@ -3610,22 +3610,34 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
             }
             Ok(lines.join("\n"))
         }
-        // ---- bitmap <addr> [w] [h] [hires|charset|sprite] — render a RAM range
-        // as an image (§3.3b, folds the Scrub tab). 1:1 with monitor-shell.ts:745-
-        // 767: the text console can't inline it, so it writes a PNG artifact +
-        // returns the path. w/h are DECIMAL counts (cells/rows/sprites per mode);
-        // addr is hex. (multicolor = v1.1.) The help advertised it but run_monitor
-        // had NO arm → `unknown command: bitmap` (the help LIED). charset/sprite
-        // are MODES of this verb (matching TS), not standalone verbs.
+        // ---- bitmap [vram] <addr> [w] [h] [<layout>] — render a memory range as
+        // an image (§3.3b, folds the Scrub tab): the text console can't inline it, so
+        // it writes a PNG artifact + returns the path. w/h are DECIMAL counts (cells/
+        // rows/sprites, or bytes per line/lines for the line layouts); addr is hex.
+        // charset/sprite are layouts of this verb, not standalone verbs.
+        //
+        // Spec 927 — `vram` reads Kawari's video RAM instead of the CPU's view, and the
+        // four hires bitmap layouts are Kawari's: `640x200` (1 bit), `640x200x4`
+        // (2 bits, the colour bank of `$D038`), `320x200x16` and `160x200x16` (4 bits,
+        // high nibble first), the colour ones through Kawari's palette as it stands.
         "bitmap" | "bm" => {
-            let addr = match parse_addr(toks.get(1)) {
-                Some(a) => a,
-                None => return Err("bitmap: usage: bitmap <addr> [w] [h] [hires|charset|sprite]".into()),
+            const USAGE: &str = "bitmap: usage: bitmap [vram] <addr> [w] [h] [hires|charset|sprite|640x200|640x200x4|320x200x16|160x200x16]";
+            let (lens, at) = match toks.get(1).map(|t| t.to_ascii_lowercase()) {
+                Some(l) if l == "vram" => ("vram", 2),
+                _ => ("cpu", 1),
             };
-            let rest = &toks[2..];
+            trx64_monitor::verbs::need_vram(&st.session.machine, "bitmap", lens)?;
+            let addr = match parse_addr(toks.get(at)) {
+                Some(a) => a,
+                None => return Err(USAGE.into()),
+            };
+            let rest = &toks[at + 1..];
             let mode_tok = rest.iter().find(|t| {
                 let l = t.to_ascii_lowercase();
-                matches!(l.as_str(), "hires" | "charset" | "sprite" | "mc" | "multicolor")
+                matches!(
+                    l.as_str(),
+                    "hires" | "charset" | "sprite" | "mc" | "multicolor" | "640x200" | "640x200x4" | "320x200x16" | "160x200x16"
+                )
             });
             if let Some(mt) = mode_tok {
                 let l = mt.to_ascii_lowercase();
@@ -3642,20 +3654,31 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
             let (def_w, def_h): (u32, u32) = match mode.as_str() {
                 "charset" => (16, 16),
                 "sprite" => (8, 4),
+                "640x200" | "160x200x16" => (80, 200),
+                "640x200x4" | "320x200x16" => (160, 200),
                 _ => (40, 25),
             };
             let w = nums.first().copied().unwrap_or(def_w).clamp(1, 256);
             let h = nums.get(1).copied().unwrap_or(def_h).clamp(1, 256);
-            let read = |a: u16| st.session.machine.peek_lens(a, "cpu");
-            let (width, height, rgba, bytes) = monitor_bitmap_decode(&read, addr, w, h, &mode);
+            let m = &st.session.machine;
+            let read = |a: u16| if lens == "vram" { m.kawari_read_vram(a).unwrap_or(0) } else { m.peek_lens(a, "cpu") };
+            // The colour layouts' palette: Kawari's (`$D038`'s colour bank for 640x200x4),
+            // the stock one without Kawari.
+            let kregs = m.kawari.as_deref().map(|k| trx64_core::kawari::inspect::KawariRegs::from_kawari(k, 0));
+            let pal = |i: u8| match &kregs {
+                Some(r) => r.palette_rgb(i),
+                None => trx64_core::render::COLODORE[(i & 15) as usize],
+            };
+            let bank = kregs.map_or(0, |r| r.color_base & 3);
+            let (width, height, rgba, bytes) = monitor_bitmap_decode(&read, addr, w, h, &mode, &pal, bank);
             let png = rgba_to_png(width, height, &rgba);
-            let file = resolve_fs_path(&format!("bitmap_{addr:04x}_{mode}_{w}x{h}.png"));
+            let tag = if lens == "vram" { "vram_" } else { "" };
+            let file = resolve_fs_path(&format!("bitmap_{tag}{addr:04x}_{mode}_{w}x{h}.png"));
             if let Err(e) = write_output(&file, &png) {
                 return Err(format!("bitmap: {e}"));
             }
-            Ok(format!(
-                "bitmap {mode} ${addr:04x} → {width}×{height}px ({bytes} bytes read) → {file}"
-            ))
+            let at_s = if lens == "vram" { format!("vram ${addr:04x}") } else { format!("${addr:04x}") };
+            Ok(format!("bitmap {mode} {at_s} → {width}×{height}px ({bytes} bytes read) → {file}"))
         }
 
         // ---- Go / resume (§3.1). g [addr] / x ; enters the run-loop. ---------
@@ -19558,17 +19581,22 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-/// Decode a RAM range to an RGBA buffer for the monitor `bitmap` verb. 1:1 with
-/// monitor-bitmap.ts `decode()` + `renderBitmapPng()` (Spec 754 §3.3b): the same
-/// monochrome FG/BG, the same per-mode dims, and the same byte-count, so the
-/// returned `(width, height, bytes)` match the TS render exactly. `read` peeks
-/// RAM through the live CPU lens (= TS `readByte(a, "cpu")`).
+/// Decode a memory range to an RGBA buffer for the monitor `bitmap` verb (Spec 754
+/// §3.3b): `hires`/`charset`/`sprite` in monochrome FG/BG. `read` peeks the lens the
+/// verb names (the CPU's view, or Kawari's VRAM).
+///
+/// Spec 927 — Kawari's hires bitmap layouts, one image pixel per picture pixel, each
+/// line `w` bytes, `h` lines: `640x200` 1 bit (monochrome, as `hires`), `640x200x4`
+/// 2 bits (index `bank << 2 | bits`), `320x200x16` and `160x200x16` 4 bits (high nibble
+/// first). `pal` turns an index into RGB.
 fn monitor_bitmap_decode(
     read: &dyn Fn(u16) -> u8,
     addr: u16,
     w: u32,
     h: u32,
     mode: &str,
+    pal: &dyn Fn(u8) -> [u8; 3],
+    bank: u8,
 ) -> (u32, u32, Vec<u8>, u32) {
     // Monochrome palette (= monitor-bitmap.ts FG/BG): bit set = foreground.
     const FG: [u8; 3] = [0xcc, 0xcc, 0xff];
@@ -19576,17 +19604,45 @@ fn monitor_bitmap_decode(
     let (width, height): (u32, u32) = match mode {
         "charset" => (w * 8, h * 8),
         "sprite" => (w * 24, h * 21),
-        _ => (w * 8, h), // hires
+        "640x200x4" => (w * 4, h),
+        "320x200x16" | "160x200x16" => (w * 2, h),
+        _ => (w * 8, h), // hires, 640x200
     };
     let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
-    let mut set = |x: u32, y: u32, on: bool| {
+    let mut put = |x: u32, y: u32, c: [u8; 3]| {
         let i = ((y * width + x) as usize) * 4;
-        let c = if on { FG } else { BG };
         rgba[i] = c[0];
         rgba[i + 1] = c[1];
         rgba[i + 2] = c[2];
         rgba[i + 3] = 0xff;
     };
+    let line_byte = |y: u32, bx: u32| read(((addr as u32 + y * w + bx) & 0xffff) as u16);
+    match mode {
+        "640x200x4" => {
+            for y in 0..h {
+                for bx in 0..w {
+                    let byte = line_byte(y, bx);
+                    for p in 0..4u32 {
+                        let bits = (byte >> (6 - 2 * p)) & 3;
+                        put(bx * 4 + p, y, pal(((bank & 3) << 2) | bits));
+                    }
+                }
+            }
+            return (width, height, rgba, w * h);
+        }
+        "320x200x16" | "160x200x16" => {
+            for y in 0..h {
+                for bx in 0..w {
+                    let byte = line_byte(y, bx);
+                    put(bx * 2, y, pal(byte >> 4));
+                    put(bx * 2 + 1, y, pal(byte & 0x0f));
+                }
+            }
+            return (width, height, rgba, w * h);
+        }
+        _ => {}
+    }
+    let mut set = |x: u32, y: u32, on: bool| put(x, y, if on { FG } else { BG });
     match mode {
         "charset" => {
             // w×h grid of 8×8 char cells; 8 bytes per cell.
@@ -19619,10 +19675,10 @@ fn monitor_bitmap_decode(
             }
         }
         _ => {
-            // hires: w bytes/row → w*8 px wide, h rows tall; linear.
+            // hires / 640x200: w bytes/row → w*8 px wide, h rows tall; linear.
             for y in 0..h {
                 for bx in 0..w {
-                    let byte = read(((addr as u32 + y * w + bx) & 0xffff) as u16);
+                    let byte = line_byte(y, bx);
                     for b in 0..8u32 {
                         set(bx * 8 + b, y, (byte >> (7 - b)) & 1 != 0);
                     }
@@ -30071,7 +30127,7 @@ mod kawari_c3_tests {
 /// Spec 927 §5.10 — the VIC tools see Kawari, through the daemon's RPCs and the monitor.
 #[cfg(test)]
 mod kawari_vic_tools_tests {
-    use super::kawari_c1_tests::{call, on, state};
+    use super::kawari_c1_tests::{call, on, state, tmp};
     use super::*;
 
     const FRAME: u64 = 312 * 63;
@@ -30193,5 +30249,66 @@ mod kawari_vic_tools_tests {
             "cell": { "w": 8, "h": 8, "cols": 40, "rows": 25 },
         }));
         assert!(o["frame"].get("kawari").is_none());
+    }
+
+    fn decode_png(path: &std::path::Path) -> (u32, u32, Vec<u8>) {
+        let bytes = std::fs::read(path).unwrap();
+        let mut r = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().unwrap();
+        let (w, h) = (r.info().width, r.info().height);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        r.next_frame(&mut buf).unwrap();
+        (w, h, buf)
+    }
+
+    fn px(buf: &[u8], i: usize) -> [u8; 3] {
+        [buf[i * 4], buf[i * 4 + 1], buf[i * 4 + 2]]
+    }
+
+    #[test]
+    fn bitmap_renders_kawari_vram_in_its_hires_layouts() {
+        let st = state();
+        let dir = tmp("vic_bitmap");
+        st.lock().unwrap().fs_cwd = Some(dir.to_string_lossy().to_string());
+        let out = mon(&st, "bitmap vram 0 320x200x16");
+        assert!(out.contains("no Kawari"), "{out}");
+        on(&st);
+        {
+            let mut g = st.lock().unwrap();
+            let m = &mut g.session.machine;
+            m.kawari_write_vram(0x4000, &[0x27, 0x0f]).unwrap();
+            m.kawari_write_vram(0x5000, &[0x1b]).unwrap();
+            m.kawari_write_vram(0x6000, &[0xa0]).unwrap();
+            for &b in b"VIC2" {
+                m.write_full(0xd03f, b);
+            }
+            m.write_full(0xd038, 0x20); // colour base 2: the 2-bit mode's bank 2
+        }
+        // 4 bits, high nibble first, through Kawari's palette.
+        let out = mon(&st, "bitmap vram 4000 2 1 320x200x16");
+        assert!(out.starts_with("bitmap 320x200x16 vram $4000 → 4×1px (2 bytes read)"), "{out}");
+        let (w, h, buf) = decode_png(&dir.join("bitmap_vram_4000_320x200x16_2x1.png"));
+        assert_eq!((w, h), (4, 1));
+        for (i, c) in [2u8, 7, 0, 15].into_iter().enumerate() {
+            assert_eq!(px(&buf, i), palette(&st, c), "pixel {i}");
+        }
+        // 2 bits: index = bank << 2 | bits.
+        mon(&st, "bitmap vram 5000 1 1 640x200x4");
+        let (w, _, buf) = decode_png(&dir.join("bitmap_vram_5000_640x200x4_1x1.png"));
+        assert_eq!(w, 4);
+        for (i, c) in [8u8, 9, 10, 11].into_iter().enumerate() {
+            assert_eq!(px(&buf, i), palette(&st, c), "pixel {i}");
+        }
+        // 1 bit: monochrome, as `hires`; the default size is a whole picture.
+        let out = mon(&st, "bitmap vram 6000 640x200");
+        assert!(out.starts_with("bitmap 640x200 vram $6000 → 640×200px (16000 bytes read)"), "{out}");
+        let (_, _, buf) = decode_png(&dir.join("bitmap_vram_6000_640x200_80x200.png"));
+        assert_eq!(px(&buf, 0), [0xcc, 0xcc, 0xff]);
+        assert_eq!(px(&buf, 1), [0x20, 0x20, 0x40]);
+        assert_eq!(px(&buf, 2), [0xcc, 0xcc, 0xff]);
+        // The CPU's view, unchanged.
+        let out = mon(&st, "bitmap 0400 1 1");
+        assert!(out.starts_with("bitmap hires $0400 → 8×1px (1 bytes read)"), "{out}");
+        assert!(dir.join("bitmap_0400_hires_1x1.png").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

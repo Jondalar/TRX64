@@ -112,12 +112,12 @@ you care about across interrupts.
 | `d [lens] [a] [end]` | disassemble a range, or ~16 lines from a/PC |
 | `sd [n]` | step + disasm the **real executed path**, loops folded (dynamic) |
 | `df [-i] [a] [n]` | follow-disasm: walk control flow statically (`-i` asks at branches) |
-| `screen` | decode the 40×25 text screen (real screen pointer) |
+| `screen [vram]` | decode the 40×25 text screen (real screen pointer). While Kawari draws its 80×25 text mode, that screen, from VRAM; `screen vram` decodes it in any mode. In a Kawari bitmap mode a last line names the mode that draws over the stock screen |
 | `io [1\|addr]` | I/O per device: register hex (peek) + decoded state. With a Kawari: its lock, its `$D02F-$D03F` and the 256-byte overlay, side-effect free |
 | `iec` | the serial bus: each line's level and which device pulls it — the C64, every drive on the bus by its unit, each folder or host device — plus each end's port as its CPU reads it (`$DD00`; `$1800` on a 1541, `$4001` on a 1581) |
 | `folder [unit]` | a folder device on the bus: its protocol state, open channels and last status. It has no CPU, so it is not a `device` to select |
 | `pot [<1\|2> <x> <y> \| <1\|2> off]` | the POT lines (`$D419`/`$D41A`): which port CIA 1 selects, each port's value or open, what a read answers now, cycles to the next sample. With a port: set its x/y bytes (final, `$FF` = open), or clear it |
-| `bitmap <a> [w h] [mode]` | render a RAM range to a PNG (`hires`/`charset`/`sprite`) |
+| `bitmap [vram] <a> [w h] [mode]` | render a memory range to a PNG (`hires`/`charset`/`sprite`). `vram` reads Kawari's video RAM; Kawari's bitmap layouts `640x200` (1 bit), `640x200x4` (2 bits, the colour bank of `$D038`), `320x200x16` and `160x200x16` (4 bits) render one image pixel per picture pixel through Kawari's palette, `w` bytes a line, `h` lines (default a full picture) |
 | `bank [lens]` | show / set the sticky default lens for `m`/`d`/`wr` |
 | `wr [lens] <a> <b..>` | write exactly these bytes from a |
 | `f [lens] <a> <b> <d..>` | fill a..b with repeating data (default lens `cpu`) |
