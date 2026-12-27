@@ -1,6 +1,6 @@
 # 927 — Kawari VIC-II
 
-**Status:** PROPOSED (2026-12-27) — assessed; §5.1–5.5 and 5.8 decided, §5.6–5.7 open; not built.
+**Status:** PROPOSED (2026-12-27) — assessed; §5.1–5.6 and 5.8 decided, §5.7 open; not built.
 **Source:** owner, 2026-12-27: "Ich möchte, dass wir Kawari in vollem Umfang supporten … Neuer
 Bildpfad dazu, I/O register, Coprozessor".
 **Kawari is a TRX64 feature:** a setting of the machine in TRX64 itself, not a separate build or
@@ -120,7 +120,17 @@ the inventory's §11.1 (A–N) is built or decided against here.
    cycles, RDY stalls (on engines and on the 6510's VRAM port accesses), the reset sequence with
    its three stack writes, the opcode aliases, and no reset by a C64 reset. The VICE fork supplies
    only the registers ($20-$2B) and the wiring. Arlet's notice is permissive.
-6. **Bulk flash** (`$D034` SPI flash, the bitstream updater): in or out. The settings EEPROM is in.
+6. **Flash — DECIDED (owner, 2026-12-27): in.** `$D034` in full:
+   - the "SPI" unlock and the bit-bang path to both chips: the settings EEPROM (M95160) and the
+     2 MiB SPI flash (W25Q16);
+   - the bulk transfer between flash and VRAM, in the RTL's 16 KiB blocks, not the VICE fork's 4 KiB;
+   - the busy, verify and lock bits.
+
+   How:
+   - The flash reuses TRX64's SPI flash device (`spi_flash.rs`, the GMod4's, ported from VICE's
+     `spi-flash.c`), with W25Q16 as a further type and the commands the RTL and the updater need.
+   - Both images persist like a cartridge's flash and EEPROM.
+   - An updater runs as on a board; what it writes changes nothing but the image.
 7. **Turbo registers.** Proposal: as in the FPGA core, the U64/C128 registers answer only while
    Kawari is locked, and the unlock write always reaches Kawari.
 8. **Version pin — DECIDED (owner, 2026-12-27, with §5.2):** upstream `914f725` and the fork
@@ -139,7 +149,7 @@ the inventory's §11.1 (A–N) is built or decided against here.
 6. Runtime palette and lumas.
 7. Enhanced multicolour and enhanced sprites.
 8. Co-processor.
-9. EEPROM, persist, `$D034` (and flash, if §5.6 says so).
+9. EEPROM, persist, `$D034` with the SPI flash.
 10. The oracle runs, last: they are the heavy CPU work the owner wants at the end.
 
 ## 7. Tests and oracles
