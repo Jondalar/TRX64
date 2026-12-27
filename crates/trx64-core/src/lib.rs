@@ -307,6 +307,11 @@ pub enum RunStop {
     /// Spec 850 D4 — a device on the expansion port asked, during the last instruction,
     /// for the run to end; honored at the NEXT boundary, like `Observer`.
     Device,
+    /// Spec 927 §5.10 — Kawari's co-processor stopped at one of its instruction
+    /// boundaries (a step, a breakpoint, a watch of its bus) or a VRAM watch met an access,
+    /// during the last C64 instruction; honored at the NEXT C64 boundary, like `Observer`.
+    /// `Kawari::coproc_debug` says what happened.
+    Coproc,
 }
 
 /// No-op observer. Hooks compile away to nothing when tracing is off.
@@ -2406,6 +2411,13 @@ impl Machine {
         let end = start.wrapping_add(cycles);
         let chips = hold == crate::expansion::Hold::Cpu;
         while self.c64_core.clk < end {
+            // Spec 927 §5.10 — no C64 instruction runs here, so each cycle is one.
+            if let Some(k) = self.kawari.as_deref_mut() {
+                if k.debug_attention() {
+                    break;
+                }
+                k.coproc_release();
+            }
             self.c64_core.clk = self.c64_core.clk.wrapping_add(1);
             let clk = self.c64_core.clk;
             let vbank = self.vic_bank_base();
@@ -2562,7 +2574,7 @@ impl Machine {
             // at the same address — e.g. RMW dummy-then-real). Spec 927: Kawari's VRAM
             // bytes and its DMA's RAM bytes are in the same order, by space.
             for &(space, w) in scratch.iter().rev() {
-                match space {
+                match crate::delta_ring::space_of(space) {
                     crate::delta_ring::SPACE_VRAM => {
                         if let Some(k) = self.kawari.as_deref_mut() {
                             k.vram[w.addr as usize] = w.old_value;
@@ -4218,6 +4230,10 @@ impl Machine {
         let start = self.c64_core.clk;
         let mut executed: u64 = 0;
         let mut stop = RunStop::Completed;
+        // Spec 927 — Kawari's cycle stamp follows the core's clock.
+        if let Some(k) = self.kawari.as_deref_mut() {
+            k.clk = self.c64_core.clk;
+        }
         // Spec 850 — devices and host lines only change between runs, so this holds for
         // the whole loop; on a stock machine every port step below is skipped.
         let port_active = self.port_active();
@@ -4243,6 +4259,12 @@ impl Machine {
                         self.run_held(hold, budget - elapsed);
                     }
                     stop = RunStop::CycleBudget;
+                    if let Some(k) = self.kawari.as_deref_mut() {
+                        if k.debug_attention() {
+                            k.clear_debug_attention();
+                            stop = RunStop::Coproc;
+                        }
+                    }
                     break;
                 }
             }
@@ -4391,6 +4413,7 @@ impl Machine {
                             || bus.fb.io_touched
                             || bus.halt_requested
                             || bus.fb.device_stop
+                            || bus.fb.kawari.as_deref().is_some_and(|k| k.debug_attention())
                         {
                             break;
                         }
@@ -4421,6 +4444,15 @@ impl Machine {
                 }
                 if port_active && bus.fb.device_stop {
                     stop = RunStop::Device;
+                }
+                // Spec 927 §5.10 — the co-processor stopped, or a VRAM watch met an access.
+                if let Some(k) = bus.fb.kawari.as_deref_mut() {
+                    if k.debug_attention() {
+                        k.clear_debug_attention();
+                        if stop == RunStop::Completed {
+                            stop = RunStop::Coproc;
+                        }
+                    }
                 }
                 cart_touched = bus.fb.io_touched;
                 // Persist bus-mutated banking/port state back to the Machine.
@@ -4492,7 +4524,7 @@ impl Machine {
             // boundary AFTER the post-instruction drive/SID sync (= TS
             // integrated-session.ts:989-992: haltRequested honored after
             // stepC64Instruction, with the machine left in the post-access state).
-            if stop == RunStop::Observer || stop == RunStop::Device {
+            if stop == RunStop::Observer || stop == RunStop::Device || stop == RunStop::Coproc {
                 break;
             }
         }

@@ -1238,6 +1238,7 @@ mod tests {
                 }
                 RunStop::Observer => return (true, m.c64_core.reg_pc, "observer"),
                 RunStop::Device => return (true, m.c64_core.reg_pc, "device"),
+                RunStop::Coproc => return (true, m.c64_core.reg_pc, "coproc"),
                 RunStop::CycleBudget | RunStop::Completed => {}
             }
         }

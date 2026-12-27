@@ -562,6 +562,8 @@ impl Kawari {
 
     /// `handle_flash`, flash clock LOW: C falls next; every state change happens here.
     fn flash_low(&mut self, port: u8) {
+        // A port byte taken (page program, verify): for the VRAM watch once `f` is done.
+        let mut took = false;
         let f = &mut self.spi;
         let b = f.flash_bit_ctr;
         match f.flash_state {
@@ -582,6 +584,7 @@ impl Kawari {
                             f.flash_byte_ctr = f.flash_byte_ctr.wrapping_add(1);
                             if f.flash_byte_ctr > 0 {
                                 f.flash_byte = port;
+                                took = true;
                                 f.flash_bit_ctr = 33;
                                 f.delayed_flash_c = false;
                             }
@@ -619,6 +622,7 @@ impl Kawari {
                                     f.flash_verify_error = true;
                                 }
                                 f.mem_byte = port;
+                                took = true;
                                 f.flash_bit_ctr = 33;
                                 f.delayed_flash_c = false;
                             }
@@ -644,7 +648,7 @@ impl Kawari {
                         // video_ram_wr_a <= 1 at video_ram_addr_a (set at bit 33).
                         let (a, v) = (f.l_addr, f.flash_byte);
                         f.flash_we = true;
-                        self.vram_store(a, v);
+                        self.vram_store(a, v, super::debug::VramSource::Flash as u8);
                     } else if b == 42 {
                         f.flash_byte_ctr = f.flash_byte_ctr.wrapping_add(1);
                         f.flash_vmem_addr = f.flash_vmem_addr.wrapping_add(1);
@@ -668,10 +672,15 @@ impl Kawari {
             }
             _ => {}
         }
+        if took && self.cp_dbg.is_some() {
+            let a = self.spi.l_addr;
+            self.vram_watch(false, a, port, super::debug::VramSource::Flash as u8);
+        }
     }
 
     /// `handle_flash`, flash clock HIGH: S, D and C for the coming rising edge.
     fn flash_high(&mut self, port: u8) {
+        let mut took = false;
         let f = &mut self.spi;
         let b = f.flash_bit_ctr;
         // The shared pieces of every command: select + opcode, shift the opcode, shift
@@ -714,6 +723,7 @@ impl Kawari {
                             f.l_addr = f.flash_vmem_addr;
                         } else if b == 32 {
                             f.flash_byte = port;
+                            took = true;
                         }
                     }
                     33..=40 => {
@@ -755,6 +765,7 @@ impl Kawari {
                             f.l_addr = f.flash_vmem_addr;
                         } else if b == 32 {
                             f.mem_byte = port;
+                            took = true;
                         }
                     }
                     33..=40 => {
@@ -792,6 +803,10 @@ impl Kawari {
                 _ => {}
             },
             _ => {}
+        }
+        if took && self.cp_dbg.is_some() {
+            let a = self.spi.l_addr;
+            self.vram_watch(false, a, port, super::debug::VramSource::Flash as u8);
         }
     }
 

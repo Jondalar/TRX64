@@ -189,6 +189,304 @@ fn alu(op: u8, right: bool, ai: u8, bi: u8, ci: bool, bcd: bool) -> (u8, bool, b
     )
 }
 
+// ---- the decode ------------------------------------------------------------------------
+
+/// What the RTL's `casex` blocks make of one IR byte: the state after DECODE and the decode
+/// registers loaded at DECODE (`adc_sbc`/`adc` also at BRK0). `next == DECODE` is the RTL's
+/// "no casex item": the state is not assigned and the byte costs one DECODE cycle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Decoded {
+    pub next: u8,
+    pub load_reg: bool,
+    pub dst_reg: u8,
+    pub src_reg: u8,
+    pub index_y: bool,
+    pub store: bool,
+    pub write_back: bool,
+    pub load_only: bool,
+    pub inc: bool,
+    pub shift: bool,
+    pub compare: bool,
+    pub shift_right: bool,
+    pub rotate: bool,
+    pub op: u8,
+    pub bit_ins: bool,
+    pub php: bool,
+    pub clc: bool,
+    pub plp: bool,
+    pub sec: bool,
+    pub cli: bool,
+    pub sei: bool,
+    pub clv: bool,
+    pub cld: bool,
+    pub sed: bool,
+    pub brk: bool,
+    pub adc_sbc: bool,
+    /// `011x_xx01`: `adc_bcd` takes D at DECODE/BRK0 (else 0).
+    pub adc: bool,
+}
+
+/// The decode of one IR byte, item by item as the RTL's `casex` blocks list them.
+pub fn decode(ir: u8) -> Decoded {
+    let next = if cx!(ir, "0000_0000") {
+        BRK0
+    } else if cx!(ir, "0010_0000") {
+        JSR0
+    } else if cx!(ir, "0010_1100") {
+        ABS0
+    } else if cx!(ir, "0100_0000") {
+        RTI0
+    } else if cx!(ir, "0100_1100") {
+        JMP0
+    } else if cx!(ir, "0110_0000") {
+        RTS0
+    } else if cx!(ir, "0110_1100") {
+        JMPI0
+    } else if cx!(ir, "0x00_1000") {
+        PUSH0
+    } else if cx!(ir, "0x10_1000") {
+        PULL0
+    } else if cx!(ir, "0xx1_1000") {
+        REG
+    } else if cx!(ir, "1xx0_00x0") {
+        FETCH
+    } else if cx!(ir, "1xx0_1100") {
+        ABS0
+    } else if cx!(ir, "1xxx_1000") {
+        REG
+    } else if cx!(ir, "xxx0_0001") {
+        INDX0
+    } else if cx!(ir, "xxx0_01xx") {
+        ZP0
+    } else if cx!(ir, "xxx0_1001") {
+        FETCH
+    } else if cx!(ir, "xxx0_1101") {
+        ABS0
+    } else if cx!(ir, "xxx0_1110") {
+        ABS0
+    } else if cx!(ir, "xxx1_0000") {
+        BRA0
+    } else if cx!(ir, "xxx1_0001") {
+        INDY0
+    } else if cx!(ir, "xxx1_01xx") {
+        ZPX0
+    } else if cx!(ir, "xxx1_1001") {
+        ABSX0
+    } else if cx!(ir, "xxx1_11xx") {
+        ABSX0
+    } else if cx!(ir, "xxxx_1010") {
+        REG
+    } else {
+        DECODE // no casex item: the RTL assigns nothing
+    };
+    Decoded {
+        next,
+        load_reg: cx!(
+            ir,
+            "0xx0_1010",
+            "0xxx_xx01",
+            "100x_10x0",
+            "1010_xxx0",
+            "1011_1010",
+            "1011_x1x0",
+            "1100_1010",
+            "1x1x_xx01",
+            "xxx0_1000"
+        ),
+        dst_reg: if cx!(ir, "1110_1000", "1100_1010", "101x_xx10") {
+            SEL_X
+        } else if cx!(ir, "0x00_1000", "1001_1010") {
+            SEL_S
+        } else if cx!(ir, "1x00_1000", "101x_x100", "1010_x000") {
+            SEL_Y
+        } else {
+            SEL_A
+        },
+        src_reg: if cx!(ir, "1011_1010") {
+            SEL_S
+        } else if cx!(ir, "100x_x110", "100x_1x10", "1110_xx00", "1100_1010") {
+            SEL_X
+        } else if cx!(ir, "100x_x100", "1001_1000", "1100_xx00", "1x00_1000") {
+            SEL_Y
+        } else {
+            SEL_A
+        },
+        index_y: cx!(ir, "xxx1_0001", "10x1_x110", "xxxx_1001"),
+        store: cx!(ir, "100x_x1x0", "100x_xx01"),
+        write_back: cx!(ir, "0xxx_x110", "11xx_x110"),
+        load_only: cx!(ir, "101x_xxxx"),
+        inc: cx!(ir, "111x_x110", "11x0_1000"),
+        shift: cx!(ir, "0xxx_x110", "0xxx_1010"),
+        compare: cx!(ir, "11x0_0x00", "11x0_1100", "110x_xx01"),
+        shift_right: cx!(ir, "01xx_xx10"),
+        rotate: cx!(ir, "0x1x_1010", "0x1x_x110"),
+        op: if cx!(ir, "00xx_xx10") {
+            OP_ROL
+        } else if cx!(ir, "0010_x100") {
+            OP_AND
+        } else if cx!(ir, "01xx_xx10") {
+            OP_A
+        } else if cx!(ir, "1000_1000", "1100_1010", "110x_x110", "11xx_xx01", "11x0_0x00", "11x0_1100") {
+            OP_SUB
+        } else if cx!(ir, "010x_xx01", "00xx_xx01") {
+            0b1100 | ((ir >> 5) & 3) // { 2'b11, IR[6:5] }
+        } else {
+            OP_ADD
+        },
+        bit_ins: cx!(ir, "0010_x100"),
+        php: ir == 0x08,
+        clc: ir == 0x18,
+        plp: ir == 0x28,
+        sec: ir == 0x38,
+        cli: ir == 0x58,
+        sei: ir == 0x78,
+        clv: ir == 0xB8,
+        cld: ir == 0xD8,
+        sed: ir == 0xF8,
+        brk: ir == 0x00,
+        adc_sbc: cx!(ir, "x11x_xx01"),
+        adc: cx!(ir, "011x_xx01"),
+    }
+}
+
+/// An instruction as the monitor shows it: derived from [`decode`] — the next state gives
+/// the addressing mode and the length, the decode registers give the name — so the
+/// listing is what this core executes, the bytes the NMOS 6502 leaves undocumented
+/// included. No opcode table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpInfo {
+    /// Upper case. `*ASL`/`*ROL`/`*LSR`/`*ROR` (`$1A $3A $5A $7A`): the shift runs and
+    /// sets C (`C` at DECODE on `shift`), but nothing loads A (`load_reg` 0), so A, N and
+    /// Z keep their values.
+    pub mnemonic: &'static str,
+    /// `imp acc imm zp zpx zpy abs absx absy ind indx indy rel`, the names the C64
+    /// disassembler uses.
+    pub mode: &'static str,
+    /// Bytes, opcode included: how far PC moves before the next opcode fetch (BRK is
+    /// listed as one, as every 6502 disassembler does, though its pushed PC skips two).
+    pub len: u8,
+}
+
+const REG_NAMES: [&str; 4] = ["A", "S", "X", "Y"];
+
+/// The monitor's view of `ir` (see [`OpInfo`]).
+pub fn op_info(ir: u8) -> OpInfo {
+    let d = decode(ir);
+    let r = |sel: u8| REG_NAMES[sel as usize & 3];
+    let (mode, len) = match d.next {
+        BRK0 | RTI0 | RTS0 | PUSH0 | PULL0 | DECODE => ("imp", 1),
+        REG => (if d.shift { "acc" } else { "imp" }, 1),
+        JSR0 | JMP0 | ABS0 => ("abs", 3),
+        JMPI0 => ("ind", 3),
+        FETCH => ("imm", 2),
+        ZP0 => ("zp", 2),
+        ZPX0 => (if d.index_y { "zpy" } else { "zpx" }, 2),
+        INDX0 => ("indx", 2),
+        INDY0 => ("indy", 2),
+        ABSX0 => (if d.index_y { "absy" } else { "absx" }, 3),
+        _ => ("rel", 2), // BRA0
+    };
+    let shift_name = |d: &Decoded| match (d.shift_right, d.rotate) {
+        (false, false) => "ASL",
+        (false, true) => "ROL",
+        (true, false) => "LSR",
+        (true, true) => "ROR",
+    };
+    let name: &'static str = match d.next {
+        BRK0 => "BRK",
+        JSR0 => "JSR",
+        RTI0 => "RTI",
+        RTS0 => "RTS",
+        JMP0 | JMPI0 => "JMP",
+        PUSH0 => if d.php { "PHP" } else { ["PHA", "PHS", "PHX", "PHY"][d.src_reg as usize & 3] },
+        PULL0 => if d.plp { "PLP" } else { ["PLA", "PLS", "PLX", "PLY"][d.dst_reg as usize & 3] },
+        BRA0 => ["BPL", "BMI", "BVC", "BVS", "BCC", "BCS", "BNE", "BEQ"][(ir >> 5) as usize],
+        DECODE => "NOP",
+        _ => {
+            if d.store {
+                // WE is raised by `store` only in the states that address memory; FETCH
+                // (immediate) has none, so `$89` reads its operand and writes nothing.
+                if d.next == FETCH {
+                    "NOP"
+                } else {
+                    ["STA", "STS", "STX", "STY"][d.src_reg as usize & 3]
+                }
+            } else if d.write_back {
+                if d.shift {
+                    shift_name(&d)
+                } else if d.inc {
+                    "INC"
+                } else {
+                    "DEC"
+                }
+            } else if d.compare {
+                ["CMP", "CPS", "CPX", "CPY"][d.src_reg as usize & 3]
+            } else if d.bit_ins {
+                "BIT"
+            } else if d.adc_sbc {
+                if d.op == OP_SUB { "SBC" } else { "ADC" }
+            } else if d.clc {
+                "CLC"
+            } else if d.sec {
+                "SEC"
+            } else if d.cli {
+                "CLI"
+            } else if d.sei {
+                "SEI"
+            } else if d.clv {
+                "CLV"
+            } else if d.cld {
+                "CLD"
+            } else if d.sed {
+                "SED"
+            } else if d.shift {
+                if d.load_reg {
+                    shift_name(&d)
+                } else {
+                    match shift_name(&d) {
+                        "ASL" => "*ASL",
+                        "ROL" => "*ROL",
+                        "LSR" => "*LSR",
+                        _ => "*ROR",
+                    }
+                }
+            } else if d.load_reg {
+                let (dst, src) = (r(d.dst_reg), r(d.src_reg));
+                if d.next == REG {
+                    if d.inc {
+                        ["INA", "INS", "INX", "INY"][d.dst_reg as usize & 3]
+                    } else if d.op == OP_SUB {
+                        ["DEA", "DES", "DEX", "DEY"][d.dst_reg as usize & 3]
+                    } else {
+                        match (src, dst) {
+                            ("A", "X") => "TAX",
+                            ("A", "Y") => "TAY",
+                            ("S", "X") => "TSX",
+                            ("X", "A") => "TXA",
+                            ("X", "S") => "TXS",
+                            ("Y", "A") => "TYA",
+                            _ => "T??",
+                        }
+                    }
+                } else if d.load_only {
+                    ["LDA", "LDS", "LDX", "LDY"][d.dst_reg as usize & 3]
+                } else {
+                    match d.op {
+                        OP_OR => "ORA",
+                        OP_AND => "AND",
+                        OP_EOR => "EOR",
+                        _ => "LD?",
+                    }
+                }
+            } else {
+                // Reads at most; no register, flag or memory takes anything.
+                "NOP"
+            }
+        }
+    };
+    OpInfo { mnemonic: name, mode, len }
+}
+
 // ---- the core ---------------------------------------------------------------------------
 
 /// What the core drives during a clock (before the edge): address bus, data out, write enable.
@@ -372,6 +670,72 @@ impl KawariCpu {
         self.res
     }
 
+    // ---- the monitor's handles (spec 927 §5.10) ----
+
+    /// What a DECODE edge with this `di` and IRQ line decodes: the IR and whether it takes
+    /// an interrupt instead (`(~I & IRQ) | NMI_edge`), exactly as [`clock`](Self::clock)
+    /// forms them.
+    pub fn decode_ir(&self, di: u8, irq: bool) -> (u8, bool) {
+        let intr = (irq && !self.i) || self.nmi_edge;
+        let ir = if intr {
+            0x00
+        } else if self.irhold_valid {
+            self.irhold
+        } else {
+            di
+        };
+        (ir, intr)
+    }
+
+    /// The registers as the next instruction sees them: `(A, X, Y, S, P)`. In DECODE the
+    /// previous instruction's register and flag writes are still to come (they land on
+    /// this DECODE's RDY edge), so a copy takes that edge and is read; in any other state
+    /// the registers as they stand. The copy's DI and interrupt inputs reach only the
+    /// decode, never those writes.
+    pub fn committed(&self) -> (u8, u8, u8, u8, u8) {
+        if self.state != DECODE {
+            return (self.a(), self.x(), self.y(), self.s(), self.p());
+        }
+        let mut c = self.clone();
+        c.clock(0xea, false, false, true, false);
+        (c.a(), c.x(), c.y(), c.s(), c.p())
+    }
+
+    /// Set A, X, Y or S (`sel` `'a' 'x' 'y' 's'`).
+    pub fn set_reg(&mut self, sel: char, v: u8) {
+        let i = match sel {
+            'a' => SEL_A,
+            'x' => SEL_X,
+            'y' => SEL_Y,
+            _ => SEL_S,
+        };
+        self.axys[i as usize] = v;
+    }
+
+    /// Set the flags from a P byte (bits 5 and 4 are not stored: P reads them as 1).
+    pub fn set_p(&mut self, p: u8) {
+        self.n = p & 0x80 != 0;
+        self.v = p & 0x40 != 0;
+        self.d = p & 0x08 != 0;
+        self.i = p & 0x04 != 0;
+        self.z = p & 0x02 != 0;
+        self.c = p & 0x01 != 0;
+    }
+
+    /// In DECODE, before its RDY edge: decode the opcode at `pc` instead of the one that
+    /// was fetched. PC and `{ABH, ABL}` become what the fetch of `pc` would have left
+    /// (PC one past the opcode; `{ABH, ABL}` the opcode's address, which an interrupt
+    /// taken at this DECODE pushes), and IRHOLD is dropped so DI is decoded. The caller
+    /// points the memory at `pc` (the wrapper's registered address). The previous
+    /// instruction's pending register and flag writes are not touched.
+    pub fn redirect(&mut self, pc: u16) {
+        debug_assert_eq!(self.state, DECODE);
+        self.pc = pc.wrapping_add(1);
+        self.abl = pc as u8;
+        self.abh = (pc >> 8) as u8;
+        self.irhold_valid = false;
+    }
+
     /// The register file index the RTL's `regsel` selects in `state`.
     fn regsel_for(&self, st: u8) -> u8 {
         match st {
@@ -428,6 +792,10 @@ impl KawariCpu {
             dimux
         };
         let p = o.p();
+        // The `casex` decode of IR, read only on an RDY clock in DECODE (next state, decode
+        // registers) and BRK0 (`adc_sbc`/`adc_bcd`); a pure function of IR, shared with the
+        // monitor's disassembler (`op_info`).
+        let dec = if rdy && (st == DECODE || st == BRK0) { decode(ir) } else { Decoded::default() };
 
         // ---- Address generator
         let ab: u16 = match st {
@@ -771,59 +1139,7 @@ impl KawariCpu {
             self.state = BRK0;
         } else if rdy {
             self.state = match st {
-                DECODE => {
-                    if cx!(ir, "0000_0000") {
-                        BRK0
-                    } else if cx!(ir, "0010_0000") {
-                        JSR0
-                    } else if cx!(ir, "0010_1100") {
-                        ABS0
-                    } else if cx!(ir, "0100_0000") {
-                        RTI0
-                    } else if cx!(ir, "0100_1100") {
-                        JMP0
-                    } else if cx!(ir, "0110_0000") {
-                        RTS0
-                    } else if cx!(ir, "0110_1100") {
-                        JMPI0
-                    } else if cx!(ir, "0x00_1000") {
-                        PUSH0
-                    } else if cx!(ir, "0x10_1000") {
-                        PULL0
-                    } else if cx!(ir, "0xx1_1000") {
-                        REG
-                    } else if cx!(ir, "1xx0_00x0") {
-                        FETCH
-                    } else if cx!(ir, "1xx0_1100") {
-                        ABS0
-                    } else if cx!(ir, "1xxx_1000") {
-                        REG
-                    } else if cx!(ir, "xxx0_0001") {
-                        INDX0
-                    } else if cx!(ir, "xxx0_01xx") {
-                        ZP0
-                    } else if cx!(ir, "xxx0_1001") {
-                        FETCH
-                    } else if cx!(ir, "xxx0_1101") {
-                        ABS0
-                    } else if cx!(ir, "xxx0_1110") {
-                        ABS0
-                    } else if cx!(ir, "xxx1_0000") {
-                        BRA0
-                    } else if cx!(ir, "xxx1_0001") {
-                        INDY0
-                    } else if cx!(ir, "xxx1_01xx") {
-                        ZPX0
-                    } else if cx!(ir, "xxx1_1001") {
-                        ABSX0
-                    } else if cx!(ir, "xxx1_11xx") {
-                        ABSX0
-                    } else if cx!(ir, "xxxx_1010") {
-                        REG
-                    } else {
-                        DECODE // no casex item: the RTL assigns nothing
-                    }
-                }
+                DECODE => dec.next,
                 ZP0 => {
                     if o.write_back {
                         READ
@@ -934,73 +1250,34 @@ impl KawariCpu {
 
         // decode registers
         if st == DECODE && rdy {
-            self.load_reg = cx!(
-                ir,
-                "0xx0_1010",
-                "0xxx_xx01",
-                "100x_10x0",
-                "1010_xxx0",
-                "1011_1010",
-                "1011_x1x0",
-                "1100_1010",
-                "1x1x_xx01",
-                "xxx0_1000"
-            );
-            self.dst_reg = if cx!(ir, "1110_1000", "1100_1010", "101x_xx10") {
-                SEL_X
-            } else if cx!(ir, "0x00_1000", "1001_1010") {
-                SEL_S
-            } else if cx!(ir, "1x00_1000", "101x_x100", "1010_x000") {
-                SEL_Y
-            } else {
-                SEL_A
-            };
-            self.src_reg = if cx!(ir, "1011_1010") {
-                SEL_S
-            } else if cx!(ir, "100x_x110", "100x_1x10", "1110_xx00", "1100_1010") {
-                SEL_X
-            } else if cx!(ir, "100x_x100", "1001_1000", "1100_xx00", "1x00_1000") {
-                SEL_Y
-            } else {
-                SEL_A
-            };
-            self.index_y = cx!(ir, "xxx1_0001", "10x1_x110", "xxxx_1001");
-            self.store = cx!(ir, "100x_x1x0", "100x_xx01");
-            self.write_back = cx!(ir, "0xxx_x110", "11xx_x110");
-            self.load_only = cx!(ir, "101x_xxxx");
-            self.inc = cx!(ir, "111x_x110", "11x0_1000");
-            self.shift = cx!(ir, "0xxx_x110", "0xxx_1010");
-            self.compare = cx!(ir, "11x0_0x00", "11x0_1100", "110x_xx01");
-            self.shift_right = cx!(ir, "01xx_xx10");
-            self.rotate = cx!(ir, "0x1x_1010", "0x1x_x110");
-            self.op = if cx!(ir, "00xx_xx10") {
-                OP_ROL
-            } else if cx!(ir, "0010_x100") {
-                OP_AND
-            } else if cx!(ir, "01xx_xx10") {
-                OP_A
-            } else if cx!(ir, "1000_1000", "1100_1010", "110x_x110", "11xx_xx01", "11x0_0x00", "11x0_1100") {
-                OP_SUB
-            } else if cx!(ir, "010x_xx01", "00xx_xx01") {
-                0b1100 | ((ir >> 5) & 3) // { 2'b11, IR[6:5] }
-            } else {
-                OP_ADD
-            };
-            self.bit_ins = cx!(ir, "0010_x100");
-            self.php = ir == 0x08;
-            self.clc = ir == 0x18;
-            self.plp = ir == 0x28;
-            self.sec = ir == 0x38;
-            self.cli = ir == 0x58;
-            self.sei = ir == 0x78;
-            self.clv = ir == 0xB8;
-            self.cld = ir == 0xD8;
-            self.sed = ir == 0xF8;
-            self.brk = ir == 0x00;
+            self.load_reg = dec.load_reg;
+            self.dst_reg = dec.dst_reg;
+            self.src_reg = dec.src_reg;
+            self.index_y = dec.index_y;
+            self.store = dec.store;
+            self.write_back = dec.write_back;
+            self.load_only = dec.load_only;
+            self.inc = dec.inc;
+            self.shift = dec.shift;
+            self.compare = dec.compare;
+            self.shift_right = dec.shift_right;
+            self.rotate = dec.rotate;
+            self.op = dec.op;
+            self.bit_ins = dec.bit_ins;
+            self.php = dec.php;
+            self.clc = dec.clc;
+            self.plp = dec.plp;
+            self.sec = dec.sec;
+            self.cli = dec.cli;
+            self.sei = dec.sei;
+            self.clv = dec.clv;
+            self.cld = dec.cld;
+            self.sed = dec.sed;
+            self.brk = dec.brk;
         }
         if (st == DECODE || st == BRK0) && rdy {
-            self.adc_sbc = cx!(ir, "x11x_xx01");
-            self.adc_bcd = if cx!(ir, "011x_xx01") { o.d } else { false };
+            self.adc_sbc = dec.adc_sbc;
+            self.adc_bcd = if dec.adc { o.d } else { false };
         }
 
         // cond_code

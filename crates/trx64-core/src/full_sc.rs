@@ -571,6 +571,13 @@ pub fn execute_one<O: Observer>(
     let pre_sp = core.reg_sp;
     let pre_p = core.status();
     let pre_clk = core.clk;
+    // Spec 927 §5.10 — a co-processor frozen during the last C64 instruction replays the
+    // clocks it owes from its next clock on.
+    if let Some(k) = bus.fb.kawari.as_deref_mut() {
+        if k.cp_frozen.is_some() {
+            k.coproc_release();
+        }
+    }
     if let Some(dr) = bus.delta_ring.as_deref_mut() {
         dr.begin(pre_pc, pre_a, pre_x, pre_y, pre_sp, pre_p, pre_clk);
         // Spec 927 — Kawari logs its VRAM and DMA writes for this instruction only.

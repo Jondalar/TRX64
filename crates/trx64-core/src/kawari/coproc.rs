@@ -91,6 +91,15 @@ pub struct CoprocStatus {
     /// The address the next access drives, and whether it is a write.
     pub addr_r: u16,
     pub we_r: bool,
+    /// Spec 927 §5.10 — the monitor's view. Between two instructions (`DECODE`, the
+    /// previous one's register writes still to land on its RDY edge); the instruction there,
+    /// or the one in flight; the registers as the next instruction sees them, a pending set
+    /// over them; stopped at a boundary by the monitor; a register set not yet landed.
+    pub at_boundary: bool,
+    pub insn_pc: u16,
+    pub next: [u8; 5],
+    pub frozen: bool,
+    pub set_pending: bool,
 }
 
 impl Kawari {
@@ -127,8 +136,19 @@ impl Kawari {
     }
 
     /// One dot4x clock of `videoram_cpu.v`. `lock` = `legacy_lock` on this clock.
+    #[inline]
     pub(super) fn coproc_clock(&mut self, lock: bool) {
-        let c = self.cp.live.clone();
+        if self.coproc_debug_active() {
+            return self.coproc_clock_dbg(lock);
+        }
+        let live = self.cp.live.clone();
+        self.coproc_clock_core(lock, &live);
+    }
+
+    /// The clock itself, with the control inputs `c` (the live ones, or an owed clock's on
+    /// a replay: `debug.rs`).
+    #[inline]
+    pub(super) fn coproc_clock_core(&mut self, lock: bool, c: &CoprocRegs) -> super::debug::Tick {
         let reset = c.ctrl & 0x01 != 0;
         let irq = c.ctrl & 0x02 != 0;
         let nmi = c.ctrl & 0x04 != 0;
@@ -136,7 +156,7 @@ impl Kawari {
         let want = !lock && !reset && !hold;
         if !want && self.cp.settled {
             self.cp.owned = false;
-            return;
+            return super::debug::Tick::default();
         }
         // acc_target = 1 + ((1 << speed) - 1)
         let target = 1u8 << (c.speed & 3);
@@ -152,6 +172,15 @@ impl Kawari {
         } else {
             self.cp.dout
         };
+        let pre_state = self.cpu.state();
+        let (pre_res, pre_nmi_edge) = (self.cpu.in_reset_sequence(), self.cpu.nmi_edge());
+        let (we0, do0) = (self.cp.we_r, self.cp.do_r);
+        // The history: a DECODE RDY edge starts an instruction (`debug.rs`).
+        let begin = if rdy && pre_state == crate::kawari_cpu::DECODE {
+            Some(self.cp_edge_begin(di, irq))
+        } else {
+            None
+        };
         let before = if want { None } else { Some((self.cpu.clone(), self.cp.we_r, self.cp.do_r)) };
         let out = self.cpu.clock(di, irq, nmi, rdy, reset);
         // Port A: the registered address drives it while the core owns it; the RAM's
@@ -160,7 +189,8 @@ impl Kawari {
             let d = self.vram[a as usize];
             if self.cp.we_r && d != self.cp.do_r {
                 let v = self.cp.do_r;
-                self.vram_store(a, v);
+                self.vram_store(a, v, super::debug::VramSource::Coproc as u8);
+                self.cp_store_landed(a, d, v);
             }
             self.cp.dout = d;
         }
@@ -169,6 +199,7 @@ impl Kawari {
         if reset {
             self.cp.we_r = false;
             self.cp.do_r = 0;
+            self.cp_cur = None;
         } else if rdy {
             self.cp.addr_r = out.ab;
             self.cp.we_r = out.we;
@@ -179,6 +210,21 @@ impl Kawari {
             Some((cpu, we, d)) => cpu == self.cpu && we == self.cp.we_r && d == self.cp.do_r,
             None => false,
         };
+        if let Some(b) = begin {
+            self.cp_edge_end(b);
+        }
+        super::debug::Tick {
+            ran: true,
+            rdy,
+            reset,
+            pre_state,
+            pre_res,
+            pre_nmi_edge,
+            addr: a,
+            we: we0,
+            data: if we0 { do0 } else { di },
+            edge: begin.is_some(),
+        }
     }
 
     /// What a monitor shows about the co-processor.
@@ -201,6 +247,14 @@ impl Kawari {
             stalled: self.coproc_stalled(),
             addr_r: self.cp.addr_r,
             we_r: self.cp.we_r,
+            at_boundary: self.cpu.state() == crate::kawari_cpu::DECODE,
+            insn_pc: self.coproc_insn_pc(),
+            next: {
+                let (a, x, y, s, p) = self.coproc_next_regs();
+                [a, x, y, s, p]
+            },
+            frozen: self.coproc_frozen(),
+            set_pending: self.coproc_pending_set().is_some(),
         }
     }
 }

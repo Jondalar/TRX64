@@ -1008,7 +1008,7 @@ fn execute_sandbox(m: &mut Machine, args: &SandboxArgs) -> SandboxOutcome {
                 ok = false;
                 break;
             }
-            RunStop::CycleBudget | RunStop::Completed | RunStop::Observer => {
+            RunStop::CycleBudget | RunStop::Completed | RunStop::Observer | RunStop::Coproc => {
                 stop_reason = "max_steps";
                 ok = false;
                 break;

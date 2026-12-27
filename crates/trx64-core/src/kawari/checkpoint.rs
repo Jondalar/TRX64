@@ -122,3 +122,14 @@ pub fn carry_flash(k: &mut Kawari, old: Option<&Kawari>) {
         k.flash.w25_restore(&st);
     }
 }
+
+/// Spec 927 §5.10 — what the monitor keeps about the co-processor outside the machine state
+/// goes on across a restore, as the C64's history ring does: its instruction history, its
+/// store ring and the debug state installed for the advance.
+pub fn carry_debug(k: &mut Kawari, old: Option<&mut Kawari>) {
+    if let Some(o) = old {
+        std::mem::swap(&mut k.cp_hist, &mut o.cp_hist);
+        std::mem::swap(&mut k.cp_stores, &mut o.cp_stores);
+        k.cp_dbg = o.cp_dbg.take();
+    }
+}
