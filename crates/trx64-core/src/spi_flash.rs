@@ -133,6 +133,8 @@ pub struct SpiFlash {
     /// Set once the image has been programmed or erased, so a caller can decide whether
     /// the backing file needs writing back.
     dirty: bool,
+    /// Counts the programs and erases, for the write-back debounce.
+    generation: u64,
     /// Opcodes seen that we do not implement. VICE logs and drops them; we count them so a
     /// test can assert the vendor examples never hit this path.
     pub unknown_commands: u32,
@@ -176,6 +178,7 @@ impl SpiFlash {
             write_enable_status: 0,
             ready_busy_status: 1,
             dirty: false,
+            generation: 0,
             unknown_commands: 0,
             w25: W25q16State::new(),
         }
@@ -184,8 +187,21 @@ impl SpiFlash {
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
+    /// Monotonic count of programs and erases (the debounce of the write-back).
+    pub fn writable_generation(&self) -> u64 {
+        self.generation
+    }
+    fn mark_written(&mut self) {
+        self.dirty = true;
+        self.generation += 1;
+    }
     pub fn image(&self) -> &[u8] {
         &self.data
+    }
+    /// Load a saved image back into the array: the data only, not the command state.
+    pub fn load_data(&mut self, bytes: &[u8]) {
+        let n = bytes.len().min(self.data.len());
+        self.data[..n].copy_from_slice(&bytes[..n]);
     }
     /// Overlay one byte of the stored image: a what-if patch that is neither a program
     /// nor an erase, so it leaves the command FSM and the dirty flag alone.
@@ -239,7 +255,7 @@ impl SpiFlash {
                     let end = (addr as usize + 0x1_0000).min(self.data.len());
                     self.data[addr as usize..end].fill(0xff);
                     self.addr = addr;
-                    self.dirty = true;
+                    self.mark_written();
                     self.command = STATUS_BUSY;
                 }
                 CMD_WRITE_ENABLE => {
@@ -286,7 +302,7 @@ impl SpiFlash {
                 // Erasing (which sets them back to 1) is the only way to raise a bit.
                 self.data[self.addr as usize] &= self.input_shiftreg as u8;
                 self.addr = self.addr.wrapping_add(1);
-                self.dirty = true;
+                self.mark_written();
                 self.reset_input();
             }
             CMD_READ_DATA => {
@@ -615,9 +631,6 @@ pub struct W25q16State {
     /// Remaining BUSY time in CPU cycles; 0 = ready.
     pub busy_cycles: u32,
     pub dirty: bool,
-    /// Monotonic count of programs and erases, for the host's auto-persist debounce (as
-    /// `M95160::writable_generation`). Bookkeeping, not part of [`to_bytes`](Self::to_bytes).
-    pub generation: u64,
 }
 
 impl W25q16State {
@@ -634,13 +647,12 @@ impl W25q16State {
             reset_enabled: false,
             busy_cycles: 0,
             dirty: false,
-            generation: 0,
         }
     }
 
     /// The serial state as bytes (format version 1), for a checkpoint (spec 927 B3). The
-    /// image, the dirty flag and the generation are not in it: they belong to the host's
-    /// persisted file.
+    /// image and the dirty flag are not in it, nor the chip's program/erase count
+    /// (`writable_generation`): they belong to the host's persisted file.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut b = vec![1u8];
         b.extend_from_slice(&self.lines.to_bytes());
@@ -734,12 +746,6 @@ impl SpiFlash {
         self.w25.dirty = false;
     }
 
-    /// The W25Q16JV's program/erase count, for an auto-persist debounce (0 for the GMod4
-    /// types).
-    pub fn writable_generation(&self) -> u64 {
-        self.w25.generation
-    }
-
     /// The W25Q16JV's serial state (mid-command included), without the image.
     pub fn w25_snapshot(&self) -> W25q16State {
         let mut s = self.w25.clone();
@@ -748,9 +754,7 @@ impl SpiFlash {
     }
 
     pub fn w25_restore(&mut self, s: &W25q16State) {
-        let generation = self.w25.generation;
         self.w25 = s.clone();
-        self.w25.generation = generation;
         self.dirty = s.dirty;
     }
 
@@ -878,8 +882,7 @@ impl SpiFlash {
                     for i in 0..W25_PAGE {
                         self.data[base + i] &= self.w25.page_buf[i];
                     }
-                    self.dirty = true;
-                    self.w25.generation += 1;
+                    self.mark_written();
                     self.w25.busy_cycles = W25_PROGRAM_BUSY_CYCLES;
                 }
             }
@@ -887,8 +890,7 @@ impl SpiFlash {
                 if n == 3 && self.w25.wel {
                     let base = (self.w25.addr & mask & !(W25_SECTOR as u32 - 1)) as usize;
                     self.data[base..base + W25_SECTOR].fill(0xff);
-                    self.dirty = true;
-                    self.w25.generation += 1;
+                    self.mark_written();
                     self.w25.busy_cycles = W25_SECTOR_ERASE_BUSY_CYCLES;
                 }
             }

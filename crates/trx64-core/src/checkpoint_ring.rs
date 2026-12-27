@@ -36,6 +36,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// runtime-checkpoint-ring.ts:78 — `RAM_BYTES = 0x10000` (64 KiB).
@@ -308,6 +309,10 @@ pub struct RuntimeCheckpointRing {
     /// Spec 927 — the anchor size the byte bound is sized for: the default, or the
     /// bigger Kawari anchor once one was captured (it carries the VRAM).
     anchor_bytes: u64,
+    /// The hash each pooled slot last pooled under. A blob equal to that pool entry is
+    /// found by one comparison instead of a SHA-256 over all of it: a cartridge's flash
+    /// (up to 16 MiB) is the same in almost every anchor.
+    blob_memo: HashMap<&'static str, String>,
 }
 
 impl RuntimeCheckpointRing {
@@ -338,6 +343,7 @@ impl RuntimeCheckpointRing {
             disk_pool: HashMap::new(),
             disk_pool_bytes: 0,
             anchor_bytes: ANCHOR_BYTES_ESTIMATE,
+            blob_memo: HashMap::new(),
         }
     }
 
@@ -476,10 +482,27 @@ impl RuntimeCheckpointRing {
     /// size, or the ring is full and every entry is pinned.
     pub fn capture(
         &mut self,
-        mut payload: Value,
+        payload: Value,
         frame: u64,
         cycles: u64,
     ) -> Result<RuntimeCheckpointRef, String> {
+        self.capture_with_blobs(payload, frame, cycles, &[])
+    }
+
+    /// [`capture`](Self::capture) with pooled blobs handed over raw beside the payload,
+    /// as `(slot, bytes)` for slots the payload leaves null: the stored entry is the one
+    /// `capture` stores with those blobs inside the tree, without encoding them to base64
+    /// and decoding them again. `slot` must be one of `POOLED_BLOB_SLOTS`.
+    pub fn capture_with_blobs(
+        &mut self,
+        mut payload: Value,
+        frame: u64,
+        cycles: u64,
+        blobs: &[(&'static str, &[u8])],
+    ) -> Result<RuntimeCheckpointRef, String> {
+        if let Some((slot, _)) = blobs.iter().find(|(s, _)| !POOLED_BLOB_SLOTS.contains(s)) {
+            return Err(format!("[checkpoint] capture: {slot} is not a pooled slot"));
+        }
         // Validate the big buffers up front (before mutating any ring state).
         // The TRX64 checkpoint stores `ram` as a `{ $ta }`-tagged base64 blob;
         // decode just the length to validate (cheap; ts validates `ram.length`).
@@ -540,18 +563,19 @@ impl RuntimeCheckpointRing {
         for slot in POOLED_BLOB_SLOTS {
             if let Some(bytes) = ta_decode(payload.get(slot)) {
                 if !bytes.is_empty() {
-                    let hash = sha256_hex(&bytes);
-                    match self.disk_pool.get_mut(&hash) {
-                        Some(p) => p.refs += 1,
-                        None => {
-                            let len = bytes.len() as u64;
-                            self.disk_pool.insert(hash.clone(), PooledBlob { bytes, refs: 1 });
-                            self.disk_pool_bytes += len;
-                        }
-                    }
+                    let hash = self.pool_blob(slot, Cow::Owned(bytes));
                     blob_hashes.insert(slot.to_string(), hash);
                     payload[slot] = Value::Null; // stored entry keeps only the hash ref
                 }
+            }
+        }
+        for &(slot, bytes) in blobs {
+            if !bytes.is_empty() {
+                let hash = self.pool_blob(slot, Cow::Borrowed(bytes));
+                if let Some(old) = blob_hashes.insert(slot.to_string(), hash) {
+                    self.release_disk_image(Some(&old));
+                }
+                payload[slot] = Value::Null;
             }
         }
 
@@ -681,6 +705,30 @@ impl RuntimeCheckpointRing {
         }
     }
 
+    /// Take one ref to `bytes` in the content-addressed pool and return its hash. A blob
+    /// equal to the one this slot last pooled is matched by comparison, without hashing.
+    fn pool_blob(&mut self, slot: &'static str, bytes: Cow<'_, [u8]>) -> String {
+        if let Some(h) = self.blob_memo.get(slot) {
+            if let Some(p) = self.disk_pool.get_mut(h) {
+                if p.bytes[..] == bytes[..] {
+                    p.refs += 1;
+                    return h.clone();
+                }
+            }
+        }
+        let hash = sha256_hex(&bytes);
+        match self.disk_pool.get_mut(&hash) {
+            Some(p) => p.refs += 1,
+            None => {
+                let len = bytes.len() as u64;
+                self.disk_pool.insert(hash.clone(), PooledBlob { bytes: bytes.into_owned(), refs: 1 });
+                self.disk_pool_bytes += len;
+            }
+        }
+        self.blob_memo.insert(slot, hash.clone());
+        hash
+    }
+
     /// runtime-checkpoint-ring.ts:291-299 — drop one ref to a pooled disk image;
     /// free it at zero.
     fn release_disk_image(&mut self, hash: Option<&String>) {
@@ -793,6 +841,7 @@ impl RuntimeCheckpointRing {
         }
         self.disk_pool.clear();
         self.disk_pool_bytes = 0;
+        self.blob_memo.clear();
     }
 
     // ── Spec time-travel-tooling Piece 2 — ring dump/restore ────────────────────
@@ -846,16 +895,7 @@ impl RuntimeCheckpointRing {
             for slot in POOLED_BLOB_SLOTS {
                 if let Some(bytes) = ta_decode(payload.get(slot)) {
                     if !bytes.is_empty() {
-                        let hash = sha256_hex(&bytes);
-                        match ring.disk_pool.get_mut(&hash) {
-                            Some(p) => p.refs += 1,
-                            None => {
-                                let len = bytes.len() as u64;
-                                ring.disk_pool
-                                    .insert(hash.clone(), PooledBlob { bytes, refs: 1 });
-                                ring.disk_pool_bytes += len;
-                            }
-                        }
+                        let hash = ring.pool_blob(slot, Cow::Owned(bytes));
                         blob_hashes.insert(slot.to_string(), hash);
                         payload[slot] = Value::Null;
                     }
@@ -1085,6 +1125,36 @@ mod tests {
         assert_eq!(s.disk_image_versions, 1, "identical disk stored once");
         assert_eq!(s.disk_pool_bytes, 8192);
         assert_eq!(s.count, 2);
+    }
+
+    #[test]
+    fn raw_blobs_pool_like_blobs_in_the_tree_and_an_unchanged_one_is_matched() {
+        let flash = vec![0x5A; 64 * 1024];
+        let mut a = RuntimeCheckpointRing::new();
+        let mut b = RuntimeCheckpointRing::new();
+        // The same flash inside the tree (ring a) and handed over raw (ring b).
+        let mut tree = mk_payload(1, None);
+        tree["cartFlash"] = ta_encode(&flash);
+        let ra = a.capture(tree, 1, 1).unwrap();
+        let rb = b.capture_with_blobs(mk_payload(1, None), 1, 1, &[("cartFlash", &flash)]).unwrap();
+        assert_eq!(a.restore_snapshot(&ra.id), b.restore_snapshot(&rb.id), "the same entry");
+        assert_eq!(ra.byte_size, rb.byte_size);
+        // Unchanged: one pooled copy, found through the memo.
+        b.capture_with_blobs(mk_payload(2, None), 2, 2, &[("cartFlash", &flash)]).unwrap();
+        assert_eq!((b.stats().disk_image_versions, b.stats().disk_pool_bytes), (1, 64 * 1024));
+        // Changed: a second copy, and each entry restores its own.
+        let mut written = flash.clone();
+        written[100] = 0x00;
+        let rc = b.capture_with_blobs(mk_payload(3, None), 3, 3, &[("cartFlash", &written)]).unwrap();
+        assert_eq!(b.stats().disk_image_versions, 2);
+        assert_eq!(ta_decode(b.restore_snapshot(&rc.id).unwrap().get("cartFlash")).unwrap(), written);
+        assert_eq!(ta_decode(b.restore_snapshot(&rb.id).unwrap().get("cartFlash")).unwrap(), flash);
+        // Back to the first content: the memo names the second, the hash finds the first.
+        b.capture_with_blobs(mk_payload(4, None), 4, 4, &[("cartFlash", &flash)]).unwrap();
+        assert_eq!(b.stats().disk_image_versions, 2);
+        // Only pooled slots.
+        assert!(b.capture_with_blobs(mk_payload(5, None), 5, 5, &[("ram", &flash)]).is_err());
+        assert_eq!(b.stats().count, 4, "a refused capture stores nothing");
     }
 
     #[test]
