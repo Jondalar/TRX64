@@ -142,6 +142,10 @@ the inventory's §11.1 (A–N) is built or decided against here.
      `~/.trx64/roms`), so Kawari's settings survive a restart as on the board; an explicit bind
      wins, and a sandbox writes only scratch copies.
    - An updater runs as on a board; what it writes changes nothing but the image.
+   - Owner, 2026-12-27: Kawari goes into the dump whole. A checkpoint carries the registers,
+     the VRAM, the co-processor, the EEPROM and the flash image (`kawariFlash`, pooled by the
+     ring like a cartridge's flash, so an unchanged image is one copy). A restore writes a
+     changed image back to the flash file. VICE's `.vsf` has no Kawari module and leaves it out.
 7. **Turbo registers — DECIDED (owner, 2026-12-27): one dispatcher.**
    - **Where:** one place in TRX64 decodes `$D02F-$D03F` (every mirror in `$D000-$D3FF`) and
      `$D07A/$D07B` and decides who answers each access.

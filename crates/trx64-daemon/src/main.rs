@@ -15385,9 +15385,13 @@ fn kawari_image_paths(st: &State) -> (Option<String>, Option<String>) {
     (e, f)
 }
 
-/// An image to power Kawari on with: the file when it exists, else what the session held
-/// across a power cycle, else `None` (a blank part).
+/// An image to power Kawari on with: what the session held across a power cycle (the
+/// chip's content, which a clean load put there and no file has), else the file when it
+/// exists, else `None` (a blank part).
 fn kawari_image_bytes(path: Option<&str>, held: Option<&[u8]>) -> Option<Vec<u8>> {
+    if let Some(h) = held {
+        return Some(h.to_vec());
+    }
     if let Some(p) = path {
         if std::path::Path::new(p).is_file() {
             if let Ok(b) = std::fs::read(p) {
@@ -15395,7 +15399,7 @@ fn kawari_image_bytes(path: Option<&str>, held: Option<&[u8]>) -> Option<Vec<u8>
             }
         }
     }
-    held.map(|b| b.to_vec())
+    None
 }
 
 /// The largest image each part takes.
@@ -15565,18 +15569,17 @@ fn kawari_reinstall_after_power_on(st: &mut State) {
     }
 }
 
-/// Spec 927 — after a restore onto a fresh machine (an undump): the checkpoint carries the
-/// EEPROM but not the 2 MiB flash, which stays with the machine (spec 927 B3) — the one the
-/// torn-down machine held, else its file. The held chip wins over the file: a clean load
-/// (`flash_data` without `persist`) is in the chip and not in the file.
-fn kawari_after_power_cycle_restore(st: &mut State) {
+/// Spec 927 — after a restore onto a fresh machine (an undump). A checkpoint carries the
+/// flash image (`kawariFlash`, `carried`), and the restore put it on. One written before
+/// it did gets the flash the torn-down machine held, else its file.
+fn kawari_after_power_cycle_restore(st: &mut State, carried: bool) {
     let held = st.kawari.held_flash.take();
     st.kawari.held_eeprom = None;
-    if !st.session.machine.kawari_enabled() {
+    if carried || !st.session.machine.kawari_enabled() {
         return;
     }
     let (_, fp) = kawari_image_paths(st);
-    if let Some(f) = held.or_else(|| kawari_image_bytes(fp.as_deref(), None)) {
+    if let Some(f) = kawari_image_bytes(fp.as_deref(), held.as_deref()) {
         if let Err(e) = st.session.machine.kawari_load_flash(&f) {
             trx64_core::elog!("[trx64] kawari: the flash did not come back after the restore: {e}");
         }
@@ -18773,9 +18776,10 @@ fn undump_native_snapshot(st: &mut State, path: &str) -> Result<UndumpResult, St
         &mut st.session.machine,
         &read.checkpoint,
     );
-    // Spec 927 C1 — the flash stays with the machine across the restore, also on the error
-    // path (the held copy is dropped either way).
-    kawari_after_power_cycle_restore(st);
+    // Spec 927 — the flash rides in the dump (`kawariFlash`); an older dump keeps the
+    // machine's. Also on the error path: the held copy is dropped either way.
+    let carried = read.checkpoint.get("kawariFlash").is_some_and(|v| !v.is_null());
+    kawari_after_power_cycle_restore(st, carried);
     restored?;
 
     // Spec 793 — materialize the CART too (refine decision: cart also externalized).
@@ -29763,7 +29767,7 @@ mod kawari_c1_tests {
     }
 
     #[test]
-    fn a_dump_carries_kawari_and_the_flash_stays_with_the_machine() {
+    fn a_dump_carries_kawari_with_its_flash() {
         let st = state();
         on(&st);
         call(&st, "session/kawari_vram", json!({ "addr": 0x100, "bytes": [0x42] }));
@@ -29772,11 +29776,13 @@ mod kawari_c1_tests {
         let path = dir.join("k.c64re");
         call(&st, "snapshot/dump", json!({ "path": path.to_string_lossy() }));
         call(&st, "session/kawari_vram", json!({ "addr": 0x100, "bytes": [0x00] }));
+        call(&st, "session/kawari_images", json!({ "flash_data": base64_encode(&[0x55u8; 4]), "persist": true }));
         call(&st, "snapshot/undump", json!({ "path": path.to_string_lossy() }));
         let g = st.lock().unwrap();
         assert!(g.session.machine.kawari_enabled(), "the dump had a Kawari");
         assert_eq!(g.session.machine.kawari_read_vram(0x100), Some(0x42));
-        assert_eq!(&g.session.machine.kawari_flash_image().unwrap()[..4], &[0x99u8; 4], "the machine's flash came along");
+        assert_eq!(&g.session.machine.kawari_flash_image().unwrap()[..4], &[0x99u8; 4], "the dump's flash, not the file's");
+        assert_eq!(g.session.machine.kawari_images_dirty().map(|d| d.1), Some(true), "and it goes to the file");
         drop(g);
         let _ = std::fs::remove_dir_all(&dir);
     }

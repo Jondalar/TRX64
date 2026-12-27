@@ -13,9 +13,10 @@
 //! wrapper `cp` and the SPI master `spi` are serde fields), the settings EEPROM with its
 //! 2 KiB image and serial state (`eeprom_chip`, `M95160::to_bytes`), and the flash chip's
 //! serial state (`flash_serial`, `W25q16State::to_bytes`). The 2 MiB flash image is not in
-//! the node: it stays with the persisted file, as the GMod4's flash does (A2), and
-//! [`restore_node`] gives a blank one that the caller replaces with the machine's own
-//! (`c64re_snapshot`'s restore keeps the image across). A restored EEPROM is marked dirty,
+//! the node but beside it, as the checkpoint's top-level `kawariFlash` blob, pooled by the
+//! ring like `cartFlash`: [`restore_node`] gives a blank flash, and the caller puts the
+//! checkpoint's image on it ([`restore_flash`]) or, for a checkpoint written before the
+//! image rode in it, the machine's own ([`carry_flash`]). A restored EEPROM is marked dirty,
 //! as a cartridge EEPROM's restore is: the host writes it back.
 
 use super::*;
@@ -99,6 +100,19 @@ pub fn restore_video(node: &serde_json::Value, vic: &mut crate::vic::VicII) -> R
 
 /// The flash image goes on with the machine across a restore (see the module doc): move
 /// `old`'s image and its bookkeeping into the restored `k`, keeping `k`'s serial state.
+/// Put the checkpoint's flash image (`kawariFlash`) on a Kawari rebuilt by [`restore_node`].
+/// The serial state stays the node's. The image is dirty when the node says so, or when it
+/// differs from the flash the machine had (`old`, `None` = none), so the host writes the
+/// restored image to the flash file; an unchanged image writes nothing.
+pub fn restore_flash(k: &mut Kawari, img: &[u8], old: Option<&Kawari>) {
+    let mut st = k.flash.w25_snapshot();
+    k.flash.load_image(img);
+    st.dirty = st.dirty || old.map_or(true, |o| o.flash.image() != k.flash.image());
+    k.flash.w25_restore(&st);
+}
+
+/// A checkpoint without `kawariFlash` (written before the image rode in it): the machine's
+/// own image goes on, with the node's serial state.
 pub fn carry_flash(k: &mut Kawari, old: Option<&Kawari>) {
     if let Some(o) = old {
         let st = k.flash.w25_snapshot();

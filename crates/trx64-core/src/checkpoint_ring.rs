@@ -107,8 +107,11 @@ pub fn checkpoint_ring_max_entries(seconds: f64, cadence_frames: u64, nominal_fp
 /// needed to RE-ATTACH the drive on restore rides the checkpoint tree itself. It is
 /// pooled here exactly like the c64re media slots so identical disks across
 /// checkpoints are stored once (an unchanged disk over a rewind ring = one copy).
-const POOLED_BLOB_SLOTS: [&str; 4] =
-    ["driveDiskImage", "cartBytes", "cartFlash", "_ringDriveDiskBytes"];
+///
+/// `kawariFlash` (spec 927) is the Kawari's 2 MiB flash image: it changes only when a
+/// program writes the flash, so a whole ring of it is one copy.
+const POOLED_BLOB_SLOTS: [&str; 5] =
+    ["driveDiskImage", "cartBytes", "cartFlash", "_ringDriveDiskBytes", "kawariFlash"];
 
 /// runtime-checkpoint-ring.ts:46-58 — public, payload-free view of a ring entry.
 #[derive(Debug, Clone, PartialEq)]

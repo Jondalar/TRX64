@@ -532,16 +532,29 @@ fn a_checkpoint_round_trip_with_the_coprocessor_mid_instruction() {
 }
 
 #[test]
-fn a_machine_checkpoint_keeps_the_machines_own_flash_image() {
+fn a_machine_checkpoint_carries_the_flash_image() {
     let mut m = crate::Machine::new();
     m.set_kawari_with(true, None, Some(&[0x11; 16])).unwrap();
     let cp = crate::c64re_snapshot::capture_runtime_checkpoint(&m, "", "", None, None, None, None);
     let mut m2 = crate::Machine::new();
     m2.set_kawari_with(true, None, Some(&[0x22; 16])).unwrap();
     crate::c64re_snapshot::restore_runtime_checkpoint(&mut m2, &cp).unwrap();
-    assert_eq!(m2.kawari_flash_image().unwrap()[0], 0x22, "the flash stays with its file");
+    assert_eq!(m2.kawari_flash_image().unwrap()[0], 0x11, "the checkpoint's flash");
     assert_eq!(m2.kawari_eeprom_image(), m.kawari_eeprom_image());
-    assert_eq!(m2.kawari_images_dirty(), Some((true, false)), "a restored EEPROM is written back");
+    assert_eq!(m2.kawari_images_dirty(), Some((true, true)), "both are written back: the flash changed");
+
+    // The same image again writes nothing.
+    m2.kawari_clear_dirty();
+    crate::c64re_snapshot::restore_runtime_checkpoint(&mut m2, &cp).unwrap();
+    assert_eq!(m2.kawari_images_dirty(), Some((true, false)), "an unchanged flash is not written");
+
+    // A checkpoint from before the flash rode in it keeps the machine's own.
+    let mut old = cp.clone();
+    old.as_object_mut().unwrap().remove("kawariFlash");
+    let mut m3 = crate::Machine::new();
+    m3.set_kawari_with(true, None, Some(&[0x33; 16])).unwrap();
+    crate::c64re_snapshot::restore_runtime_checkpoint(&mut m3, &old).unwrap();
+    assert_eq!(m3.kawari_flash_image().unwrap()[0], 0x33);
 }
 
 // ── Machine images ──────────────────────────────────────────────────────────────────

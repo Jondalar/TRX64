@@ -58,7 +58,7 @@ mod video_tests;
 #[cfg(test)]
 mod tests_b3;
 
-pub use checkpoint::{capture_node, capture_video, carry_flash, restore_node, restore_video};
+pub use checkpoint::{capture_node, capture_video, carry_flash, restore_flash, restore_node, restore_video};
 pub use coproc::{CoprocStatus, CoprocWrapper};
 pub use spi::{blank_flash, SpiMaster};
 
@@ -341,9 +341,8 @@ pub struct Kawari {
     /// The settings EEPROM. Rides in the checkpoint node with its 2 KiB image.
     #[serde(skip)]
     pub eeprom: M95160,
-    /// The 2 MiB bitstream flash. Its serial state rides in the checkpoint node; the image
-    /// does not: it stays with the persisted file, as the GMod4's flash does (A2), and a
-    /// restore keeps the image the machine has.
+    /// The 2 MiB bitstream flash. Its serial state rides in the checkpoint node, the image
+    /// beside it as the checkpoint's `kawariFlash` blob (`checkpoint.rs`).
     #[serde(skip, default = "blank_flash")]
     pub flash: SpiFlash,
     /// The B3 clocks of the current cycle from `TAIL_START` on have run (at an access).
