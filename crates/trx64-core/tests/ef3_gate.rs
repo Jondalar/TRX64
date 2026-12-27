@@ -206,7 +206,7 @@ fn type_90_is_easyflash3_and_the_resolvers_know_it() {
     }
     // the neighbours did not move
     assert_eq!(resolve_cart_type("32").unwrap(), CartType::Forced(MapperType::EasyFlash));
-    assert_eq!(resolve_cart_type("87").unwrap(), CartType::Forced(MapperType::Gmod4));
+    assert_eq!(resolve_cart_type("91").unwrap(), CartType::Forced(MapperType::Gmod4));
     assert_eq!(resolve_cart_type("88").unwrap(), CartType::Forced(MapperType::C64MegaCart));
     assert_eq!(resolve_cart_type("ef").unwrap(), CartType::Forced(MapperType::EasyFlash));
     // a bank beyond slot 7 is refused, not dropped
