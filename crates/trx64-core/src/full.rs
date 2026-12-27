@@ -7,7 +7,7 @@
 //! oracle's `HeadlessMemoryBus` (memory-bus.ts) + `integrated-session.ts` run loop:
 //!
 //!   * PLA banking via the $00/$01 CPU port (LORAM/HIRAM/CHAREN) and the cartridge's
-//!     GAME/EXROM lines. 32-entry memconfig table (`build_memconfig_table`),
+//!     GAME/EXROM lines. memconfig table (`build_memconfig_table`),
 //!     selected each $00/$01 write and each line change. RAM $0000-$9FFF, BASIC $A000-$BFFF, IO/char $D000-$DFFF,
 //!     KERNAL $E000-$FFFF — per the live config.
 //!   * IO routing: VIC $D000-$D3FF, SID $D400-$D7FF (register shadow), colorRAM
@@ -65,7 +65,8 @@ pub struct MemConfig {
     pub bank_a: BankA,
     /// $E000-$FFFF: RAM / KERNAL / cart ROMH (ultimax).
     pub bank_e: BankE,
-    /// $A000-$BFFF maps BASIC ROM (= bank_a == Basic).
+    /// $A000-$BFFF maps BASIC ROM (= bank_a == Basic; with `bank_a == CartHi` it is what
+    /// shows where a fake-ultimax cartridge declines the window).
     pub basic: bool,
     /// $E000-$FFFF maps KERNAL ROM (= bank_e == Kernal).
     pub kernal: bool,
@@ -78,12 +79,24 @@ pub struct MemConfig {
     pub ultimax: bool,
 }
 
-/// Build the 32-entry memconfig table, the PLA as VICE's c64meminit.c maps it.
+/// Where the maps of a fake-ultimax cartridge start in the memconfig table: 8 entries,
+/// indexed by the port bits alone.
+pub const FAKE_ULTIMAX_MAPS: usize = 32;
+/// Entries of the memconfig table.
+pub const MEMCONFIGS: usize = FAKE_ULTIMAX_MAPS + 8;
+
+/// Build the memconfig table. Entries 0-31 are the PLA as VICE's c64meminit.c maps it.
 /// Index = LORAM|HIRAM<<1|CHAREN<<2|EXROM<<3|GAME<<4. The cart windows (cart_lo /
 /// cart_hi / cart_hi_ultimax) are set per ultimax / 16K-cart rules; the no-cart
 /// path (EXROM=GAME=1 ⇒ idx 0x18-0x1f, never ultimax, never cart) is the stock
 /// table.
-pub fn build_memconfig_table() -> [MemConfig; 32] {
+///
+/// Entries 32-39 are for a cartridge that holds the ULTIMAX lines only to get first refusal
+/// on its ROM windows (`CartMapper::fake_ultimax`, GMod4): the no-cart map of the same port
+/// bits with the three cartridge windows over it. The windows the cartridge does not drive
+/// stay as they are without it, and one it declines falls back to what `basic` and the port
+/// say (VICE `mem_read_without_ultimax`).
+pub fn build_memconfig_table() -> [MemConfig; MEMCONFIGS] {
     let mut table = [MemConfig {
         bank8: Bank8::Ram,
         bank_a: BankA::Ram,
@@ -93,8 +106,8 @@ pub fn build_memconfig_table() -> [MemConfig; 32] {
         io: false,
         char_rom: false,
         ultimax: false,
-    }; 32];
-    for (idx, entry) in table.iter_mut().enumerate() {
+    }; MEMCONFIGS];
+    for (idx, entry) in table.iter_mut().take(FAKE_ULTIMAX_MAPS).enumerate() {
         let loram = idx & 0x01 != 0;
         let hiram = idx & 0x02 != 0;
         let charen = idx & 0x04 != 0;
@@ -157,6 +170,15 @@ pub fn build_memconfig_table() -> [MemConfig; 32] {
             ultimax,
         };
     }
+    for port in 0..8 {
+        table[FAKE_ULTIMAX_MAPS + port] = MemConfig {
+            bank8: Bank8::CartLo,
+            bank_a: BankA::CartHi,
+            bank_e: BankE::CartHiUltimax,
+            kernal: false, // the cartridge is asked first
+            ..table[port | 0x18]
+        };
+    }
     table
 }
 
@@ -203,7 +225,7 @@ pub struct FullBus<'a> {
     pub pot: &'a mut crate::pot::PotLines,
     /// Live memconfig (selected by $00/$01 writes).
     pub config: MemConfig,
-    pub memconfig_table: &'a [MemConfig; 32],
+    pub memconfig_table: &'a [MemConfig; MEMCONFIGS],
     /// CPU-port latches.
     pub port_dir: u8,
     pub port_data: u8,
@@ -362,6 +384,7 @@ impl<'a> FullBus<'a> {
         };
         // ts:869 — idx = LORAM | HIRAM<<1 | CHAREN<<2 | EXROM<<3 | GAME<<4.
         let idx = (loram | (hiram << 1) | (charen << 2) | (exrom << 3) | (game << 4)) & 0x1f;
+        let idx = if self.cart_fake_ultimax() { FAKE_ULTIMAX_MAPS | port } else { idx };
         self.config = self.memconfig_table[idx];
     }
 
@@ -1117,7 +1140,12 @@ impl<'a> Bus for FullBus<'a> {
                     if let Some(v) = self.cart_read(addr) {
                         return v;
                     }
-                    self.ram[addr as usize]
+                    if self.config.basic {
+                        // Only a fake-ultimax cartridge that declined the window.
+                        self.basic_rom[(addr as usize) - 0xa000]
+                    } else {
+                        self.ram[addr as usize]
+                    }
                 } else if self.config.basic {
                     self.basic_rom[(addr as usize) - 0xa000]
                 } else if self.config.ultimax {
@@ -1128,11 +1156,7 @@ impl<'a> Bus for FullBus<'a> {
             }
             // $C000-$CFFF — ts:390-401: ultimax ⇒ open bus; else RAM.
             0xc000..=0xcfff => {
-                // Real ultimax leaves this window open. A fake-ultimax cartridge holds
-                // ULTIMAX only to get first refusal on the windows it DOES drive, and
-                // never drives this one — so it must read as if ultimax were not set
-                // (VICE: mem_read_without_ultimax).
-                if self.config.ultimax && !self.cart_fake_ultimax() {
+                if self.config.ultimax {
                     self.open_bus()
                 } else {
                     self.ram[addr as usize]
@@ -1354,7 +1378,7 @@ mod joystick_gate_tests {
         sid: &'a mut Sid6581,
         sid_trace: &'a mut crate::sid::SidTrace,
         sid_host: &'a mut crate::sid::SidHostAccess,
-        mct: &'a [MemConfig; 32],
+        mct: &'a [MemConfig; MEMCONFIGS],
         drive: &'a mut crate::drive::Drive1541,
         drive_b: &'a mut crate::drive::Drive1541,
         iec: &'a mut crate::iec::IecCore,

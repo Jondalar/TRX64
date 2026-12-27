@@ -660,7 +660,7 @@ pub struct Machine {
     /// Live PLA memconfig (recomputed on $00/$01 writes).
     pub memconfig: MemConfig,
     /// Pre-built 32-entry memconfig table (no-cart C64).
-    pub memconfig_table: [MemConfig; 32],
+    pub memconfig_table: [MemConfig; full::MEMCONFIGS],
     /// Whether the full machine is using separate ROM arrays (FullBus assembled).
     /// When true, `boot_from_dir` loads ROMs into the separate arrays AND leaves
     /// the DRAM fill under the ROM windows; when false (legacy), ROMs are copied
@@ -1270,6 +1270,9 @@ impl Machine {
     /// attachCartridge memconfig recompute, monitor-shell.ts:361).
     pub fn pla_index(&self) -> usize {
         let port = ((!self.port_dir | self.port_data) & 0x07) as usize;
+        if self.cartridge.as_ref().is_some_and(|c| c.fake_ultimax()) {
+            return full::FAKE_ULTIMAX_MAPS | port;
+        }
         let loram = port & 0x01;
         let hiram = (port >> 1) & 0x01;
         let charen = (port >> 2) & 0x01;
@@ -2834,7 +2837,11 @@ impl Machine {
                     if let Some(v) = self.cart_peek_byte(addr) {
                         return v;
                     }
-                    self.ram[addr as usize]
+                    if self.memconfig.basic {
+                        self.basic_rom[(addr as usize) - 0xa000]
+                    } else {
+                        self.ram[addr as usize]
+                    }
                 } else if self.memconfig.basic {
                     self.basic_rom[(addr as usize) - 0xa000]
                 } else {
@@ -2886,7 +2893,16 @@ impl Machine {
                 } else if matches!(self.memconfig.bank_e, full::BankE::CartHiUltimax) {
                     // ultimax ROMH at $E000-$FFFF — the cart's high CHIP image (the
                     // boot path an ultimax cart re-vectors through). Mirrors FullBus.
-                    self.cart_peek_byte(addr).unwrap_or(0xff)
+                    self.cart_peek_byte(addr).unwrap_or_else(|| {
+                        if self.memconfig.ultimax {
+                            0xff
+                        } else if (!self.port_dir | self.port_data) & 0x02 != 0 {
+                            // A fake-ultimax cartridge declined it: the normal map.
+                            self.kernal_rom[(addr as usize) - 0xe000]
+                        } else {
+                            self.ram[addr as usize]
+                        }
+                    })
                 } else {
                     self.ram[addr as usize]
                 }
