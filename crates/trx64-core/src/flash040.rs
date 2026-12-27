@@ -51,6 +51,10 @@ pub struct Flash040Type {
     /// uniform part. The sizes need not be equal, but together they must fill whole
     /// `sector_size` sectors exactly.
     pub boot_sectors: &'static [u32],
+    /// Non-uniform sectors of a top-boot part: the size in bytes of each boot sector up
+    /// to the end of the array, in address order, after the uniform sectors. Empty = no
+    /// boot sectors at the top. The same filling rule as `boot_sectors`.
+    pub top_boot_sectors: &'static [u32],
     /// PHI2 cycles a byte program stays busy (reads return DQ7 complement + DQ6
     /// toggle meanwhile). 0 = the program completes at once, as the AMD rows model it.
     pub program_cycles: u64,
@@ -74,6 +78,7 @@ pub const FLASH040_NORMAL: Flash040Type = Flash040Type {
     erase_sector_cycles: 2_000_000,
     erase_chip_cycles: 14_000_000,
     boot_sectors: &[],
+    top_boot_sectors: &[],
     program_cycles: 0,
 };
 
@@ -95,6 +100,7 @@ pub const FLASH040B: Flash040Type = Flash040Type {
     erase_sector_cycles: 1_000_000,
     erase_chip_cycles: 8_000_000,
     boot_sectors: &[],
+    top_boot_sectors: &[],
     program_cycles: 0,
 };
 
@@ -126,6 +132,7 @@ pub const FLASH040B_XL: Flash040Type = Flash040Type {
     erase_sector_cycles: 1_000_000,
     erase_chip_cycles: 8_000_000,
     boot_sectors: &[],
+    top_boot_sectors: &[],
     program_cycles: 0,
 };
 
@@ -151,11 +158,14 @@ pub const FLASH_MX29F016: Flash040Type = Flash040Type {
     erase_sector_cycles: 1_000_000,
     erase_chip_cycles: 8_000_000,
     boot_sectors: &[],
+    top_boot_sectors: &[],
     program_cycles: 0,
 };
 
 /// ts:563-569 — M29F160FT (FLASH040_TYPE_160, martinpiper fork) — C64MegaCart.
 /// 2MB, device id 0xd2 at addr 2, magic 0xaaa/0x555 mask 0xfff.
+/// Sectors: the Micron M29FxxxFT/B data sheet (Rev. C 5/18), Figure 2, top boot (byte mode):
+/// 31 blocks of 64K, then 32K at $1F0000, 8K at $1F8000, 8K at $1FA000, 16K at $1FC000.
 pub const FLASH040_160: Flash040Type = Flash040Type {
     manufacturer_id: 0x01,
     device_id: 0xd2,
@@ -173,6 +183,7 @@ pub const FLASH040_160: Flash040Type = Flash040Type {
     erase_sector_cycles: 1_000_000,
     erase_chip_cycles: 8_000_000,
     boot_sectors: &[],
+    top_boot_sectors: &[0x8000, 0x2000, 0x2000, 0x4000],
     program_cycles: 0,
 };
 
@@ -200,6 +211,7 @@ pub const FLASH800_CB: Flash040Type = Flash040Type {
     erase_sector_cycles: 700_000,
     erase_chip_cycles: 8_000_000,
     boot_sectors: &[0x4000, 0x2000, 0x2000, 0x8000],
+    top_boot_sectors: &[],
     program_cycles: 0,
 };
 
@@ -239,6 +251,7 @@ pub const FLASH_MX29LV640EB: Flash040Type = Flash040Type {
     erase_sector_cycles: 500_000,
     erase_chip_cycles: 45_000_000,
     boot_sectors: &[0x2000; 8],
+    top_boot_sectors: &[],
     program_cycles: 9,
 };
 
@@ -385,6 +398,14 @@ impl Flash040 {
     fn magic2(&self, addr: u32) -> bool {
         (addr & self.t.magic2_mask) == self.t.magic2_addr
     }
+    /// Address of the first top boot sector; the array size on a part without them.
+    fn top_boot_start(&self) -> u32 {
+        self.t.size - self.t.top_boot_sectors.iter().sum::<u32>()
+    }
+    /// Number of `sector_size` sectors between the bottom and the top boot sectors.
+    fn uniform_sectors(&self) -> u32 {
+        (self.top_boot_start() - self.t.boot_sectors.iter().sum::<u32>()) / self.t.sector_size
+    }
     fn sector_num(&self, addr: u32) -> u32 {
         let mut end = 0;
         for (i, size) in self.t.boot_sectors.iter().enumerate() {
@@ -394,8 +415,18 @@ impl Flash040 {
             }
         }
         // Uniform sectors follow the boot sectors, which fill whole uniform sectors.
-        self.t.boot_sectors.len() as u32 + ((addr & self.t.sector_mask) >> self.t.sector_shift)
-            - (end >> self.t.sector_shift)
+        let first = self.t.boot_sectors.len() as u32;
+        let top = self.top_boot_start();
+        if addr >= top {
+            let mut end = top;
+            for (i, size) in self.t.top_boot_sectors.iter().enumerate() {
+                end += size;
+                if addr < end {
+                    return first + self.uniform_sectors() + i as u32;
+                }
+            }
+        }
+        first + ((addr & self.t.sector_mask) >> self.t.sector_shift) - (end >> self.t.sector_shift)
     }
 
     /// ts:627-658 / vice:213-259 — erase_alarm_handler applied LAZILY for every
@@ -644,14 +675,21 @@ impl Flash040 {
     /// ts:788-793 / vice:152-162 — erase one sector to 0xFF.
     fn erase_sector(&mut self, sector: u32) {
         let boot = self.t.boot_sectors;
+        let top = self.t.top_boot_sectors;
         let n = sector as usize;
-        let (start, size) = match boot.get(n) {
-            Some(&size) => (boot[..n].iter().sum::<u32>() as usize, size as usize),
-            None => (
-                (boot.iter().sum::<u32>() + (sector - boot.len() as u32) * self.t.sector_size) as usize,
-                self.t.sector_size as usize,
-            ),
+        let first_top = boot.len() + self.uniform_sectors() as usize;
+        let (start, size) = if n < boot.len() {
+            (boot[..n].iter().sum::<u32>(), boot[n])
+        } else if n >= first_top && n - first_top < top.len() {
+            let i = n - first_top;
+            (self.top_boot_start() + top[..i].iter().sum::<u32>(), top[i])
+        } else {
+            (
+                boot.iter().sum::<u32>() + (sector - boot.len() as u32) * self.t.sector_size,
+                self.t.sector_size,
+            )
         };
+        let (start, size) = (start as usize, size as usize);
         let end = (start + size).min(self.data.len());
         if start < self.data.len() {
             self.data[start..end].fill(0xff);
