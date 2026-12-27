@@ -242,6 +242,63 @@ fn reset_clears_control_but_deliberately_not_the_banking_registers() {
     assert_eq!(m.read(0x8000, &bi(CFG7), 0), Some(6), "bank register survived the reset");
 }
 
+// ── the whole machine: what the CPU sees around the three ROM windows ─────────────
+
+/// The cartridge pulls GAME/EXROM only for the windows it drives. Everywhere else, and
+/// in a window it declines, the CPU has the normal C64 map (VICE:
+/// `mem_read_without_ultimax` / `mem_store_without_ultimax`).
+#[test]
+fn the_cpu_has_the_normal_map_outside_the_rom_windows() {
+    use trx64_core::Machine;
+    // The program sits in the upper half of bank 0, which is $E000 and also $A000.
+    #[rustfmt::skip]
+    let code: &[u8] = &[
+        0x78,                               // sei
+        0xa9, 0x2f, 0x85, 0x00,             // lda #$2f, sta $00
+        0xa9, 0x37, 0x85, 0x01,             // lda #$37, sta $01
+        0xad, 0x00, 0xa0, 0x8d, 0x00, 0x04, // lda $a000, sta $0400: the cartridge
+        0xa9, 0x5a,                         // lda #$5a
+        0x8d, 0x34, 0x12, 0xad, 0x34, 0x12, 0x8d, 0x01, 0x04, // $1234: RAM
+        0xa9, 0x5b,
+        0x8d, 0x00, 0xc1, 0xad, 0x00, 0xc1, 0x8d, 0x02, 0x04, // $C100: RAM
+        0xa9, 0x5c,
+        0x8d, 0x10, 0xa0,                   // sta $a010: the RAM under the ROM
+        0xa9, 0x34, 0x85, 0x01,             // lda #$34, sta $01: no I/O, no BASIC
+        0xad, 0x10, 0xa0, 0x8d, 0x03, 0x04, // lda $a010: RAM
+        0xa9, 0x5d,
+        0x8d, 0x00, 0xd1, 0xad, 0x00, 0xd1, 0x8d, 0x04, 0x04, // $D100: RAM
+        0xa9, 0x37, 0x85, 0x01,
+        0xa9, 0x04, 0x8d, 0x04, 0xde,       // sta $de04: $A000 ROM off
+        0xad, 0x10, 0xa0, 0x8d, 0x05, 0x04, // lda $a010: BASIC
+        0xa9, 0xff, 0x8d, 0x06, 0x04,       // done
+    ];
+    let mut rom = vec![0xff; 0x2000];
+    rom[..code.len()].copy_from_slice(code);
+    let end = 0xe000 + code.len() as u16;
+    rom[code.len()..code.len() + 3].copy_from_slice(&[0x4c, end as u8, (end >> 8) as u8]);
+    rom[0x1ffc..0x1ffe].copy_from_slice(&[0x00, 0xe0]);
+    let crt = build_crt(HW_GMOD4, 1, 0, "GMOD4", &[(0, 0x8000, vec![0x80; 0x2000]), (1, 0x8000, rom)]);
+
+    let mut m = Machine::new();
+    m.basic_rom[0x10] = 0xba;
+    m.attach_cart_from_bytes(&crt, "gmod4").expect("attach");
+    m.cold_reset();
+    m.run_for_full_capped(2000, 2000, &mut trx64_core::NullSink, |_, _, _, _, _, _, _| {});
+    assert_eq!(m.ram[0x0406], 0xff, "the program ran to its end");
+    assert_eq!(m.ram[0x0400], 0x78, "$A000 = the cartridge ROM");
+    assert_eq!(m.ram[0x0401], 0x5a, "$1000-$7FFF = RAM");
+    assert_eq!(m.ram[0x0402], 0x5b, "$C000-$CFFF = RAM");
+    assert_eq!(m.ram[0x0403], 0x5c, "a store to $A000 reaches the RAM, and $01=$34 shows it");
+    assert_eq!(m.ram[0x0404], 0x5d, "$D000 = RAM with $01=$34");
+    assert_eq!(m.ram[0x0405], 0xba, "$A000 = BASIC when the cartridge declines it");
+
+    // The monitor's side-effect-free read shows the same bytes as the CPU.
+    assert_eq!((m.read_full(0xa010), m.read_full(0xe000)), (0xba, 0x78));
+    m.kernal_rom[0x20] = 0xe5;
+    m.write_full(0xde04, 0x08); // $A000 on, $E000 off
+    assert_eq!((m.read_full(0xa000), m.read_full(0xe020)), (0x78, 0xe5));
+}
+
 // ── the bit-banged SPI path, end to end ──────────────────────────────────────────
 
 /// One SPI byte through the CONTROL register, mirroring the vendor's `spi_write_byte` /
