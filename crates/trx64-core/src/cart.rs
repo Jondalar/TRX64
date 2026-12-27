@@ -1004,6 +1004,73 @@ fn build_linear_chip_data(
     result
 }
 
+/// The CHIP load address of the GMod2's EEPROM.
+const GMOD2_EEPROM_LOAD: u16 = 0xde00;
+
+/// A CHIP packet of a `.crt`; `data` is where its contents are in the file.
+struct CrtChip {
+    bank: usize,
+    load: u16,
+    data: std::ops::Range<usize>,
+}
+
+/// The CHIP packets of a `.crt`, in file order. A raw `.bin` has none.
+fn crt_chips(crt: &[u8]) -> impl Iterator<Item = CrtChip> + '_ {
+    let mut at = if is_crt(crt) { read_u32_be(crt, 0x10) as usize } else { crt.len() };
+    std::iter::from_fn(move || {
+        if at + 0x10 > crt.len() || &crt[at..at + 4] != b"CHIP" {
+            return None;
+        }
+        let size = read_u16_be(crt, at + 14) as usize;
+        let data = at + 0x10..(at + 0x10 + size).min(crt.len());
+        let chip = CrtChip { bank: read_u16_be(crt, at + 10) as usize, load: read_u16_be(crt, at + 12), data };
+        at += (read_u32_be(crt, at + 4) as usize).max(0x10 + size);
+        Some(chip)
+    })
+}
+
+fn push_chip(crt: &mut Vec<u8>, chip_type: u16, bank: u16, load: u16, data: &[u8]) {
+    crt.extend_from_slice(b"CHIP");
+    crt.extend_from_slice(&(0x10 + data.len() as u32).to_be_bytes());
+    crt.extend_from_slice(&chip_type.to_be_bytes());
+    crt.extend_from_slice(&bank.to_be_bytes());
+    crt.extend_from_slice(&load.to_be_bytes());
+    crt.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    crt.extend_from_slice(data);
+}
+
+/// The live flash as the raw `.bin` it was attached from. The file keeps its length unless
+/// something was programmed behind its end; then it grows by whole banks.
+fn save_bin(raw: &[u8], flash: &[u8], bank_size: usize) -> Vec<u8> {
+    let used = flash.iter().rposition(|&b| b != 0xff).map_or(0, |i| i + 1);
+    let len = used.next_multiple_of(bank_size).max(raw.len()).min(flash.len());
+    flash[..len].to_vec()
+}
+
+/// The live flash of a cartridge with 8K banks at `$8000`, in the file it was attached from.
+/// In a `.crt` the header and the CHIP packets stay and get the live data; a bank that no
+/// packet covers and that is not blank gets a flash packet at the end, so nothing is lost.
+fn save_roml_banks(raw: &[u8], flash: &[u8]) -> Vec<u8> {
+    if !is_crt(raw) {
+        return save_bin(raw, flash, 0x2000);
+    }
+    let mut out = raw.to_vec();
+    let banks = flash.len() / 0x2000;
+    let mut covered = vec![false; banks];
+    for chip in crt_chips(raw).filter(|c| c.load == 0x8000 && c.bank < banks) {
+        let n = chip.data.len().min(0x2000);
+        let bank = chip.bank * 0x2000;
+        out[chip.data][..n].copy_from_slice(&flash[bank..bank + n]);
+        covered[chip.bank] = true;
+    }
+    for (bank, data) in flash.chunks_exact(0x2000).enumerate() {
+        if !covered[bank] && data.iter().any(|&b| b != 0xff) {
+            push_chip(&mut out, 2, bank as u16, 0x8000, data);
+        }
+    }
+    out
+}
+
 // ── BaseMapper + the read-only mapper families ──────────────────────────────
 
 /// ts:320-421 — BaseMapper. The shared bank store + the pure-array-index read.
@@ -1731,6 +1798,13 @@ impl CartMapper for EasyFlashMapper {
     /// CHIP packet, ordered by bank, ROML before ROMH, so no programmed half is
     /// lost.
     fn crt_image(&mut self, clk: u64) -> Option<Vec<u8>> {
+        if !is_crt(&self.image.raw_bytes) {
+            // A raw `.bin` has ROML and ROMH of a bank one after the other.
+            let lo = self.lo_flash.get_data(clk).to_vec();
+            let hi = self.hi_flash.get_data(clk);
+            let flat: Vec<u8> = lo.chunks(0x2000).zip(hi.chunks(0x2000)).flat_map(|(l, h)| [l, h].concat()).collect();
+            return Some(save_bin(&self.image.raw_bytes, &flat, 0x4000));
+        }
         let orig = &self.image.raw_bytes;
         if orig.len() < 0x40 {
             return None;
@@ -1851,10 +1925,16 @@ pub struct Gmod2Mapper {
     eeprom_clock: u8,
     flash: Flash040,
     eeprom: M93c86,
+    /// The file it was attached from, for the save-back.
+    raw_bytes: std::sync::Arc<Vec<u8>>,
 }
 
 impl Gmod2Mapper {
     pub fn new(image: &ParsedCartridgeImage) -> Self {
+        let mut eeprom = M93c86::new();
+        if let Some(data) = crt_chips(&image.raw_bytes).find(|c| c.load == GMOD2_EEPROM_LOAD).map(|c| c.data) {
+            eeprom.load_data(&image.raw_bytes[data]);
+        }
         Gmod2Mapper {
             current_bank: 0,
             register: 0,
@@ -1867,7 +1947,8 @@ impl Gmod2Mapper {
                 "gmod2",
                 FLASH040_NORMAL,
             ),
-            eeprom: M93c86::new(),
+            eeprom,
+            raw_bytes: std::sync::Arc::new(image.raw_bytes.clone()),
         }
     }
 
@@ -2032,6 +2113,38 @@ impl CartMapper for Gmod2Mapper {
             self.eeprom.load_data(&bytes[flash_len..]);
         }
     }
+    /// The flash like every 8K-bank cartridge, and the EEPROM in a CHIP packet of its own at
+    /// `$DE00`. A raw `.bin` has no place for the EEPROM: only the flash is saved there.
+    ///
+    /// A `.crt` that gets a new packet gets all 64 banks, in order, and the EEPROM last: VICE
+    /// refuses a packet that is not an 8K flash bank but stops reading after 64, and its
+    /// cartconv goes by the order of the packets, not by their bank numbers.
+    fn crt_image(&mut self, clk: u64) -> Option<Vec<u8>> {
+        let flash = self.flash.get_data(clk);
+        let mut out = save_roml_banks(&self.raw_bytes, flash);
+        if !is_crt(&out) {
+            return Some(out);
+        }
+        let eeprom = self.eeprom.get_data();
+        let packet = crt_chips(&out).find(|c| c.load == GMOD2_EEPROM_LOAD).map(|c| c.data);
+        let new_eeprom = packet.is_none() && eeprom.iter().any(|&b| b != 0xff);
+        if new_eeprom || out.len() > self.raw_bytes.len() {
+            let mut all = self.raw_bytes.to_vec();
+            for bank in 0..64 {
+                if !crt_chips(&self.raw_bytes).any(|c| c.load == 0x8000 && c.bank == bank) {
+                    push_chip(&mut all, 2, bank as u16, 0x8000, &[0xff; 0x2000]);
+                }
+            }
+            out = save_roml_banks(&all, flash);
+        }
+        if let Some(data) = packet {
+            let n = data.len().min(eeprom.len());
+            out[data][..n].copy_from_slice(&eeprom[..n]);
+        } else if new_eeprom {
+            push_chip(&mut out, 3, 0, GMOD2_EEPROM_LOAD, eeprom);
+        }
+        Some(out)
+    }
 }
 
 /// ts:1060-1137 — MegabyterMapper. Protovision MegaByter: 1MB MX29F800CB flash
@@ -2043,6 +2156,8 @@ pub struct MegabyterMapper {
     register00: u8, // bank
     register02: u8, // mode (bits 0-1) + LED (bit 7)
     flash: Flash040,
+    /// The file it was attached from, for the save-back.
+    raw_bytes: std::sync::Arc<Vec<u8>>,
 }
 
 impl MegabyterMapper {
@@ -2055,6 +2170,7 @@ impl MegabyterMapper {
                 "megabyter",
                 FLASH800_CB,
             ),
+            raw_bytes: std::sync::Arc::new(image.raw_bytes.clone()),
         }
     }
     fn flash_offset(&self, address: u16) -> u32 {
@@ -2173,6 +2289,9 @@ impl CartMapper for MegabyterMapper {
     }
     fn set_writable_image(&mut self, bytes: &[u8]) {
         self.flash.load_data(bytes);
+    }
+    fn crt_image(&mut self, clk: u64) -> Option<Vec<u8>> {
+        Some(save_roml_banks(&self.raw_bytes, self.flash.get_data(clk)))
     }
 }
 
@@ -2320,6 +2439,9 @@ impl CartMapper for TwoMegabyterMapper {
     /// (ROML or ROMH of a bank) that no packet covers and is not all $FF (programmed at
     /// runtime) is appended as a new flash CHIP packet, so no programmed half is lost.
     fn crt_image(&mut self, clk: u64) -> Option<Vec<u8>> {
+        if !is_crt(&self.image.raw_bytes) {
+            return Some(save_bin(&self.image.raw_bytes, self.flash.get_data(clk), 0x4000));
+        }
         let orig = &self.image.raw_bytes;
         if orig.len() < 0x40 {
             return None;
@@ -2421,6 +2543,8 @@ pub struct C64MegaCartMapper {
     bank: u16, // 14-bit ROML bank: bits 0-7 via $DE00, bits 8-13 via $DF00
     mode: C64MegaCartMode,
     flash: Flash040,
+    /// The file it was attached from, for the save-back.
+    raw_bytes: std::sync::Arc<Vec<u8>>,
 }
 
 impl C64MegaCartMapper {
@@ -2433,6 +2557,7 @@ impl C64MegaCartMapper {
                 "c64megacart",
                 FLASH040_160,
             ),
+            raw_bytes: std::sync::Arc::new(image.raw_bytes.clone()),
         }
     }
     /// c64megacart.c — (addr & $1FFF) + (roml_bank << 13). Same for ROML ($8000)
@@ -2570,6 +2695,9 @@ impl CartMapper for C64MegaCartMapper {
     }
     fn set_writable_image(&mut self, bytes: &[u8]) {
         self.flash.load_data(bytes);
+    }
+    fn crt_image(&mut self, clk: u64) -> Option<Vec<u8>> {
+        Some(save_roml_banks(&self.raw_bytes, self.flash.get_data(clk)))
     }
 }
 
