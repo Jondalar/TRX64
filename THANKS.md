@@ -46,6 +46,15 @@ the chip did, named after the literature vicspector builds on: Linus Åkesson's
 [MISC notes](https://www.linusakesson.net/scene/lunatico/misc.php), and Christian Bauer's
 [VIC-II article](https://ist.uwaterloo.ca/~schepers/MJK/ascii/VIC-Article.txt). Thank you.
 
+## Randy Rossi and Arlet Ottens — the Kawari VIC-II
+
+The Kawari VIC-II follows Randy Rossi's [vicii-kawari](https://github.com/randyrossi/vicii-kawari)
+— its Verilog where the two disagree — and his VICE fork
+[vicii-kawari-vice](https://github.com/randyrossi/vicii-kawari-vice) (GPL-2.0-or-later) for the
+structure and the names. The co-processor is a translation of Arlet Ottens'
+[verilog-6502](https://github.com/Arlet/verilog-6502), as Kawari carries it; its licence notice
+is kept in `crates/trx64-core/src/kawari_cpu.rs`.
+
 ## The C64 scene & primary sources
 
 Thanks to the Commodore 64 community — crackers, demosceners, and documenters —

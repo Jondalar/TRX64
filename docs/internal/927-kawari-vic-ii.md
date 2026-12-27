@@ -1,14 +1,15 @@
 # 927 — Kawari VIC-II
 
-**Status:** IN PROGRESS (2026-12-27) — every decision in §5 taken, everything built on branch
-`spec-927-kawari`: the core (switch, state, dispatcher, register file, math, ports, overlay, IRQ
-bit 4, engines and DMA, reset, checkpoint/ring/delta ring), the picture (hires fetch and badline
-gate, modes 0–4, RGB per pixel, enhanced MC chars and sprites, collisions, the 1040/768 frame),
-the co-processor (Arlet's 6502 in `kawari_cpu.rs` behind the `videoram_cpu.v` wrapper), the
-EEPROM and the W25Q16 flash with their image files, the dump with the flash image, the doors
-(daemon verbs, RGB stream, web player, FFI, CLI) and the monitor (§5.10: the co-processor as a
-debug target, VRAM watchpoints, the VIC tools in the 768-wide frame). Open: the owner's test, and
-the gaps listed for the owner (`rstep` for the co-processor refuses by name until decided).
+**Status:** BUILT (2026-12-27), on main — every decision in §5 taken and built: the core (switch,
+state, dispatcher, register file, math, ports, overlay, IRQ bit 4, engines and DMA, reset,
+checkpoint/ring/delta ring), the picture (hires fetch and badline gate, modes 0–4, RGB per pixel,
+enhanced MC chars and sprites, collisions, the 1040/768 frame), the co-processor (Arlet's 6502
+in `kawari_cpu.rs` behind the `videoram_cpu.v` wrapper), the EEPROM and the W25Q16 flash with
+their image files, the dump with the flash image, the doors (daemon verbs, RGB stream, web
+player, FFI, CLI) and the monitor (§5.10: the co-processor as a debug target, VRAM watchpoints,
+the VIC tools in the 768-wide frame). Open before it is archived: the owner's test, and the gaps
+the build reported, each the owner's decision (`rstep` for the co-processor refuses by name
+until decided).
 **Source:** owner, 2026-12-27: "Ich möchte, dass wir Kawari in vollem Umfang supporten … Neuer
 Bildpfad dazu, I/O register, Coprozessor".
 **Kawari is a TRX64 feature:** a setting of the machine in TRX64 itself, not a separate build or
