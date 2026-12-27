@@ -36,6 +36,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// runtime-checkpoint-ring.ts:78 — `RAM_BYTES = 0x10000` (64 KiB).
@@ -69,7 +70,17 @@ pub const ANCHOR_BYTES_ESTIMATE: u64 = 100 * 1024;
 /// room. The budget is a SAFETY CEILING, so it must never be the thing that decides the
 /// window — the entry cap is.
 pub fn checkpoint_ring_budget_for(max_entries: u64) -> u64 {
-    (max_entries.max(1) + 16) * ANCHOR_BYTES_ESTIMATE
+    checkpoint_ring_budget_for_anchor(max_entries, ANCHOR_BYTES_ESTIMATE)
+}
+
+/// Spec 927 — an anchor of a machine with Kawari on also carries the 64 KiB video RAM
+/// (`kawari.vram`, a second raw slot), Kawari's register state, the co-processor and the
+/// settings EEPROM's 2 KiB (base64 in the node). The 2 MiB flash image is not in it.
+pub const ANCHOR_BYTES_ESTIMATE_KAWARI: u64 = ANCHOR_BYTES_ESTIMATE + RAM_BYTES + 8 * 1024;
+
+/// [`checkpoint_ring_budget_for`] for an anchor of `anchor_bytes`.
+pub fn checkpoint_ring_budget_for_anchor(max_entries: u64, anchor_bytes: u64) -> u64 {
+    (max_entries.max(1) + 16) * anchor_bytes
 }
 
 /// Spec 772 — max LIVE entries the ring retains = `ceil(seconds / (cadenceFrames/fps))`
@@ -97,8 +108,11 @@ pub fn checkpoint_ring_max_entries(seconds: f64, cadence_frames: u64, nominal_fp
 /// needed to RE-ATTACH the drive on restore rides the checkpoint tree itself. It is
 /// pooled here exactly like the c64re media slots so identical disks across
 /// checkpoints are stored once (an unchanged disk over a rewind ring = one copy).
-const POOLED_BLOB_SLOTS: [&str; 4] =
-    ["driveDiskImage", "cartBytes", "cartFlash", "_ringDriveDiskBytes"];
+///
+/// `kawariFlash` (spec 927) is the Kawari's 2 MiB flash image: it changes only when a
+/// program writes the flash, so a whole ring of it is one copy.
+const POOLED_BLOB_SLOTS: [&str; 5] =
+    ["driveDiskImage", "cartBytes", "cartFlash", "_ringDriveDiskBytes", "kawariFlash"];
 
 /// runtime-checkpoint-ring.ts:46-58 — public, payload-free view of a ring entry.
 #[derive(Debug, Clone, PartialEq)]
@@ -181,6 +195,8 @@ struct RingEntry {
     /// capture and never hit. Media is the opposite (unchanged across a whole ring) and
     /// stays pooled.
     raw: Vec<(&'static str, Vec<u8>)>,
+    /// Spec 927 — slab slots this entry holds ([`slots_of`]).
+    slots: u64,
 }
 
 /// Spec 807 §4.3 — payload paths whose `{ $ta }` blob is moved out of the JSON tree
@@ -190,11 +206,26 @@ struct RingEntry {
 /// only on an explicit full `checkpoint/capture` (the per-frame producers omit them
 /// entirely since Spec 807 §4.1) — but when they are there they are 216 KiB each, so
 /// they are worth the same treatment.
-const RAW_SLOTS: [&str; 3] = [
+///
+/// `kawari.vram` (spec 927) is there only when the machine has Kawari on; it takes a
+/// second slot of the slab (see [`slots_of`]). `kawari.fb` / `kawari.fbStable` are
+/// Kawari's two RGB frames (1040 × 312 × 3 = 973,440 bytes each): like the VIC's
+/// framebuffers they come only with an explicit full capture — every per-frame anchor
+/// omits them (Spec 807 §4.1) — and are held raw, charged at their real length, so the
+/// anchor estimate the byte bound is sized from does not include them.
+const RAW_SLOTS: [&str; 6] = [
     "ram",
     "vicPresentation.literalPortFb",
     "vicPresentation.literalPortFbStable",
+    "kawari.vram",
+    "kawari.fb",
+    "kawari.fbStable",
 ];
+
+/// Spec 927 — the slots an entry holds: one for RAM, one more for Kawari's VRAM.
+fn slots_of(raw: &[(&'static str, Vec<u8>)]) -> u64 {
+    1 + raw.iter().any(|(p, _)| *p == "kawari.vram") as u64
+}
 
 /// Read a `RAW_SLOTS` path out of a payload tree (one level of nesting).
 fn raw_slot_get<'a>(payload: &'a Value, path: &str) -> Option<&'a Value> {
@@ -275,6 +306,13 @@ pub struct RuntimeCheckpointRing {
     /// runtime-checkpoint-ring.ts:161 — content-addressed disk-image pool.
     disk_pool: HashMap<String, PooledBlob>,
     disk_pool_bytes: u64,
+    /// Spec 927 — the anchor size the byte bound is sized for: the default, or the
+    /// bigger Kawari anchor once one was captured (it carries the VRAM).
+    anchor_bytes: u64,
+    /// The hash each pooled slot last pooled under. A blob equal to that pool entry is
+    /// found by one comparison instead of a SHA-256 over all of it: a cartridge's flash
+    /// (up to 16 MiB) is the same in almost every anchor.
+    blob_memo: HashMap<&'static str, String>,
 }
 
 impl RuntimeCheckpointRing {
@@ -304,6 +342,8 @@ impl RuntimeCheckpointRing {
             seq: 0,
             disk_pool: HashMap::new(),
             disk_pool_bytes: 0,
+            anchor_bytes: ANCHOR_BYTES_ESTIMATE,
+            blob_memo: HashMap::new(),
         }
     }
 
@@ -325,7 +365,7 @@ impl RuntimeCheckpointRing {
         // Grow the byte bound with the entry cap. Eviction fires on whichever bound hits
         // first, so leaving the budget behind would mean asking for sixty seconds and
         // quietly getting ten — the cap says 3000, the slab says 512, and the slab wins.
-        let want_budget = checkpoint_ring_budget_for(self.max_entries);
+        let want_budget = checkpoint_ring_budget_for_anchor(self.max_entries, self.anchor_bytes);
         if want_budget > self.budget_bytes {
             let extra = (want_budget - self.budget_bytes) / SLOT_BYTES;
             let base = self.slot_count;
@@ -442,10 +482,27 @@ impl RuntimeCheckpointRing {
     /// size, or the ring is full and every entry is pinned.
     pub fn capture(
         &mut self,
-        mut payload: Value,
+        payload: Value,
         frame: u64,
         cycles: u64,
     ) -> Result<RuntimeCheckpointRef, String> {
+        self.capture_with_blobs(payload, frame, cycles, &[])
+    }
+
+    /// [`capture`](Self::capture) with pooled blobs handed over raw beside the payload,
+    /// as `(slot, bytes)` for slots the payload leaves null: the stored entry is the one
+    /// `capture` stores with those blobs inside the tree, without encoding them to base64
+    /// and decoding them again. `slot` must be one of `POOLED_BLOB_SLOTS`.
+    pub fn capture_with_blobs(
+        &mut self,
+        mut payload: Value,
+        frame: u64,
+        cycles: u64,
+        blobs: &[(&'static str, &[u8])],
+    ) -> Result<RuntimeCheckpointRef, String> {
+        if let Some((slot, _)) = blobs.iter().find(|(s, _)| !POOLED_BLOB_SLOTS.contains(s)) {
+            return Err(format!("[checkpoint] capture: {slot} is not a pooled slot"));
+        }
         // Validate the big buffers up front (before mutating any ring state).
         // The TRX64 checkpoint stores `ram` as a `{ $ta }`-tagged base64 blob;
         // decode just the length to validate (cheap; ts validates `ram.length`).
@@ -477,10 +534,27 @@ impl RuntimeCheckpointRing {
                 ));
             }
         }
+        // Spec 927 B2 — Kawari's RGB frames, likewise optional and of one size.
+        for path in ["kawari.fb", "kawari.fbStable"] {
+            if let Some(n) = ta_len(raw_slot_get(&payload, path)) {
+                if n != crate::kawari::video::KW_FB_BYTES {
+                    return Err(format!(
+                        "[checkpoint] capture: {path} must be {} bytes, got {n}",
+                        crate::kawari::video::KW_FB_BYTES
+                    ));
+                }
+            }
+        }
 
         // Acquire a slot (evict the oldest unpinned entry if full). This may fail
         // when every entry is pinned — error out before mutating the payload/pool.
-        let slot_idx = self.acquire_slot()?;
+        // Spec 927 — a Kawari anchor holds a second slot (its VRAM). The first one grows
+        // the byte bound to the bigger anchor, so the slab never decides the window.
+        let kawari_anchor = ta_len(raw_slot_get(&payload, "kawari.vram")).unwrap_or(0) > 0;
+        if kawari_anchor {
+            self.grow_for_anchor(ANCHOR_BYTES_ESTIMATE_KAWARI);
+        }
+        let slot_idx = self.acquire_slots(1 + kawari_anchor as u64)?;
 
         // Extract pooled media blobs (content-addressed dedup). For each pooled
         // slot holding a non-empty `{ $ta }` blob: hash it, refcount/insert into
@@ -489,18 +563,19 @@ impl RuntimeCheckpointRing {
         for slot in POOLED_BLOB_SLOTS {
             if let Some(bytes) = ta_decode(payload.get(slot)) {
                 if !bytes.is_empty() {
-                    let hash = sha256_hex(&bytes);
-                    match self.disk_pool.get_mut(&hash) {
-                        Some(p) => p.refs += 1,
-                        None => {
-                            let len = bytes.len() as u64;
-                            self.disk_pool.insert(hash.clone(), PooledBlob { bytes, refs: 1 });
-                            self.disk_pool_bytes += len;
-                        }
-                    }
+                    let hash = self.pool_blob(slot, Cow::Owned(bytes));
                     blob_hashes.insert(slot.to_string(), hash);
                     payload[slot] = Value::Null; // stored entry keeps only the hash ref
                 }
+            }
+        }
+        for &(slot, bytes) in blobs {
+            if !bytes.is_empty() {
+                let hash = self.pool_blob(slot, Cow::Borrowed(bytes));
+                if let Some(old) = blob_hashes.insert(slot.to_string(), hash) {
+                    self.release_disk_image(Some(&old));
+                }
+                payload[slot] = Value::Null;
             }
         }
 
@@ -547,11 +622,13 @@ impl RuntimeCheckpointRing {
         // accounting (free_slots) consistent with the TS for the stats contract.
         let _ = slot_idx;
         let _ = (fb_len, fb_stable_len); // validated above; no longer part of the size
+        let slots = slots_of(&raw);
         self.entries.push(RingEntry {
             r: r.clone(),
             payload: payload_bytes,
             blob_hashes,
             raw,
+            slots,
         });
         Ok(r)
     }
@@ -561,7 +638,7 @@ impl RuntimeCheckpointRing {
     /// count OR the max-entries cap. The cap keeps the LIVE entry count ≤ max_entries
     /// after this capture (the ring is the short UI-scrub buffer; deep history = the
     /// recorder). Pinned entries are exempt from both bounds.
-    fn acquire_slot(&mut self) -> Result<u64, String> {
+    fn acquire_slots(&mut self, n: u64) -> Result<u64, String> {
         // Spec 772 — entry-count cap: evict oldest-unpinned until adding one more keeps
         // the live count ≤ max_entries. (No-op when max_entries == u64::MAX.)
         while (self.entries.len() as u64) + 1 > self.max_entries {
@@ -571,7 +648,7 @@ impl RuntimeCheckpointRing {
             }
         }
         // Byte-budget bound: a full slab evicts the oldest unpinned entry to free a slot.
-        if self.free_slots.is_empty() {
+        while (self.free_slots.len() as u64) < n {
             let idx = self.entries.iter().position(|e| !e.r.pinned);
             match idx {
                 Some(i) => self.remove_entry_at(i),
@@ -583,7 +660,31 @@ impl RuntimeCheckpointRing {
                 }
             }
         }
-        Ok(self.free_slots.pop().unwrap())
+        let mut first = 0;
+        for _ in 0..n {
+            first = self.free_slots.pop().unwrap();
+        }
+        Ok(first)
+    }
+
+    /// Spec 927 — grow the byte bound (and the slab) to `anchor_bytes` per anchor of the
+    /// entry cap, as [`set_max_entries`](Self::set_max_entries) does for the default
+    /// anchor. An unbounded ring (`max_entries == u64::MAX`) keeps its budget.
+    fn grow_for_anchor(&mut self, anchor_bytes: u64) {
+        self.anchor_bytes = self.anchor_bytes.max(anchor_bytes);
+        if self.max_entries == u64::MAX {
+            return;
+        }
+        let want_budget = checkpoint_ring_budget_for_anchor(self.max_entries, anchor_bytes);
+        if want_budget > self.budget_bytes {
+            let extra = (want_budget - self.budget_bytes) / SLOT_BYTES;
+            let base = self.slot_count;
+            for i in 0..extra {
+                self.free_slots.push(base + i);
+            }
+            self.slot_count += extra;
+            self.budget_bytes = want_budget;
+        }
     }
 
     /// runtime-checkpoint-ring.ts:283-288 — remove entry `idx`, release its slot +
@@ -596,10 +697,36 @@ impl RuntimeCheckpointRing {
         // The freed slot returns to the pool (LIFO); we mint a fresh index by the
         // current free-list length to keep `free_slots.len()` == available slots.
         // (The exact slab index is irrelevant in TRX64 — only the count is observed.)
-        self.free_slots.push(self.free_slots.len() as u64);
+        for _ in 0..gone.slots {
+            self.free_slots.push(self.free_slots.len() as u64);
+        }
         for hash in gone.blob_hashes.values() {
             self.release_disk_image(Some(hash));
         }
+    }
+
+    /// Take one ref to `bytes` in the content-addressed pool and return its hash. A blob
+    /// equal to the one this slot last pooled is matched by comparison, without hashing.
+    fn pool_blob(&mut self, slot: &'static str, bytes: Cow<'_, [u8]>) -> String {
+        if let Some(h) = self.blob_memo.get(slot) {
+            if let Some(p) = self.disk_pool.get_mut(h) {
+                if p.bytes[..] == bytes[..] {
+                    p.refs += 1;
+                    return h.clone();
+                }
+            }
+        }
+        let hash = sha256_hex(&bytes);
+        match self.disk_pool.get_mut(&hash) {
+            Some(p) => p.refs += 1,
+            None => {
+                let len = bytes.len() as u64;
+                self.disk_pool.insert(hash.clone(), PooledBlob { bytes: bytes.into_owned(), refs: 1 });
+                self.disk_pool_bytes += len;
+            }
+        }
+        self.blob_memo.insert(slot, hash.clone());
+        hash
     }
 
     /// runtime-checkpoint-ring.ts:291-299 — drop one ref to a pooled disk image;
@@ -714,6 +841,7 @@ impl RuntimeCheckpointRing {
         }
         self.disk_pool.clear();
         self.disk_pool_bytes = 0;
+        self.blob_memo.clear();
     }
 
     // ── Spec time-travel-tooling Piece 2 — ring dump/restore ────────────────────
@@ -767,16 +895,7 @@ impl RuntimeCheckpointRing {
             for slot in POOLED_BLOB_SLOTS {
                 if let Some(bytes) = ta_decode(payload.get(slot)) {
                     if !bytes.is_empty() {
-                        let hash = sha256_hex(&bytes);
-                        match ring.disk_pool.get_mut(&hash) {
-                            Some(p) => p.refs += 1,
-                            None => {
-                                let len = bytes.len() as u64;
-                                ring.disk_pool
-                                    .insert(hash.clone(), PooledBlob { bytes, refs: 1 });
-                                ring.disk_pool_bytes += len;
-                            }
-                        }
+                        let hash = ring.pool_blob(slot, Cow::Owned(bytes));
                         blob_hashes.insert(slot.to_string(), hash);
                         payload[slot] = Value::Null;
                     }
@@ -805,6 +924,7 @@ impl RuntimeCheckpointRing {
                     byte_size: a.byte_size,
                     created_at_ms: a.created_at_ms,
                 },
+                slots: slots_of(&raw),
                 payload: serde_json::to_vec(&payload).unwrap_or_default(),
                 blob_hashes,
                 raw,
@@ -813,7 +933,10 @@ impl RuntimeCheckpointRing {
         // Restore the seq counter (must be ≥ the count to never collide), and rebuild
         // the free-slot accounting to keep the stats contract consistent.
         ring.seq = d.seq.max(ring.entries.len() as u64);
-        let used = ring.entries.len() as u64;
+        let used: u64 = ring.entries.iter().map(|e| e.slots).sum();
+        if ring.entries.iter().any(|e| e.slots > 1) {
+            ring.anchor_bytes = ANCHOR_BYTES_ESTIMATE_KAWARI;
+        }
         let free = ring.slot_count.saturating_sub(used);
         let mut i = free;
         while i > 0 {
@@ -1002,6 +1125,36 @@ mod tests {
         assert_eq!(s.disk_image_versions, 1, "identical disk stored once");
         assert_eq!(s.disk_pool_bytes, 8192);
         assert_eq!(s.count, 2);
+    }
+
+    #[test]
+    fn raw_blobs_pool_like_blobs_in_the_tree_and_an_unchanged_one_is_matched() {
+        let flash = vec![0x5A; 64 * 1024];
+        let mut a = RuntimeCheckpointRing::new();
+        let mut b = RuntimeCheckpointRing::new();
+        // The same flash inside the tree (ring a) and handed over raw (ring b).
+        let mut tree = mk_payload(1, None);
+        tree["cartFlash"] = ta_encode(&flash);
+        let ra = a.capture(tree, 1, 1).unwrap();
+        let rb = b.capture_with_blobs(mk_payload(1, None), 1, 1, &[("cartFlash", &flash)]).unwrap();
+        assert_eq!(a.restore_snapshot(&ra.id), b.restore_snapshot(&rb.id), "the same entry");
+        assert_eq!(ra.byte_size, rb.byte_size);
+        // Unchanged: one pooled copy, found through the memo.
+        b.capture_with_blobs(mk_payload(2, None), 2, 2, &[("cartFlash", &flash)]).unwrap();
+        assert_eq!((b.stats().disk_image_versions, b.stats().disk_pool_bytes), (1, 64 * 1024));
+        // Changed: a second copy, and each entry restores its own.
+        let mut written = flash.clone();
+        written[100] = 0x00;
+        let rc = b.capture_with_blobs(mk_payload(3, None), 3, 3, &[("cartFlash", &written)]).unwrap();
+        assert_eq!(b.stats().disk_image_versions, 2);
+        assert_eq!(ta_decode(b.restore_snapshot(&rc.id).unwrap().get("cartFlash")).unwrap(), written);
+        assert_eq!(ta_decode(b.restore_snapshot(&rb.id).unwrap().get("cartFlash")).unwrap(), flash);
+        // Back to the first content: the memo names the second, the hash finds the first.
+        b.capture_with_blobs(mk_payload(4, None), 4, 4, &[("cartFlash", &flash)]).unwrap();
+        assert_eq!(b.stats().disk_image_versions, 2);
+        // Only pooled slots.
+        assert!(b.capture_with_blobs(mk_payload(5, None), 5, 5, &[("ram", &flash)]).is_err());
+        assert_eq!(b.stats().count, 4, "a refused capture stores nothing");
     }
 
     #[test]

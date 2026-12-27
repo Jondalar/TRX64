@@ -70,6 +70,7 @@ pub mod snapshot_diff;
 pub mod streaming;
 /// Spec 808 — the rewind transport (play the machine backwards).
 pub mod transport;
+mod coproc_debug;
 
 // ── CLI ──────────────────────────────────────────────────────────────────────
 
@@ -601,6 +602,9 @@ pub struct State {
     /// write-ring (emu→render) → persistent engine → PCM-ring (render→main). Off by
     /// default → zero cost until the app starts pulling audio. Joined on `State` drop.
     audio_render: Option<AudioRenderThread>,
+    /// Spec 927 C1 — the session's Kawari VIC-II: installed or not, the host files its two
+    /// images are bound to, and their lazy write-back.
+    kawari: KawariHost,
 }
 
 /// Live A/V PULL-API — persistent, `Send` handles for the FFI SID audio render
@@ -1648,6 +1652,12 @@ fn capture_all_def_json(domains: &[String]) -> Value {
         triggers.push(json!({ "kind": "pc-range", "domain": "drive8-cpu", "from": 0, "to": 0xffff }));
         captures.push(json!({ "kind": "cpu-row", "domain": "drive8-cpu" }));
     }
+    if has("kawari-coproc") {
+        // Spec 927 §5.10 — Kawari's co-processor, one KAWARI_CPU_STEP (0x38) per
+        // instruction it completes, drained from the core after each run segment.
+        triggers.push(json!({ "kind": "pc-range", "domain": "kawari-coproc", "from": 0, "to": 0xffff }));
+        captures.push(json!({ "kind": "cpu-row", "domain": "kawari-coproc" }));
+    }
     if has("memory") {
         triggers.push(json!({ "kind": "mem-access", "access": "any", "from": 0, "to": 0xffff }));
         captures.push(json!({ "kind": "mem-row" }));
@@ -1751,6 +1761,8 @@ fn do_power_on(st: &mut State) {
     // C128 does not hand you a C64, and a cartridge probes in its boot stub.
     st.session.machine.set_speed_profile(st.speed_profile);
     st.session.machine.set_u64_speed_table(st.u64_speed_table);
+    // Spec 927 C1 — and a session with a Kawari gets it back, with its images.
+    kawari_reinstall_after_power_on(st);
     st.machine_generation += 1; // Spec 786 audio fix — signal the run loop to re-hook the fresh SID.
     // The clock starts again at 0: the cap of a bounded run was a cycle of the machine that went.
     end_bounded_run(st);
@@ -1812,6 +1824,8 @@ fn do_power_off(st: &mut State) {
         trace_write_marks(t, clk, &[media_identity::POWER_OFF_LABEL.to_string()]);
     }
     let _ = finalize_trace(st, true);
+    // Spec 927 C1 — the Kawari's images go to their files and are held for the power-on.
+    kawari_hold_for_power_cycle(st);
     st.session.power_off();
     st.machine_generation += 1; // Spec 786 audio fix — signal the run loop to re-hook the fresh SID.
     end_bounded_run(st);
@@ -1851,6 +1865,9 @@ fn power_cycle_for_restore(st: &mut State) {
     // Flush any active trace before the machine is torn down (its buffer would
     // otherwise strand — same reasoning as do_power_off's finalize).
     let _ = finalize_trace(st, true);
+    // Spec 927 C1 — the Kawari's images go to their files; the flash, which no checkpoint
+    // carries, is held for the restored machine (`kawari_after_power_cycle_restore`).
+    kawari_hold_for_power_cycle(st);
     st.session.power_off();
     let roms = rom_dir();
     if let Err(e) = st.session.power_on(&roms) {
@@ -1933,6 +1950,7 @@ pub(crate) fn advance_frames(st: &mut State, budget: u64) -> u64 {
         let now = now_ms();
         stream_maybe_autopersist_cart(st, now);
         stream_maybe_autopersist_disk(st, now);
+        stream_maybe_autopersist_kawari(st, now);
     }
     st.session.machine.clk.wrapping_sub(start)
 }
@@ -2119,6 +2137,9 @@ fn run_cycle_budget(session: &mut Session, budget: u64) {
 
     // Accumulate events from this run, then append to the persistent buffer.
     let mut obs = TracingObserver::with_channels(FrameSink::events_only(), channels);
+    // Spec 927 §5.10 — the `kawari-coproc` domain: the co-processor records its steps for
+    // the run, drained after each segment.
+    let kawari_armed = full_machine && coproc_debug::arm_trace(&mut session.machine, &channels);
 
     // TRACE_DRAIN chunking (= TS ws-server.ts session/run): when a trace is
     // active AND the budget exceeds 100k cycles, the golden runs the budget in
@@ -2147,6 +2168,9 @@ fn run_cycle_budget(session: &mut Session, budget: u64) {
                 for (pc, a, x, y, sp, p, drv_clk) in steps {
                     obs.emit_drive_step(pc, a, x, y, sp, p, drv_clk);
                 }
+            }
+            if kawari_armed {
+                coproc_debug::drain_trace_steps(&mut session.machine, &mut obs);
             }
             // Spec 784 — drain this segment's armed head samples → DRIVE_HEAD (0x34)
             // (every transition) + the read-set → BLOCK_READ2 (0x37) (one record per closed
@@ -2201,6 +2225,9 @@ fn run_cycle_budget(session: &mut Session, budget: u64) {
             session.machine.run_for_with(seg, &mut obs);
         }
     }
+    if kawari_armed {
+        let _ = session.machine.kawari_coproc_debug(None);
+    }
     if let Some(t) = session.trace.as_mut() {
         t.event_count += obs.event_count;
         t.buf.extend_from_slice(&obs.into_buf());
@@ -2237,7 +2264,10 @@ struct BreakRun {
     reason: &'static str,
     /// The observer name that fired (for breakpointId resolution).
     which: Option<String>,
+    /// The PC of the CPU that stopped: the C64's, or with `coproc` the Kawari
+    /// co-processor's (spec 927 §5.10).
     pc: u16,
+    coproc: bool,
 }
 
 /// The VICE-style register dump line used by the monitor + the breakpoint_hit
@@ -2399,8 +2429,11 @@ fn drain_and_broadcast_observer_log(st: &mut State) {
     drain_folder_events(st);
     let session_id = st.session.id.clone();
 
-    // 1. pending_log (runtime-controller.ts:697-698)
-    let log_lines = st.mon.observers.drain_pending_log();
+    // 1. pending_log (runtime-controller.ts:697-698). Spec 927 §5.10 — the
+    // co-processor's and the VRAM registries queue theirs too; each step drains all three.
+    let mut log_lines = st.mon.observers.drain_pending_log();
+    log_lines.extend(st.mon.coproc_observers.drain_pending_log());
+    log_lines.extend(st.mon.vram_observers.drain_pending_log());
     if !log_lines.is_empty() {
         st.notify.broadcast("debug/observer_log", json!({
             "session_id": session_id,
@@ -2409,7 +2442,9 @@ fn drain_and_broadcast_observer_log(st: &mut State) {
     }
 
     // 2. pending_marks (runtime-controller.ts:702-710)
-    let marks = st.mon.observers.drain_pending_marks();
+    let mut marks = st.mon.observers.drain_pending_marks();
+    marks.extend(st.mon.coproc_observers.drain_pending_marks());
+    marks.extend(st.mon.vram_observers.drain_pending_marks());
     let trace_active = st.session.trace.is_some();
     let cycles = st.session.machine.clk;
     for label in marks {
@@ -2434,7 +2469,9 @@ fn drain_and_broadcast_observer_log(st: &mut State) {
 
     // 3. pending_cmds (runtime-controller.ts:711-725) — run synchronously
     //    (TS uses async/await but the wire shape is identical).
-    let cmds = st.mon.observers.drain_pending_cmds();
+    let mut cmds = st.mon.observers.drain_pending_cmds();
+    cmds.extend(st.mon.coproc_observers.drain_pending_cmds());
+    cmds.extend(st.mon.vram_observers.drain_pending_cmds());
     for cmd in cmds {
         // Run the monitor command, then broadcast — collect the lines first so the
         // run_monitor `&mut State` borrow ends before the `notify` borrow.
@@ -2457,7 +2494,9 @@ fn drain_and_broadcast_observer_log(st: &mut State) {
     //    (explicit lifecycle). The engine queues each fire into `pending_trace`; here
     //    we act on it via the SAME trace machinery the monitor `trace on/off` verb
     //    drives (TraceState + finalize_trace), and broadcast the lifecycle line.
-    let traces = st.mon.observers.drain_pending_trace();
+    let mut traces = st.mon.observers.drain_pending_trace();
+    traces.extend(st.mon.coproc_observers.drain_pending_trace());
+    traces.extend(st.mon.vram_observers.drain_pending_trace());
     for (off, domains, name) in traces {
         let line = if off {
             if st.session.trace.is_some() {
@@ -2501,7 +2540,8 @@ fn run_debug_control(id: Value, mut st: std::sync::MutexGuard<'_, State>, frame:
             &mut st.mon;
         sync_observers(breakpoints, dsl_observers, dsl_disabled, reg);
     }
-    if observers_armed(&st.mon.observers) {
+    st.mon.sync_coproc_observers();
+    if observers_armed(&st.mon.observers) || (st.mon.coproc_armed() && st.session.machine.kawari_enabled()) {
         let target = st.session.machine.clk.saturating_add(DEBUG_RUN_BUDGET);
         let cv = Arc::clone(&st.loop_cv);
         while st.session.running && st.session.machine.clk < target {
@@ -2678,6 +2718,9 @@ pub(crate) fn stream_debug_gated_advance(st: &mut State, budget: u64) -> u32 {
             &mut st.mon;
         sync_observers(breakpoints, dsl_observers, dsl_disabled, reg);
     }
+    // Spec 927 §5.10 — and the co-processor's and the VRAM registries.
+    st.mon.sync_coproc_observers();
+    let coproc_armed = st.mon.coproc_armed() && st.session.machine.kawari_enabled();
 
     let clk_before = st.session.machine.c64_core.clk;
 
@@ -2688,7 +2731,7 @@ pub(crate) fn stream_debug_gated_advance(st: &mut State, budget: u64) -> u32 {
         if let Some(p) = access_probe.as_mut() {
             session.machine.run_for(budget, p);
         }
-    } else if !observers_armed(&st.mon.observers) && !probing {
+    } else if !observers_armed(&st.mon.observers) && !coproc_armed && !probing {
         // No debug gate. A trace in progress is fed every step through `run_cycle_budget`
         // (it attaches a TracingObserver with the trace's channels and appends the events to
         // `session.trace.buf`, which spills to the .c64retrace as it grows).
@@ -2707,10 +2750,15 @@ pub(crate) fn stream_debug_gated_advance(st: &mut State, budget: u64) -> u32 {
         // The bus choice is [`full_machine_gate`], as on every other advance path — and
         // arming a breakpoint or an observer must not change it.
         let run = {
+            let tables = if coproc_armed { st.mon.coproc_debug_tables() } else { None };
             let State { session, mon, access_probe, .. } = &mut *st;
-            let reg = &mut mon.observers;
+            let trace = session.trace.as_ref().is_some_and(|t| {
+                TraceChannels::from_domains(&t.domains).mask_by_captures(&t.captures).kawari_coproc
+            });
+            let MonitorSession { observers: reg, coproc_observers, vram_observers, .. } = mon;
+            let arm = coproc_debug::CoprocArm { coproc: coproc_observers, vram: vram_observers, tables, trace };
             let fm = full_machine_gate(session);
-            run_until_break(session, reg, budget, fm, access_probe)
+            run_until_break(session, reg, budget, fm, access_probe, Some(arm))
         };
         {
             let MonitorSession { breakpoints, observers: reg, .. } = &mut st.mon;
@@ -2728,12 +2776,10 @@ pub(crate) fn stream_debug_gated_advance(st: &mut State, budget: u64) -> u32 {
             st.halt_seq += 1;
             let cycles = st.session.machine.clk;
             st.ctrl_stop = Some(CtrlStop { reason: "breakpoint", pc: run.pc, cycles });
-            let bp_num = st
-                .mon.breakpoints
-                .entries
-                .iter()
-                .find(|e| e.pc == run.pc)
-                .map(|e| e.num);
+            // Spec 927 §5.10 — a co-processor stop numbers its own breakpoints, and says
+            // which CPU it was.
+            let bps = if run.coproc { &st.mon.coproc_breakpoints } else { &st.mon.breakpoints };
+            let bp_num = bps.entries.iter().find(|e| e.pc == run.pc).map(|e| e.num);
             let mut stop = json!({
                 "reason": run.reason,
                 "pc": run.pc as u64,
@@ -2745,18 +2791,30 @@ pub(crate) fn stream_debug_gated_advance(st: &mut State, budget: u64) -> u32 {
             if let Some(name) = &run.which {
                 stop["breakpoint"] = json!(name);
             }
+            if run.coproc {
+                stop["device"] = json!("coproc");
+                stop["coproc"] = json!(st.session.machine.kawari_coproc_status().map(|c| kawari_coproc_json(&c)));
+            }
             st.last_halt_stop = Some(stop.clone());
             let registers = register_dump(&st.session);
             // The specific hit (exec → breakpoint_hit, watchpoint → observer_hit),
             // payload 1:1 with runtime-controller.ts:760-781 + the one-shot above.
+            // The message of a co-processor or VRAM stop names its CPU or its source.
+            let message = [&st.mon.coproc_observers, &st.mon.vram_observers]
+                .into_iter()
+                .filter(|_| run.coproc)
+                .filter_map(|r| r.last_halt.as_ref())
+                .find(|h| run.which.as_ref() == Some(&h.name))
+                .map_or(Value::Null, |h| json!(h.message));
             if run.reason == "observer" {
                 st.notify.broadcast("debug/observer_hit", json!({
                     "session_id": st.session.id,
                     "pc": run.pc as u64,
                     "cycles": cycles,
                     "observer": run.which.clone(),
-                    "message": Value::Null,
+                    "message": message,
                     "registers": registers.clone(),
+                    "device": if run.coproc { json!("coproc") } else { Value::Null },
                 }));
             } else {
                 st.notify.broadcast("debug/breakpoint_hit", json!({
@@ -2766,10 +2824,14 @@ pub(crate) fn stream_debug_gated_advance(st: &mut State, budget: u64) -> u32 {
                     "num": bp_num.unwrap_or(0) as u64,
                     "cycles": cycles,
                     "registers": registers.clone(),
+                    "device": if run.coproc { json!("coproc") } else { Value::Null },
                 }));
                 // TRX64 feature-request #4 — auto-emit a project on-trap diagnostic if a
-                // rule covers this halt PC (per-frame stream-driver path).
-                maybe_emit_trap_rule(st, run.pc);
+                // rule covers this halt PC (per-frame stream-driver path). The rules
+                // name C64 PCs.
+                if !run.coproc {
+                    maybe_emit_trap_rule(st, run.pc);
+                }
             }
             // ALSO debug/stopped so a passive UI freezes the run-state on any halt
             // (runtime-controller.ts:768/782).
@@ -2866,6 +2928,8 @@ fn run_full_segment(
                 None => go!(&mut tee),
             }
         };
+        // Spec 927 §5.10 — the co-processor's instructions of this segment.
+        coproc_debug::drain_trace_steps(&mut session.machine, &mut tracing);
         if let Some(t) = session.trace.as_mut() {
             t.event_count += tracing.event_count;
             t.buf.extend_from_slice(&tracing.into_buf());
@@ -2903,6 +2967,32 @@ fn run_until_break(
     cycle_budget: u64,
     full_machine: bool,
     probe: &mut Option<MemoryAccessObserver>,
+    mut cp: Option<coproc_debug::CoprocArm<'_>>,
+) -> BreakRun {
+    // Spec 927 §5.10 — the co-processor's breakpoints, observers, VRAM watches and trace
+    // domain ride the same run: their state goes into the core for it and comes out after.
+    let installed = full_machine && cp.as_mut().is_some_and(|a| a.install(&mut session.machine));
+    let mut r = run_until_break_inner(session, reg, cycle_budget, full_machine, probe, cp.as_mut().filter(|_| installed));
+    if installed {
+        // A co-processor stop or hit in the instruction a C64 halt ended on: the C64's
+        // stop stands, and their actions still run.
+        if let Some(h) = cp.as_mut().and_then(|a| a.service(&mut session.machine)) {
+            if !r.halted {
+                r = h;
+            }
+        }
+        let _ = session.machine.kawari_coproc_debug(None);
+    }
+    r
+}
+
+fn run_until_break_inner(
+    session: &mut Session,
+    reg: &mut observers::ObserverRegistry,
+    cycle_budget: u64,
+    full_machine: bool,
+    probe: &mut Option<MemoryAccessObserver>,
+    mut cp: Option<&mut coproc_debug::CoprocArm<'_>>,
 ) -> BreakRun {
     let start_clk = session.machine.clk;
     reg.clear_halt();
@@ -2947,6 +3037,7 @@ fn run_until_break(
                 reason: "budget",
                 which: None,
                 pc: session.machine.c64_core.reg_pc,
+                coproc: false,
             };
         }
         let seg_budget = (cycle_budget - elapsed).min(if seg_cap == u64::MAX {
@@ -2997,6 +3088,7 @@ fn run_until_break(
                         reason: "breakpoint",
                         which,
                         pc,
+                        coproc: false,
                     };
                 }
                 // Cond false or ignored: step one instruction PAST the bp PC so the
@@ -3017,7 +3109,13 @@ fn run_until_break(
                             reason: "observer",
                             which,
                             pc: session.machine.c64_core.reg_pc,
+                            coproc: false,
                         };
+                    }
+                    if matches!(s, trx64_core::RunStop::Coproc) {
+                        if let Some(r) = cp.as_mut().and_then(|a| a.service(&mut session.machine)) {
+                            return r;
+                        }
                     }
                 } else {
                     step_one_instruction(session);
@@ -3032,7 +3130,15 @@ fn run_until_break(
                     reason: "observer",
                     which,
                     pc,
+                    coproc: false,
                 };
+            }
+            trx64_core::RunStop::Coproc => {
+                // Spec 927 §5.10 — the co-processor stopped at its boundary (or a VRAM
+                // watch saw an access): its conditions and actions decide.
+                if let Some(r) = cp.as_mut().and_then(|a| a.service(&mut session.machine)) {
+                    return r;
+                }
             }
             trx64_core::RunStop::Device => {
                 // Spec 850 — a device on the expansion port asked the run to end.
@@ -3042,6 +3148,7 @@ fn run_until_break(
                     reason: "device",
                     which: None,
                     pc,
+                    coproc: false,
                 };
             }
             trx64_core::RunStop::CycleBudget | trx64_core::RunStop::Completed => {
@@ -3053,6 +3160,7 @@ fn run_until_break(
                         reason: "budget",
                         which: None,
                         pc: session.machine.c64_core.reg_pc,
+                        coproc: false,
                     };
                 }
             }
@@ -3296,6 +3404,12 @@ pub(crate) struct DaemonHost<'a> {
     pub(crate) checkpoint_ring: &'a mut trx64_core::checkpoint_ring::RuntimeCheckpointRing,
     pub(crate) audio_epoch: &'a mut u64,
     pub(crate) autocapture_frames_since: &'a mut u64,
+    /// Spec 927 C3 — `kawari on|off`, already switched by [`run_monitor_marked`] before this
+    /// host was built: `(on, outcome)`. The switch needs the whole `State` (its run path's
+    /// breakpoints and observers sit in the monitor state the library holds while it runs
+    /// the verb), so the daemon performs it first, through the one switch
+    /// (`switch_session_kawari`), and the verb receives the outcome here.
+    pub(crate) kawari_switched: Option<(bool, Result<bool, String>)>,
 }
 
 impl trx64_monitor::MonitorHost for DaemonHost<'_> {
@@ -3334,6 +3448,37 @@ impl trx64_monitor::MonitorHost for DaemonHost<'_> {
 
     // `on_machine_write` keeps the trait's no-op: a monitor write no longer decides
     // which core runs the machine (C64RE #29) — only `session/create {exerciser}` does.
+
+    /// Spec 927 C3 — the `kawari` verb's switch is the daemon's own (`session/kawari`'s:
+    /// the images bound or at their default location, the input journal, the stream's
+    /// frame format), performed before the line reached the library; this hands its
+    /// outcome to the verb. A switch this host was not told about is refused, never done a
+    /// second, weaker way.
+    fn switch_kawari(&mut self, on: bool) -> Result<bool, String> {
+        match self.kawari_switched.take() {
+            Some((o, r)) if o == on => r,
+            other => {
+                self.kawari_switched = other;
+                Err("the daemon switches Kawari before a monitor line reaches the library, and this line was not taken for a switch".into())
+            }
+        }
+    }
+
+    /// Spec 927 C3 — the daemon's run to the frame boundary is `advance_to_frame_boundary`:
+    /// the one advance, so a breakpoint, an observer or a JAM on the way stops it and says
+    /// so (the run path's `halt_seq`). It needs the whole `State`, so it runs before the
+    /// library sees the line, inside the switch that asked for it; this reports that run.
+    fn run_to_frame_boundary(&mut self) -> Result<(), String> {
+        match &self.kawari_switched {
+            Some((_, Err(e))) => Err(e.clone()),
+            Some((_, Ok(_))) if self.session.machine.vic.raster_line == 0 => Ok(()),
+            _ => Err(
+                "the daemon runs to the frame boundary only inside the switch it performs before the line reaches the \
+                 library (`kawari on|off`)"
+                    .into(),
+            ),
+        }
+    }
 }
 
 /// The monitor as every in-process caller sees it: plain text. Observers, internal
@@ -3354,6 +3499,23 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
     // comes from, and it owns the prompt, the assemble mode and the selected device,
     // because that is what makes the monitor modal. Then it answers every verb that has
     // moved into it; `None` = not one of its verbs, and the dispatch below takes it.
+    //
+    // Spec 927 C3 — `kawari on|off` is switched HERE, before the host is built, when the
+    // library says the line will reach that verb (its gates: assemble mode, the selected
+    // device). It is `session/kawari`'s switch, whole: it runs the machine to the frame
+    // boundary on the one advance (breakpoints, observers, `halt_seq`), which needs the
+    // whole `State`, and the host can hold only its split-off half. The verb gets the
+    // outcome through `DaemonHost::switch_kawari` and prints it as on every host.
+    let kawari_switched = trx64_monitor::verbs::kawari_switch_request(
+        &st.mon,
+        &trx64_monitor::host::default_devices(&st.session.machine),
+        command,
+    )
+    .map(|on| {
+        // `monitor/exec` is an operating method, so the owner is whoever sent it.
+        let source = if st.control_owner == "llm" { "llm" } else { "human" };
+        (on, switch_session_kawari(&mut *st, on, source, "monitor/exec").map(|v| v["switched"] == json!(true)))
+    });
     {
         let State {
             session,
@@ -3370,6 +3532,7 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
             checkpoint_ring,
             audio_epoch,
             autocapture_frames_since,
+            kawari_switched,
         };
         trx64_monitor::MonitorHost::on_effect(
             &mut host,
@@ -3386,6 +3549,14 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
     }
     let toks: Vec<String> = cmd.split_whitespace().map(|s| s.to_string()).collect();
     let op = toks[0].to_ascii_lowercase();
+
+    // Spec 927 §5.10 — on `device coproc` the verbs that run the machine act on Kawari's
+    // co-processor (the library's gate has refused every verb that is not one of its).
+    if st.mon.state.device == trx64_monitor::host::Device::Coproc.name() {
+        if let Some(r) = coproc_debug::monitor_verb(st, &op, &toks) {
+            return r;
+        }
+    }
 
     // --- TS-local helpers (closures over no state — pure parsers/formatters). ---
     // parseAddr: hex with optional `$`, masked to 16 bits; None on non-hex.
@@ -3436,18 +3607,21 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
     };
     // parseFileCmd (= monitor-shell.ts:182-185): the first token after the verb is the
     // file (a "quoted name" wins, else the bare token); `rest` = remaining tokens.
-    let parse_file_cmd = || -> (Option<String>, Vec<String>) {
+    // `line` is the verb and its arguments: the command as typed, or (spec 927) the file
+    // verbs' command with the `vram` lens taken out (`trx64_monitor::verbs::file_verb_lens`).
+    let parse_file_line = |line: &str| -> (Option<String>, Vec<String>) {
         // The quoted name must follow the VERB, as the reference's anchored regex
         // (`^\S+\s+"([^"]+)"`) requires. Scanning the whole line for the first quote pair
         // meant `mkdir foo "bar baz"` created `bar baz` instead of `foo` — and this helper
         // is shared by EVERY file verb, so the same mis-pick was available to all of them.
-        let anchored = cmd
+        let anchored = line
             .split_once(char::is_whitespace)
             .map(|(_verb, rest)| rest.trim_start().starts_with('"'))
             .unwrap_or(false);
-        if let Some(q) = quoted_first(&cmd).filter(|_| anchored) {
+        let words: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
+        if let Some(q) = quoted_first(line).filter(|_| anchored) {
             // `rest` after the closing quote.
-            let after = cmd
+            let after = line
                 .splitn(2, &format!("\"{q}\""))
                 .nth(1)
                 .unwrap_or("")
@@ -3455,12 +3629,13 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
                 .map(|s| s.to_string())
                 .collect();
             (Some(q), after)
-        } else if toks.len() > 1 {
-            (Some(toks[1].clone()), toks[2..].to_vec())
+        } else if words.len() > 1 {
+            (Some(words[1].clone()), words[2..].to_vec())
         } else {
             (None, Vec::new())
         }
     };
+    let parse_file_cmd = || parse_file_line(&cmd);
 
     match op.as_str() {
         // ---- Flow disassembly (Spec 754 §3.3k / audit ws-trace-monitor-misc-5) ----
@@ -3540,22 +3715,34 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
             }
             Ok(lines.join("\n"))
         }
-        // ---- bitmap <addr> [w] [h] [hires|charset|sprite] — render a RAM range
-        // as an image (§3.3b, folds the Scrub tab). 1:1 with monitor-shell.ts:745-
-        // 767: the text console can't inline it, so it writes a PNG artifact +
-        // returns the path. w/h are DECIMAL counts (cells/rows/sprites per mode);
-        // addr is hex. (multicolor = v1.1.) The help advertised it but run_monitor
-        // had NO arm → `unknown command: bitmap` (the help LIED). charset/sprite
-        // are MODES of this verb (matching TS), not standalone verbs.
+        // ---- bitmap [vram] <addr> [w] [h] [<layout>] — render a memory range as
+        // an image (§3.3b, folds the Scrub tab): the text console can't inline it, so
+        // it writes a PNG artifact + returns the path. w/h are DECIMAL counts (cells/
+        // rows/sprites, or bytes per line/lines for the line layouts); addr is hex.
+        // charset/sprite are layouts of this verb, not standalone verbs.
+        //
+        // Spec 927 — `vram` reads Kawari's video RAM instead of the CPU's view, and the
+        // four hires bitmap layouts are Kawari's: `640x200` (1 bit), `640x200x4`
+        // (2 bits, the colour bank of `$D038`), `320x200x16` and `160x200x16` (4 bits,
+        // high nibble first), the colour ones through Kawari's palette as it stands.
         "bitmap" | "bm" => {
-            let addr = match parse_addr(toks.get(1)) {
-                Some(a) => a,
-                None => return Err("bitmap: usage: bitmap <addr> [w] [h] [hires|charset|sprite]".into()),
+            const USAGE: &str = "bitmap: usage: bitmap [vram] <addr> [w] [h] [hires|charset|sprite|640x200|640x200x4|320x200x16|160x200x16]";
+            let (lens, at) = match toks.get(1).map(|t| t.to_ascii_lowercase()) {
+                Some(l) if l == "vram" => ("vram", 2),
+                _ => ("cpu", 1),
             };
-            let rest = &toks[2..];
+            trx64_monitor::verbs::need_vram(&st.session.machine, "bitmap", lens)?;
+            let addr = match parse_addr(toks.get(at)) {
+                Some(a) => a,
+                None => return Err(USAGE.into()),
+            };
+            let rest = &toks[at + 1..];
             let mode_tok = rest.iter().find(|t| {
                 let l = t.to_ascii_lowercase();
-                matches!(l.as_str(), "hires" | "charset" | "sprite" | "mc" | "multicolor")
+                matches!(
+                    l.as_str(),
+                    "hires" | "charset" | "sprite" | "mc" | "multicolor" | "640x200" | "640x200x4" | "320x200x16" | "160x200x16"
+                )
             });
             if let Some(mt) = mode_tok {
                 let l = mt.to_ascii_lowercase();
@@ -3572,20 +3759,31 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
             let (def_w, def_h): (u32, u32) = match mode.as_str() {
                 "charset" => (16, 16),
                 "sprite" => (8, 4),
+                "640x200" | "160x200x16" => (80, 200),
+                "640x200x4" | "320x200x16" => (160, 200),
                 _ => (40, 25),
             };
             let w = nums.first().copied().unwrap_or(def_w).clamp(1, 256);
             let h = nums.get(1).copied().unwrap_or(def_h).clamp(1, 256);
-            let read = |a: u16| st.session.machine.peek_lens(a, "cpu");
-            let (width, height, rgba, bytes) = monitor_bitmap_decode(&read, addr, w, h, &mode);
+            let m = &st.session.machine;
+            let read = |a: u16| if lens == "vram" { m.kawari_read_vram(a).unwrap_or(0) } else { m.peek_lens(a, "cpu") };
+            // The colour layouts' palette: Kawari's (`$D038`'s colour bank for 640x200x4),
+            // the stock one without Kawari.
+            let kregs = m.kawari.as_deref().map(|k| trx64_core::kawari::inspect::KawariRegs::from_kawari(k, 0));
+            let pal = |i: u8| match &kregs {
+                Some(r) => r.palette_rgb(i),
+                None => trx64_core::render::COLODORE[(i & 15) as usize],
+            };
+            let bank = kregs.map_or(0, |r| r.color_base & 3);
+            let (width, height, rgba, bytes) = monitor_bitmap_decode(&read, addr, w, h, &mode, &pal, bank);
             let png = rgba_to_png(width, height, &rgba);
-            let file = resolve_fs_path(&format!("bitmap_{addr:04x}_{mode}_{w}x{h}.png"));
+            let tag = if lens == "vram" { "vram_" } else { "" };
+            let file = resolve_fs_path(&format!("bitmap_{tag}{addr:04x}_{mode}_{w}x{h}.png"));
             if let Err(e) = write_output(&file, &png) {
                 return Err(format!("bitmap: {e}"));
             }
-            Ok(format!(
-                "bitmap {mode} ${addr:04x} → {width}×{height}px ({bytes} bytes read) → {file}"
-            ))
+            let at_s = if lens == "vram" { format!("vram ${addr:04x}") } else { format!("${addr:04x}") };
+            Ok(format!("bitmap {mode} {at_s} → {width}×{height}px ({bytes} bytes read) → {file}"))
         }
 
         // ---- Go / resume (§3.1). g [addr] / x ; enters the run-loop. ---------
@@ -5430,10 +5628,16 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
                 Err(e) => Err(format!("rmdir: {e}")),
             }
         }
-        // load "<file>" [addr] — PRG load into RAM (2-byte header → load addr, or override).
+        // load [vram] "<file>" [addr] — PRG load into RAM (2-byte header → load addr, or
+        // override); with the `vram` lens (spec 927) into the Kawari's video RAM through its
+        // door, the address wrapping at $FFFF.
         "load" => {
-            let (file, rest) = parse_file_cmd();
-            let f = match file { Some(f) => f, None => return Err("load: usage: load \"<file>\" [addr]".into()) };
+            let (vram, line) = trx64_monitor::verbs::file_verb_lens(&cmd);
+            if vram {
+                trx64_monitor::verbs::need_vram(&st.session.machine, "load", "vram")?;
+            }
+            let (file, rest) = parse_file_line(&line);
+            let f = match file { Some(f) => f, None => return Err("load: usage: load [vram] \"<file>\" [addr]".into()) };
             let p = resolve_fs_path(&f);
             if !std::path::Path::new(&p).exists() {
                 return Err(format!("load: no such file: {p}"));
@@ -5444,39 +5648,59 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
             let load_address = override_addr
                 .unwrap_or_else(|| (buf[0] as u16) | ((buf[1] as u16) << 8));
             let body = &buf[2..];
-            st.session.machine.poke(load_address, body);
-            st.session.machine.sync_after_monitor();
-            let end_address = load_address.wrapping_add(body.len() as u16).wrapping_sub(1);
-            st.mon.state.disasm_cursor = Some(load_address);
             let bn = std::path::Path::new(&f).file_name()
                 .map(|n| n.to_string_lossy().to_string()).unwrap_or(f.clone());
+            let end_address = load_address.wrapping_add(body.len() as u16).wrapping_sub(1);
+            if vram {
+                let body = &body[..body.len().min(0x10000)];
+                st.session.machine.kawari_write_vram(load_address, body).map_err(|e| format!("load: {e}"))?;
+                st.force_present_frame = true;
+                return Ok(format!(
+                    "loaded {bn} into vram: ${:04x}..${:04x} ({} bytes)",
+                    load_address, end_address, body.len()
+                ));
+            }
+            st.session.machine.poke(load_address, body);
+            st.session.machine.sync_after_monitor();
+            st.mon.state.disasm_cursor = Some(load_address);
             Ok(format!(
                 "loaded {bn}: ${:04x}..${:04x} ({} bytes)",
                 load_address, end_address, body.len()
             ))
         }
-        // save "<file>" <a1> <a2> — save a RAM range as a PRG (2-byte load addr = a1).
+        // save [vram] "<file>" <a1> <a2> — save a RAM range (or, with `vram`, a range of the
+        // Kawari's video RAM) as a PRG (2-byte load addr = a1).
         "save" => {
-            let (file, rest) = parse_file_cmd();
+            let (vram, line) = trx64_monitor::verbs::file_verb_lens(&cmd);
+            if vram {
+                trx64_monitor::verbs::need_vram(&st.session.machine, "save", "vram")?;
+            }
+            let (file, rest) = parse_file_line(&line);
             let a1 = parse_addr(rest.first());
             let a2 = parse_addr(rest.get(1));
             let (f, a1, a2) = match (file, a1, a2) {
                 (Some(f), Some(a1), Some(a2)) if a2 >= a1 => (f, a1, a2),
-                _ => return Err("save: usage: save \"<file>\" <a1> <a2>".into()),
+                _ => return Err("save: usage: save [vram] \"<file>\" <a1> <a2>".into()),
             };
             let mut bytes: Vec<u8> = vec![(a1 & 0xff) as u8, ((a1 >> 8) & 0xff) as u8];
-            for a in a1..=a2 { bytes.push(st.session.machine.ram[a as usize]); }
+            for a in a1..=a2 {
+                bytes.push(if vram {
+                    st.session.machine.kawari_read_vram(a).unwrap_or(0xff)
+                } else {
+                    st.session.machine.ram[a as usize]
+                });
+            }
             let target = resolve_fs_path(&f);
             match write_output(&target, &bytes) {
                 Ok(()) => {
                     let bn = std::path::Path::new(&f).file_name()
                         .map(|n| n.to_string_lossy().to_string()).unwrap_or(f.clone());
-                    Ok(format!("saved {bn}: ${a1:04x}..${a2:04x} ({} bytes + load addr)", bytes.len() - 2))
+                    let from = if vram { " from vram" } else { "" };
+                    Ok(format!("saved {bn}{from}: ${a1:04x}..${a2:04x} ({} bytes + load addr)", bytes.len() - 2))
                 }
                 Err(e) => Err(format!("save: {e}")),
             }
         }
-        // bload "<file>" <addr> — raw binary load (no header).
         // Spec 809 §5 — the file half of `asm`: read here, where every file verb resolves
         // its path (fs cwd, else the project), then the library's block assembler writes it.
         "asm-file" => {
@@ -5486,21 +5710,45 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
             let source = String::from_utf8(bytes).map_err(|_| format!("asm-file: {path} is not text"))?;
             let origin = trx64_monitor::verbs::asm_file_origin(&source, &path, toks.get(2))?;
             let State { session, mon, transport, checkpoint_ring, audio_epoch, autocapture_frames_since, .. } = &mut *st;
-            let mut host = DaemonHost { session, transport, checkpoint_ring, audio_epoch, autocapture_frames_since };
+            let mut host = DaemonHost {
+                session,
+                transport,
+                checkpoint_ring,
+                audio_epoch,
+                autocapture_frames_since,
+                kawari_switched: None,
+            };
             trx64_monitor::verbs::assemble_block_at(mon, &mut host, origin, &source, "asm-file")
         }
+        // bload [vram] "<file>" <addr> — raw binary load (no header). Into RAM it stops at
+        // $FFFF; with the `vram` lens (spec 927) into the Kawari's video RAM, wrapping at
+        // $FFFF as every VRAM door does.
         "bload" => {
-            let (file, rest) = parse_file_cmd();
+            let (vram, line) = trx64_monitor::verbs::file_verb_lens(&cmd);
+            if vram {
+                trx64_monitor::verbs::need_vram(&st.session.machine, "bload", "vram")?;
+            }
+            let (file, rest) = parse_file_line(&line);
             let addr = parse_addr(rest.first());
             let (f, addr) = match (file, addr) {
                 (Some(f), Some(a)) => (f, a),
-                _ => return Err("bload: usage: bload \"<file>\" <addr>".into()),
+                _ => return Err("bload: usage: bload [vram] \"<file>\" <addr>".into()),
             };
             let p = resolve_fs_path(&f);
             if !std::path::Path::new(&p).exists() {
                 return Err(format!("bload: no such file: {p}"));
             }
             let buf = match std::fs::read(&p) { Ok(b) => b, Err(e) => return Err(format!("bload: {e}")) };
+            let bn = std::path::Path::new(&f).file_name()
+                .map(|n| n.to_string_lossy().to_string()).unwrap_or(f.clone());
+            if vram {
+                let body = &buf[..buf.len().min(0x10000)];
+                st.session.machine.kawari_write_vram(addr, body).map_err(|e| format!("bload: {e}"))?;
+                st.force_present_frame = true;
+                let n = body.len() as u32;
+                let end = (addr as u32 + n.saturating_sub(1)) & 0xffff;
+                return Ok(format!("bloaded {bn}: {n} bytes -> vram ${addr:04x}..${end:04x}"));
+            }
             let mut n = 0u32;
             for (i, b) in buf.iter().enumerate() {
                 let a = addr as usize + i;
@@ -5510,28 +5758,40 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
             }
             st.session.machine.sync_after_monitor();
             st.mon.state.disasm_cursor = Some(addr);
-            let bn = std::path::Path::new(&f).file_name()
-                .map(|n| n.to_string_lossy().to_string()).unwrap_or(f.clone());
             let end = (addr as u32 + n.saturating_sub(1)) & 0xffff;
             Ok(format!("bloaded {bn}: {n} bytes -> ${addr:04x}..${end:04x}"))
         }
-        // bsave "<file>" <a1> <a2> — raw binary save (no header).
+        // bsave [vram] "<file>" <a1> <a2> — raw binary save (no header), of RAM or, with
+        // `vram`, of the Kawari's video RAM. Through `write_output`: under `--scratch` a file
+        // the daemon was handed as a medium is refused.
         "bsave" => {
-            let (file, rest) = parse_file_cmd();
+            let (vram, line) = trx64_monitor::verbs::file_verb_lens(&cmd);
+            if vram {
+                trx64_monitor::verbs::need_vram(&st.session.machine, "bsave", "vram")?;
+            }
+            let (file, rest) = parse_file_line(&line);
             let a1 = parse_addr(rest.first());
             let a2 = parse_addr(rest.get(1));
             let (f, a1, a2) = match (file, a1, a2) {
                 (Some(f), Some(a1), Some(a2)) if a2 >= a1 => (f, a1, a2),
-                _ => return Err("bsave: usage: bsave \"<file>\" <a1> <a2>".into()),
+                _ => return Err("bsave: usage: bsave [vram] \"<file>\" <a1> <a2>".into()),
             };
-            let mut bytes: Vec<u8> = Vec::new();
-            for a in a1..=a2 { bytes.push(st.session.machine.ram[a as usize]); }
+            let bytes: Vec<u8> = (a1..=a2)
+                .map(|a| {
+                    if vram {
+                        st.session.machine.kawari_read_vram(a).unwrap_or(0xff)
+                    } else {
+                        st.session.machine.ram[a as usize]
+                    }
+                })
+                .collect();
             let target = resolve_fs_path(&f);
             match write_output(&target, &bytes) {
                 Ok(()) => {
                     let bn = std::path::Path::new(&f).file_name()
                         .map(|n| n.to_string_lossy().to_string()).unwrap_or(f.clone());
-                    Ok(format!("bsaved {bn}: ${a1:04x}..${a2:04x} ({} bytes, raw)", bytes.len()))
+                    let from = if vram { " from vram" } else { "" };
+                    Ok(format!("bsaved {bn}{from}: ${a1:04x}..${a2:04x} ({} bytes, raw)", bytes.len()))
                 }
                 Err(e) => Err(format!("bsave: {e}")),
             }
@@ -6905,8 +7165,9 @@ fn monitor_text(req: &Request, text: &str) -> Response {
 }
 
 pub fn dispatch(req: Request, state: &SharedState) -> Response {
-    // Spec 887 — every request, `ping` included, is activity: the idle window restarts.
-    idle::touch();
+    // Spec 887 — every request, `ping` included, is activity: it holds the idle clock until
+    // it is answered, and the window restarts then.
+    let _busy = idle::request();
     let r = dispatch_request(req, state);
     // Spec 863 — whatever the request did (a model switch, a rewind across one, an undump
     // or a VSF of another model), the session and every client learn the machine's model
@@ -7202,7 +7463,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 "pc": pc,
                 "trace": trace_val
             });
-            merge_identity(&mut reply, st.session.machine.model());
+            merge_machine_identity(&mut reply, &st.session.machine);
             if !model_switch.is_null() {
                 reply["modelSwitch"] = model_switch;
             }
@@ -7378,7 +7639,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             // (stopInfo?.reason → undefined omits the key).
             if let Some(r) = stop_reason { state_json["stopReason"] = json!(r); }
             // Spec 863 D7 — what the machine is: model, video standard, chip, frame, clock.
-            merge_identity(&mut state_json, machine.model());
+            merge_machine_identity(&mut state_json, machine);
             // Spec 767 (live-view) — report the shared-session control owner so the UI can
             // SEED the border colour on (re)connect (it otherwise only learns the owner
             // from the one-shot `debug/control` broadcast, missed on a late attach).
@@ -8299,10 +8560,17 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             }))
         }
 
+        // Spec 927 — the PNG is `render_canvas_rgba`'s picture: 768 wide with a Kawari VIC-II
+        // on, and the reply then says `format: "rgb"` (the source of the picture is Kawari's
+        // RGB frame). With Kawari off the reply is unchanged (no `format`: indexed).
         "session/screenshot" => {
             let st = state.lock().unwrap();
             let (url, w, h) = render_screenshot(&st.session.machine, 1);
-            Response::ok(id, json!({ "dataUrl": url, "width": w, "height": h }))
+            let mut out = json!({ "dataUrl": url, "width": w, "height": h });
+            if st.session.machine.kawari_enabled() {
+                out["format"] = json!("rgb");
+            }
+            Response::ok(id, out)
         }
 
         // Spec 812 — the displayed frame as raw 4-bit COLOUR INDICES plus the
@@ -8310,8 +8578,23 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
         // a reel builder would only have to decode again; the VIC's own index
         // buffer is what a GIF stores, so this is the capture path for a capture
         // scenario. Same frozen `displayed` buffer, same 384×272 crop.
+        //
+        // Spec 927 — with a Kawari VIC-II on, the picture has no indices: the reply carries
+        // `format: "rgb"` and `rgb` (base64, width*height RGB triplets) at the 768-wide
+        // canvas instead of `palette` + `indices`. With Kawari off it is unchanged.
         "session/frame_indices" => {
             let st = state.lock().unwrap();
+            if let trx64_core::kawari::video::Canvas::Rgb { width, height, rgb } = st.session.machine.render_canvas() {
+                return Response::ok(id, json!({
+                    "width": width as u64,
+                    "height": height as u64,
+                    "format": "rgb",
+                    "rgb": base64_encode(&rgb),
+                    "c64Cycles": st.session.machine.clk,
+                    "rasterLine": st.session.machine.vic.raster_line as u64,
+                    "rasterCycle": st.session.machine.vic.raster_cycle as u64,
+                }));
+            }
             let (w, h, indices) = st.session.machine.render_canvas_indices();
             let palette: Vec<u8> = trx64_core::render::COLODORE
                 .iter()
@@ -8401,6 +8684,223 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                      the picture is unchanged"
                 },
             }))
+        }
+
+        // Spec 927 C1 — the Kawari VIC-II. `{}` reads the status; `{ on: bool }` switches
+        // Kawari in or out at the frame boundary (pause, advance to raster line 0, switch,
+        // run on — `session/model`'s way, never a power cycle). The setting survives a power
+        // cycle. Reply: the status (`kawari_status_json`) plus `switched`, and `switchedAt`
+        // (the cycle) or `atPowerOn` (a powered-off machine takes it at the power-on). The
+        // monitor's `kawari on|off` is the same switch (`switch_session_kawari`), and an armed
+        // input journal records it (`kind: "kawari"`, `detail.on`) so a replay switches at the
+        // same cycle.
+        "session/kawari" => {
+            let mut st = state.lock().unwrap();
+            let mut switch = Value::Null;
+            if let Some(on) = req.params.get("on").and_then(|v| v.as_bool()) {
+                match switch_session_kawari(&mut st, on, owner_from_source(&req.params), "session/kawari") {
+                    Ok(v) => switch = v,
+                    Err(e) => return Response::err(id, -32001, format!("session/kawari: {e}")),
+                }
+            }
+            let mut out = kawari_status_json(&st);
+            if let (Some(o), Value::Object(sw)) = (out.as_object_mut(), switch) {
+                o.extend(sw);
+            }
+            Response::ok(id, out)
+        }
+
+        // Spec 927 C1 — Kawari's 64 KiB video RAM. `{ addr, length? }` reads (`length`
+        // default 256, at most 4096; the address wraps at $FFFF); `{ addr, bytes: [..] }`
+        // writes from the door (no CPU cycle, no port auto-increment) and reads the written
+        // range back. Reply `{ addr, bytes }`. Refused with Kawari off.
+        "session/kawari_vram" => {
+            let addr = match req.params.get("addr").and_then(|v| v.as_u64()) {
+                Some(a) if a <= 0xffff => a as u16,
+                _ => return Response::err(id, -32602, "session/kawari_vram: `addr` is required, 0..$FFFF"),
+            };
+            let mut st = state.lock().unwrap();
+            if !st.session.machine.kawari_enabled() {
+                return Response::err(id, -32001, "session/kawari_vram: Kawari is off (session/kawari {on:true})");
+            }
+            let mut len = req.params.get("length").and_then(|v| v.as_u64()).unwrap_or(256).min(4096) as usize;
+            if let Some(b) = req.params.get("bytes") {
+                let bytes = match kawari_bytes_param(b, "bytes") {
+                    Ok(v) if v.len() <= 0x10000 => v,
+                    Ok(_) => return Response::err(id, -32602, "session/kawari_vram: at most 64 KiB at once"),
+                    Err(e) => return Response::err(id, -32602, format!("session/kawari_vram: {e}")),
+                };
+                if let Err(e) = st.session.machine.kawari_write_vram(addr, &bytes) {
+                    return Response::err(id, -32001, format!("session/kawari_vram: {e}"));
+                }
+                st.force_present_frame = true;
+                len = bytes.len().min(4096);
+            }
+            let m = &st.session.machine;
+            let bytes: Vec<u8> =
+                (0..len).map(|i| m.kawari_read_vram(addr.wrapping_add(i as u16)).unwrap_or(0)).collect();
+            Response::ok(id, json!({ "addr": addr, "bytes": bytes }))
+        }
+
+        // Spec 927 C1 — Kawari's overlay registers ($00-$FF behind the port with the overlay
+        // flag: the palette, luma/phase/amplitude, the display flags, the co-processor's and
+        // the enhanced sprites' registers). `{ index?, length? }` reads as the port would,
+        // without side effects (default all 256); `{ index, bytes: [..] }` writes from the
+        // door (the RTL's non-CPU write: no auto-increment, never persisted to the EEPROM).
+        // Reply `{ index, bytes }`. Refused with Kawari off.
+        "session/kawari_overlay" => {
+            let index = match req.params.get("index").and_then(|v| v.as_u64()) {
+                None => 0,
+                Some(i) if i <= 0xff => i as usize,
+                Some(_) => return Response::err(id, -32602, "session/kawari_overlay: `index` is 0..255"),
+            };
+            let mut st = state.lock().unwrap();
+            if !st.session.machine.kawari_enabled() {
+                return Response::err(id, -32001, "session/kawari_overlay: Kawari is off (session/kawari {on:true})");
+            }
+            let mut len = req.params.get("length").and_then(|v| v.as_u64()).unwrap_or(256) as usize;
+            if let Some(b) = req.params.get("bytes") {
+                let bytes = match kawari_bytes_param(b, "bytes") {
+                    Ok(v) => v,
+                    Err(e) => return Response::err(id, -32602, format!("session/kawari_overlay: {e}")),
+                };
+                if index + bytes.len() > 0x100 {
+                    return Response::err(id, -32602, "session/kawari_overlay: the write runs past $FF");
+                }
+                for (i, &v) in bytes.iter().enumerate() {
+                    if let Err(e) = st.session.machine.kawari_write_overlay((index + i) as u8, v) {
+                        return Response::err(id, -32001, format!("session/kawari_overlay: {e}"));
+                    }
+                }
+                st.force_present_frame = true;
+                len = bytes.len();
+            }
+            let len = len.min(0x100 - index);
+            let m = &st.session.machine;
+            let bytes: Vec<u8> =
+                (0..len).map(|i| m.kawari_read_overlay((index + i) as u8).unwrap_or(0)).collect();
+            Response::ok(id, json!({ "index": index, "bytes": bytes }))
+        }
+
+        // Spec 927 C1 — the co-processor: its 6502's registers, its microcode state, the
+        // CPU_CTRL bits, the start address, the stall and the bus it drives. Read-only; its
+        // control registers are overlay registers (`session/kawari_overlay`). `null` with
+        // Kawari off.
+        "session/kawari_coproc" => {
+            let st = state.lock().unwrap();
+            let c = st.session.machine.kawari_coproc_status();
+            Response::ok(id, json!({
+                "enabled": c.is_some(),
+                "coproc": c.map(|c| kawari_coproc_json(&c)),
+            }))
+        }
+
+        // Spec 927 — Kawari's two images: bind them to host files, load them, read them.
+        // `{ eeprom_path?, flash_path?, eeprom_data?, flash_data?, persist?, read? }`.
+        // `*_data` (base64) loads bytes into the running Kawari; `read: "eeprom"|"flash"`
+        // returns the image as base64 `data`. With nothing bound an image uses its default
+        // location, `~/.trx64/kawari/eeprom.bin` / `flash.bin`; a `*_path` string binds
+        // another file instead (an existing file is loaded into a running Kawari now, a
+        // missing one is written with the image so file and session agree), `null` writes a
+        // dirty image back and unbinds, and the default takes over the same way. An image is
+        // loaded from its file when Kawari is switched on, and written back when dirty once
+        // its writes have settled; `persist: true` writes every image with a file now. A path
+        // goes through the medium resolver, so a sandbox (`--scratch`) reads and writes only
+        // its scratch copies — the defaults too. Reply `{ images, written? }`;
+        // `images.*.path` names the file in use, `images.*.default` whether it is the default.
+        "session/kawari_images" => {
+            let mut st = state.lock().unwrap();
+            let mut written = Value::Null;
+            // Literal keys: tests/no_writeback.rs finds a path-taking door by them.
+            for (key, eeprom, param) in [
+                ("eeprom_path", true, req.params.get("eeprom_path")),
+                ("flash_path", false, req.params.get("flash_path")),
+            ] {
+                let Some(v) = param else { continue };
+                if v.is_null() {
+                    // Unbind: the image goes to the file it was bound to, and the default
+                    // location takes over as a bind of it would — an existing default is
+                    // loaded into a running Kawari, a missing one is created below.
+                    let w = kawari_persist_images(&mut st, false);
+                    if written.is_null() {
+                        written = w;
+                    }
+                    kawari_set_path(&mut st, eeprom, None);
+                    if st.session.machine.kawari_enabled() {
+                        let (de, df) = kawari_default_image_paths(&st);
+                        if let Some(p) = (if eeprom { de } else { df }).filter(|p| std::path::Path::new(p).is_file()) {
+                            if let Err(e) = kawari_load_file(&mut st, eeprom, &p) {
+                                return Response::err(id, -32001, format!("session/kawari_images: {e}"));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let Some(arg) = v.as_str().filter(|s| !s.is_empty()) else {
+                    return Response::err(id, -32602, format!("session/kawari_images: `{key}` is a path or null"));
+                };
+                let path = match medium_path(&st, arg) {
+                    Ok(p) => p,
+                    Err(e) => return Response::err(id, -32001, format!("session/kawari_images: {e}")),
+                };
+                if std::path::Path::new(&path).is_file() {
+                    // Too big is refused by name even with Kawari off, before the bind.
+                    let limit = if eeprom { KAWARI_EEPROM_LIMIT } else { KAWARI_FLASH_LIMIT };
+                    let len = std::fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(0);
+                    if len > limit {
+                        return Response::err(id, -32602, format!(
+                            "session/kawari_images: {path} has {len} bytes; a Kawari {} image has at most {limit}",
+                            if eeprom { "EEPROM" } else { "flash" }
+                        ));
+                    }
+                    if st.session.machine.kawari_enabled() {
+                        if let Err(e) = kawari_load_file(&mut st, eeprom, &path) {
+                            return Response::err(id, -32001, format!("session/kawari_images: {e}"));
+                        }
+                    }
+                }
+                kawari_set_path(&mut st, eeprom, Some(path));
+            }
+            // Load image bytes into the running Kawari (clean afterwards; a bound file is not
+            // written by the load — `persist: true` does that).
+            for (eeprom, param) in [(true, req.params.get("eeprom_data")), (false, req.params.get("flash_data"))] {
+                let Some(b64) = param.and_then(|v| v.as_str()) else { continue };
+                let bytes = match base64_decode(b64) {
+                    Ok(b) => b,
+                    Err(e) => return Response::err(id, -32602, format!("session/kawari_images: {e}")),
+                };
+                let r = if eeprom {
+                    st.session.machine.kawari_load_eeprom(&bytes)
+                } else {
+                    st.session.machine.kawari_load_flash(&bytes)
+                };
+                if let Err(e) = r {
+                    return Response::err(id, -32001, format!("session/kawari_images: {e}"));
+                }
+            }
+            if st.session.machine.kawari_enabled() {
+                kawari_create_missing_files(&mut st);
+            }
+            if req.params.get("persist").and_then(|v| v.as_bool()) == Some(true) {
+                written = kawari_persist_images(&mut st, true);
+            }
+            let mut out = json!({ "images": kawari_images_json(&st) });
+            if !written.is_null() {
+                out["written"] = written;
+            }
+            // `read: "eeprom" | "flash"` — the image's bytes, base64 (`data`).
+            if let Some(which) = req.params.get("read").and_then(|v| v.as_str()) {
+                let img = match which {
+                    "eeprom" => st.session.machine.kawari_eeprom_image(),
+                    "flash" => st.session.machine.kawari_flash_image(),
+                    _ => return Response::err(id, -32602, "session/kawari_images: `read` is \"eeprom\" or \"flash\""),
+                };
+                match img {
+                    Some(b) => out["data"] = json!(base64_encode(b)),
+                    None => return Response::err(id, -32001, "session/kawari_images: Kawari is off; its images exist only while it is on"),
+                }
+            }
+            Response::ok(id, out)
         }
 
         // Spec 813 §8 — a bulk, side-effect-free byte read at the current cycle.
@@ -8543,9 +9043,23 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             if !matches!(scale, 1 | 2 | 4) {
                 return Response::err(id, -32602, "runtime/render_screen: scale must be 1, 2, or 4");
             }
+            // Spec 927 — `display: true` renders at the display's shape: a Kawari canvas (768
+            // wide, a pixel half a lores pixel wide) is scaled by scale/2 in x, so `scale: 2`
+            // gives 768×544 on PAL for both pictures, the board's doubled line. Without it the
+            // canvas is scaled as it is. With Kawari on the reply says `format: "rgb"`, as
+            // `session/screenshot` does.
+            let display = req.params.get("display").and_then(|v| v.as_bool()).unwrap_or(false);
             let st = state.lock().unwrap();
-            let (url, w, h) = render_screenshot(&st.session.machine, scale);
-            Response::ok(id, json!({ "dataUrl": url, "width": w, "height": h, "scale": scale }))
+            let (url, w, h) = if display {
+                render_screenshot_display(&st.session.machine, scale)
+            } else {
+                render_screenshot(&st.session.machine, scale)
+            };
+            let mut out = json!({ "dataUrl": url, "width": w, "height": h, "scale": scale });
+            if st.session.machine.kawari_enabled() {
+                out["format"] = json!("rgb");
+            }
+            Response::ok(id, out)
         }
 
         // CPU-isolated inject + register-set monitor (subset: wr, r, r reg=val).
@@ -8601,7 +9115,7 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             let st = state.lock().unwrap();
             let mut body = monitor_machine_json(&st);
             body["asmCursor"] = json!(st.mon.state.asm_cursor);
-            merge_identity(&mut body, st.session.machine.model());
+            merge_machine_identity(&mut body, &st.session.machine);
             Response::ok(id, body)
         }
 
@@ -11438,25 +11952,38 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             let screen = bank_base + (((d018 >> 4) & 0xf) as u64) << 10;
             let charset = bank_base + (((d018 >> 1) & 7) as u64) << 11;
             let bitmap = bank_base + if d018 & 8 != 0 { 0x2000u64 } else { 0 };
-            // Optional pixel resolve (display coords 0..319 × 0..199).
+            // Spec 927 — with Kawari on the client sees the 768-wide frame: the display is
+            // 640 × 200 (a lores pixel two of them, a hires pixel one), and a pixel of a
+            // hires mode names the VRAM bytes that drew it.
+            let kf = trx64_core::kawari::inspect::KawariFrozen::from_machine(m);
+            let scale = if kf.is_some() { trx64_core::kawari::inspect::CANVAS_SCALE as u64 } else { 1 };
+            // Optional pixel resolve (display coords 0..319 × 0..199; 0..639 with Kawari).
             let pixel = match (
                 req.params.get("x").and_then(|v| v.as_u64()),
                 req.params.get("y").and_then(|v| v.as_u64()),
             ) {
-                (Some(x), Some(y)) if x < 320 && y < 200 => {
+                (Some(x), Some(y)) if x < 320 * scale && y < 200 => {
                     let (cw, _h, rgba) = m.render_canvas_rgba();
                     // Display origin in the canvas: the left border's width, and display
                     // row 0 (raster 51) below the window's first line — (32, 35) on PAL,
-                    // (32, 23) on NTSC.
+                    // (32, 23) on NTSC; x doubled with Kawari.
                     let win = &m.model().window;
-                    let cx = win.border_left as usize + x as usize;
+                    let cx = win.border_left as usize * scale as usize + x as usize;
                     let cy = (51 - win.first_line as usize) + y as usize;
                     let off = (cy * cw + cx) * 4;
-                    json!({ "x": x, "y": y, "rgba": [rgba[off], rgba[off+1], rgba[off+2], rgba[off+3]] })
+                    let mut px = json!({ "x": x, "y": y, "rgba": [rgba[off], rgba[off+1], rgba[off+2], rgba[off+3]] });
+                    if let Some(k) = kf.as_ref() {
+                        let vic = [d011, d016, d018, v(0x21)];
+                        if let Some(mut n) = trx64_core::vic_inspect::hires_node_at(k, x as i64, y as i64, vic) {
+                            trx64_core::vic_inspect::kawari_finish_node(&mut n, k, x as i64, y as i64, win);
+                            px["node"] = n.to_json();
+                        }
+                    }
+                    px
                 }
                 _ => serde_json::Value::Null,
             };
-            Response::ok(id, json!({
+            let mut out = json!({
                 "mode": mode_bits,
                 "modeName": mode_name,
                 "bank": bank_base,
@@ -11465,10 +11992,14 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 "bitmap": bitmap,
                 "border": (v(0x20) & 0xf) as u64,
                 "background": (v(0x21) & 0xf) as u64,
-                "width": m.model().window.width(),
+                "width": m.model().window.width() * scale as usize,
                 "height": m.model().window.height(),
                 "pixel": pixel
-            }))
+            });
+            if let Some(k) = kf.as_ref() {
+                out["kawari"] = k.regs.snapshot_json();
+            }
+            Response::ok(id, out)
         }
 
         // ── Spec 710 — granular vic/inspect/* (rides the 705.B checkpoint ring) ──
@@ -11533,16 +12064,33 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             let vis = trx64_core::vic_inspect::visible_frame(&snapshot);
             let provenance = snapshot.get("vicProvenance").cloned().filter(|p| !p.is_null());
             let run_state = if st.session.running { "running" } else { "paused" };
+            let mut geometry = json!({
+                "visible": { "width": vis.0, "height": vis.1 },
+                "displayOrigin": { "x": vis.2, "y": vis.3 },
+                "cell": { "w": 8, "h": 8, "cols": 40, "rows": 25 },
+            });
+            // Spec 927 — with Kawari on the frame is 768 wide: the display is 640 wide, an
+            // 80-column text cell 8 pixels wide, a lores cell 16, a hires bitmap has no
+            // cells (the 8 × 8 grid is the colour cells of the 640 × 200 mode).
+            if let Some(k) = frame_snap.get("kawari") {
+                let text80 = k["mode"] == "kawari_text_80";
+                let cells80 = text80 || k["mode"] == "kawari_640x200";
+                geometry["display"] = json!({ "width": 640, "height": 200 });
+                geometry["cell"] = if cells80 {
+                    json!({ "w": 8, "h": 8, "cols": 80, "rows": 25 })
+                } else if k["hires"] == true {
+                    Value::Null
+                } else {
+                    json!({ "w": 16, "h": 8, "cols": 40, "rows": 25 })
+                };
+                geometry["canvasScale"] = json!(trx64_core::kawari::inspect::CANVAS_SCALE);
+            }
             Response::ok(id, json!({
                 "checkpointId": r.id,
                 "frame": frame_snap,
                 "provenance": provenance,
                 "runState": run_state,
-                "geometry": {
-                    "visible": { "width": vis.0, "height": vis.1 },
-                    "displayOrigin": { "x": vis.2, "y": vis.3 },
-                    "cell": { "w": 8, "h": 8, "cols": 40, "rows": 25 },
-                },
+                "geometry": geometry,
             }))
         }
 
@@ -12744,8 +13292,8 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             let refs = st.checkpoint_ring.list();
             let mut thumbnails: Vec<Value> = Vec::new();
             for r in &refs {
-                let (w, h, palette, indices) = if let Some(t) = st.checkpoint_thumbs.get(&r.id) {
-                    (t.width, t.height, t.palette.clone(), t.indices.clone())
+                let t = if let Some(t) = st.checkpoint_thumbs.get(&r.id) {
+                    t.clone()
                 } else if let Some(cp) = st.checkpoint_ring.restore_snapshot(&r.id) {
                     match checkpoint_thumbnail(&cp) {
                         Some(v) => v,
@@ -12754,16 +13302,27 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
                 } else {
                     continue;
                 };
-                thumbnails.push(json!({
+                // Spec 927 — a Kawari picture comes as `format: "rgb"` + `rgb` (w*h RGB
+                // triplets) instead of `palette` + `indices`; an indexed one is unchanged.
+                let mut entry = json!({
                     "id": r.id,
                     "cycles": r.cycles,
                     "frame": r.frame,
                     "pinned": r.pinned,
-                    "width": w as u64,
-                    "height": h as u64,
-                    "palette": base64_encode(&palette),
-                    "indices": base64_encode(&indices),
-                }));
+                    "width": t.width as u64,
+                    "height": t.height as u64,
+                });
+                match &t.rgb {
+                    Some(rgb) => {
+                        entry["format"] = json!("rgb");
+                        entry["rgb"] = json!(base64_encode(rgb));
+                    }
+                    None => {
+                        entry["palette"] = json!(base64_encode(&t.palette));
+                        entry["indices"] = json!(base64_encode(&t.indices));
+                    }
+                }
+                thumbnails.push(entry);
             }
             Response::ok(id, json!({ "thumbnails": thumbnails }))
         }
@@ -13104,6 +13663,9 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             let mut st = state.lock().unwrap();
             let bytes = trx64_core::vsf::save_vsf(&mut st.session.machine);
             let bytes_written = bytes.len();
+            // Spec 927 — VICE's snapshot has no Kawari module: the file holds the VIC-II
+            // alone, and the reply says what was left out.
+            let kawari_left_out = st.session.machine.kawari_enabled();
             drop(st);
             // Response shape MATCHES the TS daemon (ws-server.ts vsf/save handler):
             //   { savedPath, bytes }  — savedPath is volatile (oracle whitelists `path`-
@@ -13112,10 +13674,20 @@ fn dispatch_request(req: Request, state: &SharedState) -> Response {
             //   oracle compares; both daemons get the SAME output_path param, so it is
             //   byte-equal anyway). `bytes` = on-disk file size.
             match write_output(&output_path, &bytes) {
-                Ok(()) => Response::ok(id, json!({
-                    "savedPath": output_path,
-                    "bytes": bytes_written
-                })),
+                Ok(()) => {
+                    let mut out = json!({
+                        "savedPath": output_path,
+                        "bytes": bytes_written
+                    });
+                    if kawari_left_out {
+                        out["omitted"] = json!(["kawari"]);
+                        out["note"] = json!(
+                            "the Kawari VIC-II is not in the file (VICE's snapshot has no Kawari module): \
+                             its VRAM, registers, palette, co-processor and images are left out"
+                        );
+                    }
+                    Response::ok(id, out)
+                }
                 Err(e) => Response::err(id, -32001, format!("vsf/save: write error: {e}")),
             }
         }
@@ -13940,6 +14512,12 @@ fn medium_path(st: &State, arg: &str) -> Result<String, String> {
 /// path actually written.
 fn write_medium(path: &str, bytes: &[u8]) -> std::io::Result<String> {
     let target = scratch::sink(path);
+    // Spec 927 — the directory of the file actually written is made when missing (the
+    // Kawari images' default `~/.trx64/kawari` on first use); under `--scratch` that is the
+    // scratch dir, so nothing outside it is created.
+    if let Some(dir) = std::path::Path::new(&target).parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
+        std::fs::create_dir_all(dir)?;
+    }
     std::fs::write(&target, bytes)?;
     Ok(target)
 }
@@ -14851,6 +15429,560 @@ pub(crate) fn stream_maybe_autopersist_cart(st: &mut State, now_ms: u64) {
     }
 }
 
+// ── Spec 927 — the Kawari VIC-II's host side ────────────────────────────────────────────
+
+/// The session's Kawari VIC-II: whether one is installed, the host files its two images
+/// use, and their lazy write-back.
+///
+/// `installed` is the session's setting and survives a power cycle. The fresh machine of a
+/// power-on has no Kawari (`Machine::new`); [`do_power_on`] puts it back with the images it
+/// had, as a Kawari is a chip on the board and a power cut does not take it out (the model
+/// survives a power cycle the same way). A restore that leaves the machine with or without
+/// one (a checkpoint, an undump) is adopted by [`kawari_sync`], as a restore across a model
+/// switch is.
+///
+/// The images: the 2 KiB settings EEPROM and the 2 MiB bitstream flash. Each has a host
+/// file: the one bound to it (`session/kawari_images`, the CLI's `--kawari-eeprom` /
+/// `--kawari-flash`), else its default location, `~/.trx64/kawari/eeprom.bin` and
+/// `~/.trx64/kawari/flash.bin` ([`kawari_default_image_paths`], owner decision 2026-12-27).
+/// An image is loaded from its file when Kawari is switched on or the file is bound, a file
+/// that does not exist is created with the current image (an erased EEPROM, a blank flash),
+/// and a dirty image is written back after its write generation has settled for
+/// [`CART_AUTOPERSIST_DEBOUNCE_MS`] — the cartridge flash's pattern. `held_*` carries the
+/// images across a power cycle. Every path comes through `medium_path` and every write goes
+/// through `write_medium`, so a daemon run with `--scratch` (a sandbox) reads scratch copies
+/// and writes only into its scratch dir, the default files included.
+#[derive(Default)]
+pub(crate) struct KawariHost {
+    installed: bool,
+    /// What the clients were last told in `av/hello` (the stream's frame format follows it).
+    announced: bool,
+    /// The explicit binds; `None` = the default location.
+    eeprom_path: Option<String>,
+    flash_path: Option<String>,
+    /// Where the default location is. A test points it at its own directory, so that
+    /// `cargo test` never reads or writes the user's images.
+    pub(crate) default_dir: KawariDefaultDir,
+    held_eeprom: Option<Vec<u8>>,
+    held_flash: Option<Vec<u8>>,
+    /// Write-back bookkeeping: armed while an image is dirty, `seen_gen` the generation
+    /// last observed, `settle_at_ms` when it last moved, `done` once that generation was
+    /// handled (a dirty image without a file stays dirty and is not retried hot).
+    armed: bool,
+    seen_gen: u64,
+    settle_at_ms: u64,
+    done: bool,
+}
+
+/// Spec 927 — the directory of the images' default location.
+#[derive(Default, Clone, Debug)]
+pub(crate) enum KawariDefaultDir {
+    /// `~/.trx64/kawari`, the home resolved as for `~/.trx64/roms`
+    /// (`trx64_core::user_dir::user_kawari_dir`). No home: no default, the images live in
+    /// the session.
+    #[default]
+    User,
+    /// A directory the caller chose (the tests).
+    #[allow(dead_code)]
+    At(PathBuf),
+}
+
+/// The default location's file names.
+pub(crate) const KAWARI_EEPROM_FILE: &str = "eeprom.bin";
+pub(crate) const KAWARI_FLASH_FILE: &str = "flash.bin";
+
+fn kawari_default_dir(st: &State) -> Option<PathBuf> {
+    match &st.kawari.default_dir {
+        KawariDefaultDir::User => trx64_core::user_dir::user_kawari_dir(),
+        KawariDefaultDir::At(d) => Some(d.clone()),
+    }
+}
+
+/// Spec 927 — the host files the two images use when the client bound none: `(eeprom,
+/// flash)`, `~/.trx64/kawari/eeprom.bin` and `~/.trx64/kawari/flash.bin` (owner decision
+/// 2026-12-27). Resolved through `medium_path`, so under `--scratch` an existing default is
+/// read from its scratch copy; a default that does not exist yet gets its place in the
+/// scratch dir (`scratch::sink`), where it is created and read back. The user's files are
+/// never written by a sandbox.
+fn kawari_default_image_paths(st: &State) -> (Option<String>, Option<String>) {
+    let Some(dir) = kawari_default_dir(st) else { return (None, None) };
+    let one = |name: &str| -> Option<String> {
+        let p = dir.join(name).to_string_lossy().to_string();
+        match medium_path(st, &p) {
+            Ok(r) if scratch::active() && !std::path::Path::new(&r).exists() => Some(scratch::sink(&r)),
+            Ok(r) => Some(r),
+            Err(e) => {
+                trx64_core::elog!("[trx64] kawari: the default {p} cannot be used: {e}");
+                None
+            }
+        }
+    };
+    (one(KAWARI_EEPROM_FILE), one(KAWARI_FLASH_FILE))
+}
+
+/// The file each image uses, `[eeprom, flash]`, each `(path, bound)`: the bound file
+/// (`bound = true`), else the default location.
+fn kawari_image_files(st: &State) -> [(Option<String>, bool); 2] {
+    let (de, df) = kawari_default_image_paths(st);
+    let pick = |bound: &Option<String>, default: Option<String>| match bound {
+        Some(p) => (Some(p.clone()), true),
+        None => (default, false),
+    };
+    [pick(&st.kawari.eeprom_path, de), pick(&st.kawari.flash_path, df)]
+}
+
+/// The files in use, `(eeprom, flash)`.
+fn kawari_image_paths(st: &State) -> (Option<String>, Option<String>) {
+    let [(e, _), (f, _)] = kawari_image_files(st);
+    (e, f)
+}
+
+/// An image to power Kawari on with: what the session held across a power cycle (the
+/// chip's content, which a clean load put there and no file has), else the file when it
+/// exists, else `None` (a blank part).
+fn kawari_image_bytes(path: Option<&str>, held: Option<&[u8]>) -> Option<Vec<u8>> {
+    if let Some(h) = held {
+        return Some(h.to_vec());
+    }
+    if let Some(p) = path {
+        if std::path::Path::new(p).is_file() {
+            if let Ok(b) = std::fs::read(p) {
+                return Some(b);
+            }
+        }
+    }
+    None
+}
+
+/// The largest image each part takes.
+const KAWARI_EEPROM_LIMIT: usize = 2048;
+const KAWARI_FLASH_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Load an image file into the running Kawari (a bind, or the default taking over after an
+/// unbind). Refused by name when the file is bigger than the part.
+fn kawari_load_file(st: &mut State, eeprom: bool, path: &str) -> Result<(), String> {
+    let limit = if eeprom { KAWARI_EEPROM_LIMIT } else { KAWARI_FLASH_LIMIT };
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    if bytes.len() > limit {
+        return Err(format!(
+            "{path} has {} bytes; a Kawari {} image has at most {limit}",
+            bytes.len(),
+            if eeprom { "EEPROM" } else { "flash" }
+        ));
+    }
+    if eeprom {
+        st.session.machine.kawari_load_eeprom(&bytes)
+    } else {
+        st.session.machine.kawari_load_flash(&bytes)
+    }
+}
+
+/// Spec 927 — put Kawari into the machine, which already stands at the frame boundary,
+/// with the session's images. A file that does not exist yet is written with the image
+/// right away, so that file and session agree from the first moment.
+fn kawari_install(st: &mut State) -> Result<(), String> {
+    let (ep, fp) = kawari_image_paths(st);
+    let e = kawari_image_bytes(ep.as_deref(), st.kawari.held_eeprom.as_deref());
+    let f = kawari_image_bytes(fp.as_deref(), st.kawari.held_flash.as_deref());
+    st.session.machine.set_kawari_with(true, e.as_deref(), f.as_deref())?;
+    st.kawari.held_eeprom = None;
+    st.kawari.held_flash = None;
+    st.kawari.armed = false;
+    st.kawari.done = false;
+    kawari_create_missing_files(st);
+    Ok(())
+}
+
+/// Write the image of every file in use that does not exist yet (`write_medium` makes the
+/// directory, e.g. `~/.trx64/kawari` on first use). A bound file keeps the name it was
+/// written under (under `--scratch` the scratch copy); a default stays the default.
+fn kawari_create_missing_files(st: &mut State) {
+    let files = kawari_image_files(st);
+    for (eeprom, (path, bound)) in [(true, files[0].clone()), (false, files[1].clone())] {
+        let Some(path) = path.filter(|p| !std::path::Path::new(p).exists()) else { continue };
+        let img = if eeprom { st.session.machine.kawari_eeprom_image() } else { st.session.machine.kawari_flash_image() };
+        let Some(img) = img.map(|b| b.to_vec()) else { continue };
+        match write_medium(&path, &img) {
+            Ok(target) if bound => kawari_set_path(st, eeprom, Some(target)),
+            Ok(_) => {}
+            Err(e) => trx64_core::elog!("[trx64] kawari: cannot create {path}: {e}"),
+        }
+    }
+}
+
+fn kawari_set_path(st: &mut State, eeprom: bool, path: Option<String>) {
+    if eeprom {
+        st.kawari.eeprom_path = path;
+    } else {
+        st.kawari.flash_path = path;
+    }
+}
+
+/// Spec 927 — write the images back to their files: the dirty ones, or with `force` every
+/// one that has a file. Through `write_medium`, so under `--scratch` only the scratch copy is
+/// written; a bound path then names the file that was written. The dirty marks are cleared
+/// only when every dirty image reached a file. `{ eeprom, flash }`, each `null` (nothing
+/// written) or `{ path, bytes }` or `{ path, error }`.
+fn kawari_persist_images(st: &mut State, force: bool) -> Value {
+    let Some((de, df)) = st.session.machine.kawari_images_dirty() else {
+        return json!({ "eeprom": null, "flash": null });
+    };
+    let files = kawari_image_files(st);
+    let mut out = serde_json::Map::new();
+    let mut all = true;
+    for (eeprom, dirty, (path, bound)) in [(true, de, files[0].clone()), (false, df, files[1].clone())] {
+        let key = if eeprom { "eeprom" } else { "flash" };
+        let Some(path) = path.filter(|_| dirty || force) else {
+            all &= !dirty;
+            out.insert(key.into(), Value::Null);
+            continue;
+        };
+        let img = if eeprom { st.session.machine.kawari_eeprom_image() } else { st.session.machine.kawari_flash_image() };
+        let img = img.map(|b| b.to_vec()).unwrap_or_default();
+        match write_medium(&path, &img) {
+            Ok(target) => {
+                out.insert(key.into(), json!({ "path": target, "bytes": img.len() }));
+                if bound {
+                    kawari_set_path(st, eeprom, Some(target));
+                }
+            }
+            Err(e) => {
+                all = false;
+                out.insert(key.into(), json!({ "path": path, "error": e.to_string() }));
+            }
+        }
+    }
+    if all {
+        st.session.machine.kawari_clear_dirty();
+    }
+    Value::Object(out)
+}
+
+/// Spec 927 — the lazy write-back of the Kawari images, every run-loop iteration (and every
+/// embedded advance), running or paused: a dirty image whose write generation has not moved
+/// for [`CART_AUTOPERSIST_DEBOUNCE_MS`] (wall clock) goes to its file once. Tells every
+/// client with `session/kawari_persisted`. The files are resolved only when something is to
+/// be written: this runs hot.
+pub(crate) fn stream_maybe_autopersist_kawari(st: &mut State, now_ms: u64) {
+    let (Some((de, df)), Some(gen)) =
+        (st.session.machine.kawari_images_dirty(), st.session.machine.kawari_writable_generation())
+    else {
+        return;
+    };
+    if !(de || df) {
+        st.kawari.armed = false;
+        return;
+    }
+    if !st.kawari.armed || gen != st.kawari.seen_gen {
+        st.kawari.armed = true;
+        st.kawari.seen_gen = gen;
+        st.kawari.settle_at_ms = now_ms;
+        st.kawari.done = false;
+        return;
+    }
+    if st.kawari.done || now_ms.saturating_sub(st.kawari.settle_at_ms) < CART_AUTOPERSIST_DEBOUNCE_MS {
+        return;
+    }
+    st.kawari.done = true;
+    let written = kawari_persist_images(st, false);
+    let session_id = st.session.id.clone();
+    st.notify.broadcast(
+        "session/kawari_persisted",
+        json!({ "session_id": session_id, "written": written, "auto": true }),
+    );
+}
+
+/// Spec 927 — before the machine is torn down (a power cycle, an undump): write the dirty
+/// images back and hold both, so the Kawari of the next machine gets them.
+fn kawari_hold_for_power_cycle(st: &mut State) {
+    if !st.session.machine.kawari_enabled() {
+        return;
+    }
+    let _ = kawari_persist_images(st, false);
+    st.kawari.held_eeprom = st.session.machine.kawari_eeprom_image().map(|b| b.to_vec());
+    st.kawari.held_flash = st.session.machine.kawari_flash_image().map(|b| b.to_vec());
+}
+
+/// Spec 927 — the power-on half: a session with Kawari installed gets it back on the fresh
+/// machine, with the images it held (or its files). The fresh machine stands at cycle 0;
+/// should its raster not be at line 0, it is advanced there first.
+fn kawari_reinstall_after_power_on(st: &mut State) {
+    if !st.kawari.installed || st.session.machine.kawari_enabled() {
+        return;
+    }
+    let r = if st.session.machine.vic.raster_line == 0 {
+        Ok(())
+    } else {
+        advance_to_frame_boundary(st)
+    };
+    if let Err(e) = r.and_then(|()| kawari_install(st)) {
+        trx64_core::elog!("[trx64] kawari: not back after the power-on: {e}");
+        st.kawari.installed = false;
+    }
+}
+
+/// Spec 927 — after a restore onto a fresh machine (an undump). A checkpoint carries the
+/// flash image (`kawariFlash`, `carried`), and the restore put it on. One written before
+/// it did gets the flash the torn-down machine held, else its file.
+fn kawari_after_power_cycle_restore(st: &mut State, carried: bool) {
+    let held = st.kawari.held_flash.take();
+    st.kawari.held_eeprom = None;
+    if carried || !st.session.machine.kawari_enabled() {
+        return;
+    }
+    let (_, fp) = kawari_image_paths(st);
+    if let Some(f) = kawari_image_bytes(fp.as_deref(), held.as_deref()) {
+        if let Err(e) = st.session.machine.kawari_load_flash(&f) {
+            trx64_core::elog!("[trx64] kawari: the flash did not come back after the restore: {e}");
+        }
+    }
+}
+
+/// Spec 927 — the session follows a machine that gained or lost its Kawari without the
+/// switch (a restore across a switch), and the clients learn a changed frame format.
+/// Returns whether `av/hello` is owed. Run after every request and every loop iteration,
+/// beside the model's identity ([`sync_model_identity`]).
+fn kawari_sync(st: &mut State) -> bool {
+    let on = st.session.machine.kawari_enabled();
+    // A powered-off machine has no chip to adopt; the setting waits for the power-on.
+    if st.session.powered && on != st.kawari.installed {
+        st.kawari.installed = on;
+        if on {
+            // A restore onto a machine without Kawari gives a blank flash: the file is the
+            // machine's own.
+            let (_, fp) = kawari_image_paths(st);
+            if let Some(f) = kawari_image_bytes(fp.as_deref(), None) {
+                let _ = st.session.machine.kawari_load_flash(&f);
+            }
+            st.kawari.armed = false;
+            st.kawari.done = false;
+        }
+    }
+    if on != st.kawari.announced {
+        st.kawari.announced = on;
+        return true;
+    }
+    false
+}
+
+/// Spec 927 C3 — THE switch, on the session alone: write the dirty images back when Kawari
+/// goes out, advance to the frame boundary (raster line 0) on the one advance (breakpoints,
+/// observers, a JAM stop it and say so), then put Kawari in with the session's images or
+/// take it out. `session/kawari`, the monitor's `kawari on|off` (through
+/// [`switch_session_kawari`]) and a replay of a recording ([`MachineScenarioTarget`]) all
+/// end here, so the three cannot mean different things. The caller pauses and resumes.
+/// Returns what the write-back wrote (`Null` on the way in).
+fn kawari_switch_at_frame_boundary(st: &mut State, on: bool) -> Result<Value, String> {
+    let written = if on { Value::Null } else { kawari_persist_images(st, false) };
+    advance_to_frame_boundary(st)?;
+    if on {
+        kawari_install(st)?;
+    } else {
+        st.session.machine.set_kawari(false)?;
+    }
+    st.kawari.installed = on;
+    st.force_present_frame = true;
+    Ok(written)
+}
+
+/// Spec 927 — switch Kawari on or off on the running machine: pause, advance to the frame
+/// boundary, switch, run on — the model switch's way (spec 863 D5), never a power cycle. A
+/// powered-off machine only takes the setting; the power-on installs it.
+///
+/// `source` and `method` say who asked and through which door, for the input journal: an
+/// armed recording records the switch at the cycle it happened on (a frame boundary), so a
+/// replay switches at the same cycle — as a model switch is recorded (`note_model_switch`).
+pub(crate) fn switch_session_kawari(
+    st: &mut State,
+    on: bool,
+    source: &'static str,
+    method: &str,
+) -> Result<Value, String> {
+    let mut out = json!({ "switched": false });
+    if !st.session.powered {
+        let changed = st.kawari.installed != on;
+        out["switched"] = json!(changed);
+        out["atPowerOn"] = json!(true);
+        st.kawari.installed = on;
+        if changed {
+            let at = st.session.machine.clk;
+            note_kawari_switch(st, at, on, source, method, true);
+        }
+        return Ok(out);
+    }
+    if on == st.session.machine.kawari_enabled() {
+        st.kawari.installed = on;
+        return Ok(out);
+    }
+    // A rewound transport holds the machine; the anchors ahead describe the other VIC.
+    transport_truncate_on_intervention(st);
+    let was_running = st.session.running;
+    st.session.running = false;
+    let r = kawari_switch_at_frame_boundary(st, on);
+    st.session.running = was_running;
+    let written = r?;
+    if !on {
+        out["written"] = written;
+    }
+    out["switched"] = json!(true);
+    let at = st.session.machine.clk;
+    out["switchedAt"] = json!(at);
+    note_kawari_switch(st, at, on, source, method, false);
+    Ok(out)
+}
+
+/// Spec 927 C3 — record a Kawari switch in the armed input journal, at the cycle it
+/// happened: `detail.on`, and `atPowerOn` for a powered-off machine.
+fn note_kawari_switch(st: &mut State, cycle: u64, on: bool, source: &'static str, method: &str, at_power_on: bool) {
+    let Some(j) = st.input_journal.as_mut() else { return };
+    if j.entries.len() >= INPUT_JOURNAL_MAX {
+        j.dropped += 1;
+        return;
+    }
+    let mut detail = json!({ "on": on });
+    if at_power_on {
+        detail["atPowerOn"] = json!(true);
+    }
+    j.entries.push(InputJournalEntry { cycle, kind: "kawari", source, method: method.to_string(), detail });
+}
+
+/// The chip names of Kawari's `chip` field.
+fn kawari_chip_name(chip: u8) -> &'static str {
+    match chip {
+        0 => "6567R8",
+        1 => "6569R3",
+        2 => "6567R56A",
+        3 => "6569R1",
+        _ => "?",
+    }
+}
+
+/// Spec 927 — the facts about the two images, for `session/kawari` and
+/// `session/kawari_images`: each image's file (bound, or the default location with
+/// `default: true`), whether it exists, whether the image is dirty.
+fn kawari_images_json(st: &State) -> Value {
+    let dirty = st.session.machine.kawari_images_dirty();
+    let [(ep, eb), (fp, fb)] = kawari_image_files(st);
+    let one = |path: &Option<String>, bound: bool, d: Option<bool>| {
+        json!({
+            "path": path,
+            "default": !bound && path.is_some(),
+            "exists": path.as_deref().is_some_and(|p| std::path::Path::new(p).is_file()),
+            "dirty": d,
+        })
+    };
+    json!({
+        "eeprom": one(&ep, eb, dirty.map(|d| d.0)),
+        "flash": one(&fp, fb, dirty.map(|d| d.1)),
+        "generation": st.session.machine.kawari_writable_generation(),
+    })
+}
+
+/// Spec 927 C1 — what `session/kawari` reports: the switch, the unlock, the identity the
+/// chip reports (version, CAP, variant), the live chip, the engines, the co-processor, the
+/// EEPROM and flash, and the images. With Kawari off only the switch and the images.
+fn kawari_status_json(st: &State) -> Value {
+    use trx64_core::kawari as kw;
+    let m = &st.session.machine;
+    let mut out = json!({
+        "enabled": m.kawari_enabled(),
+        "installed": st.kawari.installed,
+        "frameFormat": if m.kawari_enabled() { "rgb" } else { "indexed" },
+        "images": kawari_images_json(st),
+    });
+    let Some(s) = m.kawari_status() else { return out };
+    let variant: String = kw::VARIANT_NAME.iter().take_while(|&&b| b != 0).map(|&b| b as char).collect();
+    let c = m.render_canvas();
+    let more = json!({
+        "locked": !s.unlocked,
+        "activationCounter": s.activation_ctr,
+        "version": format!("{}.{}", kw::VERSION_MAJOR, kw::VERSION_MINOR),
+        "versionMajor": kw::VERSION_MAJOR,
+        "versionMinor": kw::VERSION_MINOR,
+        "capLo": kw::CAP_LO,
+        "capHi": kw::CAP_HI,
+        "variant": variant,
+        "chip": s.chip,
+        "chipName": kawari_chip_name(s.chip),
+        // The chip the EEPROM asks for when its model cannot run here; null otherwise.
+        "chipWanted": s.chip_wanted,
+        "chipWantedName": s.chip_wanted.map(kawari_chip_name),
+        "flags": s.flags,
+        "videoMode1": s.video_mode1,
+        "videoMode2": s.video_mode2,
+        "port1": { "lo": s.port1[0], "hi": s.port1[1], "idx": s.port1[2] },
+        "port2": { "lo": s.port2[0], "hi": s.port2[1], "idx": s.port2[2] },
+        "engines": {
+            "copyBusy": s.copy_busy,
+            "fillBusy": s.fill_busy,
+            "dmaBusy": s.dma_busy,
+            "blitBusy": s.blit_busy,
+        },
+        "eepromBusy": s.eeprom_busy,
+        "flashBusy": s.flash_busy,
+        "flashVerifyError": s.flash_verify_error,
+        "coproc": m.kawari_coproc_status().map(|c| kawari_coproc_json(&c)),
+        "canvas": { "width": c.width(), "height": c.height() },
+    });
+    if let (Some(o), Value::Object(more)) = (out.as_object_mut(), more) {
+        o.extend(more);
+    }
+    out
+}
+
+/// The co-processor as `session/kawari_coproc` and `session/kawari` show it.
+fn kawari_coproc_json(c: &trx64_core::kawari::CoprocStatus) -> Value {
+    json!({
+        "a": c.a, "x": c.x, "y": c.y, "s": c.s, "p": c.p, "pc": c.pc,
+        "state": c.state,
+        "inResetSequence": c.in_reset_sequence,
+        "reset": c.reset, "irq": c.irq, "nmi": c.nmi, "hold": c.hold,
+        "speed": c.speed,
+        "start": c.start,
+        "stalled": c.stalled,
+        "addr": c.addr_r,
+        "write": c.we_r,
+        // Spec 927 §5.10 — where it stands for the monitor: the instruction (at a
+        // boundary the next one), whether it is between instructions, stopped by the
+        // monitor, a register set still to land, and the registers the next instruction
+        // sees.
+        "insnPc": c.insn_pc,
+        "atBoundary": c.at_boundary,
+        "frozen": c.frozen,
+        "setPending": c.set_pending,
+        "next": { "a": c.next[0], "x": c.next[1], "y": c.next[2], "s": c.next[3], "p": c.next[4] },
+    })
+}
+
+/// A byte list from a request: `[1, 2, 3]`, each 0..255.
+fn kawari_bytes_param(v: &Value, what: &str) -> Result<Vec<u8>, String> {
+    let a = v.as_array().ok_or_else(|| format!("`{what}` must be an array of bytes"))?;
+    a.iter()
+        .map(|b| {
+            b.as_u64()
+                .filter(|&b| b <= 0xff)
+                .map(|b| b as u8)
+                .ok_or_else(|| format!("`{what}` holds a value that is not a byte"))
+        })
+        .collect()
+}
+
+/// Spec 927 C1 — the live machine's identity for a reply or `av/hello`: the model's
+/// ([`merge_identity`]), and with Kawari on the canvas the picture really has (768 wide)
+/// plus `kawari: true` and `vicFmt: 2` (the stream's RGB frame). With Kawari off the reply
+/// is exactly the model's identity, as before spec 927.
+fn merge_machine_identity(v: &mut Value, machine: &trx64_core::Machine) {
+    merge_identity(v, machine.model());
+    if machine.kawari_enabled() {
+        let c = machine.render_canvas();
+        if let Some(o) = v.as_object_mut() {
+            o.insert("canvas".into(), json!({ "width": c.width(), "height": c.height() }));
+            o.insert("kawari".into(), json!(true));
+            o.insert("vicFmt".into(), json!(streaming::VIC_FMT_RGB));
+        }
+    }
+}
+
 /// ITEM 2 — disk lazy host-file writeback (.d64/.g64). PARITY-NEUTRAL ENHANCEMENT:
 /// the c64re TS runtime writes the host disk file EAGERLY at the GCR-data-writeback
 /// commit point (fsimage_dxx.ts:428 hostFlush, BUG-023 — VICE's fd IS the real file).
@@ -15000,14 +16132,27 @@ pub(crate) fn stream_maybe_autocapture(st: &mut State, frame: u64, elapsed_cycle
     let cycles = st.session.machine.c64_core.clk;
     // Render-anchor: the framebuffer-omitted core payload. A capture Err is a ring gap,
     // swallowed — the advance continues.
-    let cp = capture_recorder_anchor_payload(&mut st.session);
+    // The cart blobs and the Kawari flash go to the ring raw: no base64 of them per
+    // anchor, and an unchanged one is matched by comparison (`capture_with_blobs`).
+    let (cp, cart_flash) = capture_anchor_without_pooled_blobs(&mut st.session);
+    let mut blobs: Vec<(&'static str, &[u8])> = Vec::with_capacity(3);
+    if let Some(b) = anchor_cart_bytes(&st.session.machine) {
+        blobs.push(("cartBytes", b));
+    }
+    if let Some(f) = cart_flash.as_deref() {
+        blobs.push(("cartFlash", f));
+    }
+    if let Some(f) = st.session.machine.kawari_flash_image() {
+        blobs.push(("kawariFlash", f));
+    }
+    let captured = st.checkpoint_ring.capture_with_blobs(cp, frame, cycles, &blobs);
     // Spec 769.5a — store a downscaled thumbnail of the live frame keyed by the ring's
     // assigned id, in the SEPARATE thumb store (= c64re captureThumb at the auto-capture
     // point). The anchor itself stays framebuffer-omitted (BUG-049); the filmstrip reads the
     // picture from this store, so every auto-anchor gets a thumbnail.
-    if let Ok(r) = st.checkpoint_ring.capture(cp, frame, cycles) {
-        let (w, h, indices) = st.session.machine.render_canvas_indices();
-        if let Some(thumb) = make_thumb_from_canvas(w, h, &indices) {
+    if let Ok(r) = captured {
+        // Spec 927 — the picture's thumbnail: indexed, or RGB with Kawari on.
+        if let Some(thumb) = make_thumb_from_machine(&st.session.machine) {
             store_checkpoint_thumb(st, r.id, thumb);
         }
     }
@@ -15079,6 +16224,8 @@ struct MachineTarget<'a> {
     full_machine: bool,
     /// Spec 863 — every model switch performed: `{ cycle, rasterLine, from, name }`.
     switches: Vec<Value>,
+    /// Spec 927 — every Kawari switch performed: `{ cycle, rasterLine, on }`.
+    kawari_switches: Vec<Value>,
 }
 
 impl<'a> trx64_core::scenario_player::ScenarioTarget for MachineTarget<'a> {
@@ -15122,23 +16269,48 @@ impl<'a> trx64_core::scenario_player::ScenarioTarget for MachineTarget<'a> {
         }
         Ok(row.timing.cycles_per_frame)
     }
+    /// Spec 927 — the Kawari switch a recording performed, on the bare machine: advanced to
+    /// the frame boundary on this target's own run path, then `set_kawari`. A bare machine
+    /// has no session, so its Kawari powers on with blank images.
+    fn switch_kawari(&mut self, on: bool) -> Result<(), String> {
+        if self.machine.kawari_enabled() == on {
+            return Ok(());
+        }
+        let full = self.full_machine;
+        advance_machine_to_frame_boundary(self.machine, |m| run_machine_budget(m, 1, full))?;
+        self.machine.set_kawari(on)?;
+        self.kawari_switches.push(json!({
+            "cycle": self.machine.clk,
+            "rasterLine": self.machine.vic.raster_line,
+            "on": on,
+        }));
+        Ok(())
+    }
 }
 
 /// The scenario-player replay target over the live STATE. Every input method is
 /// `MachineTarget`'s (one meaning for an input); only what needs the session stays here:
 /// `run_for` is a run through the one advance (`run_inline`: traces, observers, breakpoints)
-/// and the model switch goes through `switch_at_frame_boundary` (it also moves `session.model`).
+/// and the model switch goes through `switch_at_frame_boundary` (it also moves `session.model`),
+/// the Kawari switch through `kawari_switch_at_frame_boundary` (the session's images).
 struct MachineScenarioTarget<'a> {
     st: &'a mut State,
     /// Spec 863 — every model switch the replay performed: `{ cycle, from, name }`.
     switches: Vec<Value>,
+    /// Spec 927 — every Kawari switch the replay performed: `{ cycle, rasterLine, on }`.
+    kawari_switches: Vec<Value>,
 }
 
 impl<'a> MachineScenarioTarget<'a> {
     /// The input half of the session, as a machine target. Its `full_machine` is never
     /// consulted: the methods taken through it are the input ones.
     fn inputs(&mut self) -> MachineTarget<'_> {
-        MachineTarget { machine: &mut self.st.session.machine, full_machine: false, switches: Vec::new() }
+        MachineTarget {
+            machine: &mut self.st.session.machine,
+            full_machine: false,
+            switches: Vec::new(),
+            kawari_switches: Vec::new(),
+        }
     }
 }
 
@@ -15174,6 +16346,15 @@ impl<'a> trx64_core::scenario_player::ScenarioTarget for MachineScenarioTarget<'
             }));
         }
         Ok(row.timing.cycles_per_frame)
+    }
+    fn switch_kawari(&mut self, on: bool) -> Result<(), String> {
+        if self.st.session.machine.kawari_enabled() == on {
+            return Ok(());
+        }
+        kawari_switch_at_frame_boundary(self.st, on)?;
+        let m = &self.st.session.machine;
+        self.kawari_switches.push(json!({ "cycle": m.clk, "rasterLine": m.vic.raster_line, "on": on }));
+        Ok(())
     }
 }
 
@@ -15260,6 +16441,12 @@ fn scenario_steps_from_inputs(inputs: &[Value]) -> Vec<trx64_core::scenario_play
             // the row's name (or `{ name }`, the journal entry's detail).
             "model" => match payload.as_str().or_else(|| payload.get("name").and_then(|v| v.as_str())) {
                 Some(name) => ScenarioStepKind::Model { name: name.to_string() },
+                None => continue,
+            },
+            // Spec 927 — a Kawari switch, as the input journal recorded it: the payload is
+            // `true`/`false` (or `{ on }`, the journal entry's detail).
+            "kawari" => match payload.as_bool().or_else(|| payload.get("on").and_then(|v| v.as_bool())) {
+                Some(on) => ScenarioStepKind::Kawari { on },
                 None => continue,
             },
             _ => continue, // unknown input kind → skip (forward-compatible)
@@ -15630,10 +16817,12 @@ fn run_scenario(st: &mut State, scenario: &Value) -> Result<Value, String> {
     let mut target = MachineScenarioTarget {
         st: &mut *st,
         switches: Vec::new(),
+        kawari_switches: Vec::new(),
     };
     play_scenario(&mut target, &mut player, |t| t.st.session.machine.cpu6510.clk, end_clk)?;
 
     let switches = std::mem::take(&mut target.switches);
+    let kawari_switches = std::mem::take(&mut target.kawari_switches);
 
     // (4) Hash the end RAM (scenario.ts:165 — sha256(c64Bus.ram)).
     let end_clk_actual = st.session.machine.cpu6510.clk;
@@ -15651,6 +16840,9 @@ fn run_scenario(st: &mut State, scenario: &Value) -> Result<Value, String> {
         // Spec 863 — where the replay switched models, and what it ended on.
         "modelSwitches": switches,
         "model": st.session.machine.model().name,
+        // Spec 927 — where the replay switched the Kawari VIC-II, and what it ended with.
+        "kawariSwitches": kawari_switches,
+        "kawari": st.session.machine.kawari_enabled(),
     });
     // The live machine obeys its breakpoints, watchpoints and a JAM: a replay they stopped
     // ended where they stopped it, and says so.
@@ -15682,13 +16874,15 @@ pub(crate) struct InputJournalEntry {
     /// The master clock when the daemon applied it. NOT a wall-clock time and NOT a
     /// client timestamp — see the note on `State::input_journal`.
     cycle: u64,
-    /// `key` | `joystick` | `insert` — the three things a C64 can RECEIVE — and `model`.
+    /// `key` | `joystick` | `pot` | `insert` — the things a C64 can RECEIVE — and the two
+    /// switches, `model` and `kawari`.
     /// Scrubbing, rewinding and poking memory are things done TO the machine by an
     /// operator; a scenario that replayed them would not be replaying a session (Spec 814
     /// §8). A model switch is done to the machine too, but it changes what every later
     /// cycle and frame of the recording means, so a replay has to perform it: it is
     /// recorded at the cycle it happened on (a frame boundary), with `detail.name` the row
-    /// and `detail.from` the row before (Spec 863).
+    /// and `detail.from` the row before (Spec 863). A Kawari switch the same way, with
+    /// `detail.on` (Spec 927).
     kind: &'static str,
     /// `human` | `llm`. The session is SHARED, so a recording is what happened to this
     /// machine, all of it — and then says where each piece came from. Recording only the
@@ -16038,6 +17232,13 @@ fn line_trace_record(
         .and_then(|p| p.get("literalPortFbStable"))
         .and_then(trx64_core::native_snapshot::ta_u8_decode)
         .filter(|fb| fb.len() >= trx64_core::render::FB_W * trx64_core::render::FB_H);
+    // Spec 927 — with Kawari on the picture is Kawari's RGB frame; the replay is verified
+    // against it too.
+    let reference_rgb = frozen
+        .get("kawari")
+        .and_then(|k| k.get("fbStable"))
+        .and_then(trx64_core::native_snapshot::ta_u8_decode)
+        .filter(|fb| fb.len() == trx64_core::kawari::video::KW_FB_BYTES);
     let displayed_start = lt::displayed_frame_start(&scratch);
     let next_start = lt::next_frame_start(&scratch);
     let best = lt::replay_anchor(displayed_start, anchor.iter().map(|r| (r.id.clone(), r.cycles)));
@@ -16048,7 +17249,13 @@ fn line_trace_record(
     match anchor_cp {
         Some(a) => {
             restore_checkpoint_into(&mut scratch, &a)?;
-            lt::record_frame(&mut scratch, displayed_start, FrameWhich::Displayed, reference.as_deref())
+            lt::record_frame_kw(
+                &mut scratch,
+                displayed_start,
+                FrameWhich::Displayed,
+                reference.as_deref(),
+                reference_rgb.as_deref(),
+            )
         }
         // `scratch` already stands at the frozen checkpoint.
         None => lt::record_frame(&mut scratch, next_start, FrameWhich::Next, None),
@@ -16273,16 +17480,22 @@ fn transport_move_to(st: &mut State, index: usize) -> Result<Value, String> {
             && st.session.machine.vic.raster_cycle <= 1;
         let want_first = on_boundary || st.transport_raw_frame;
         let frame = st.session.machine.timing().cycles_per_frame;
+        // Spec 927 — a Kawari's RGB frame (`vic.kw.displayed`) is the picture then, and is
+        // carried across the second restore the same way as the VIC's index frame.
+        let pictures = |m: &trx64_core::Machine| (m.vic.displayed.clone(), m.vic.kw.as_ref().map(|kw| kw.displayed.clone()));
         st.session.machine.run_for_full(frame, &mut sink, |_, _, _, _, _, _, _| {});
-        let first = st.session.machine.vic.displayed.clone();
-        let drawn = if want_first {
+        let first = pictures(&st.session.machine);
+        let (drawn, drawn_kw) = if want_first {
             first
         } else {
             st.session.machine.run_for_full(frame, &mut sink, |_, _, _, _, _, _, _| {});
-            st.session.machine.vic.displayed.clone()
+            pictures(&st.session.machine)
         };
         restore_live_checkpoint(&mut st.session, &cp)?;
         st.session.machine.vic.displayed = drawn;
+        if let (Some(kw), Some(fb)) = (st.session.machine.vic.kw.as_mut(), drawn_kw) {
+            kw.displayed = fb;
+        }
         st.transport_shown_frame = if want_first { "first" } else { "second" };
     }
 
@@ -16735,6 +17948,7 @@ fn sandbox_one(
     let mut played = 0usize;
     let mut skipped: Vec<Value> = Vec::new();
     let mut switches: Vec<Value> = Vec::new();
+    let mut kawari_switches: Vec<Value> = Vec::new();
     if inputs.is_empty() {
         if cycles > 0 {
             run_machine_budget(machine, cycles, full_machine);
@@ -16756,11 +17970,12 @@ fn sandbox_one(
         let n_steps = steps.len();
         // The sandbox's own run (D2) has no `at_frame` steps: every step is a cycle.
         let mut player = trx64_core::scenario_player::ScenarioPlayer::new(steps, machine.timing().cycles_per_frame);
-        let mut target = MachineTarget { machine, full_machine, switches: Vec::new() };
+        let mut target = MachineTarget { machine, full_machine, switches: Vec::new(), kawari_switches: Vec::new() };
         play_scenario(&mut target, &mut player, |t| t.machine.cpu6510.clk, start_clk.saturating_add(cycles))
             .map_err(|e| format!("sandbox/run: inputs: {e}"))?;
         played = n_steps - player.remaining();
         switches = std::mem::take(&mut target.switches);
+        kawari_switches = std::mem::take(&mut target.kawari_switches);
     }
     let mut summary = json!({
         "cycles": cycles,
@@ -16776,6 +17991,10 @@ fn sandbox_one(
     if !switches.is_empty() {
         summary["modelSwitches"] = Value::Array(switches);
         summary["model"] = json!(machine.model().name);
+    }
+    if !kawari_switches.is_empty() {
+        summary["kawariSwitches"] = Value::Array(kawari_switches);
+        summary["kawari"] = json!(machine.kawari_enabled());
     }
     // The folder is part of the run's result: a caller that cares about a written disk
     // fetches it from here. Absent when the run wrote nothing.
@@ -17115,10 +18334,12 @@ fn merge_identity(v: &mut Value, model: &trx64_core::model::C64Model) {
 }
 
 /// Spec 863 D7 — the A/V hello: what the frames on the stream are. Sent to a client when it
-/// subscribes and to all of them when the model changes.
+/// subscribes and to all of them when the model changes, or (spec 927) when Kawari is
+/// switched on or off: with Kawari on it carries `kawari: true`, `vicFmt: 2` and the 768-wide
+/// canvas; with Kawari off it is what it was before spec 927.
 pub(crate) fn av_hello(st: &State) -> Value {
     let mut v = json!({ "session_id": st.session.id });
-    merge_identity(&mut v, st.session.machine.model());
+    merge_machine_identity(&mut v, &st.session.machine);
     v
 }
 
@@ -17137,8 +18358,16 @@ fn apply_ring_rate(st: &mut State) {
 /// restore of a checkpoint or dump taken on another model), the session takes it as its
 /// identity — a power cycle then builds that machine again — the ring is re-sized for the
 /// frame rate, and every client gets the new A/V hello.
+///
+/// Spec 927 — the same for Kawari (see [`kawari_sync`]): a switch, or a restore across one,
+/// changes the stream's frame format, and the clients get the A/V hello that says so.
 pub(crate) fn sync_model_identity(st: &mut State) {
+    let kawari_moved = kawari_sync(st);
     if std::ptr::eq(st.session.machine.model(), st.announced_model) {
+        if kawari_moved {
+            let hello = av_hello(st);
+            st.notify.broadcast("av/hello", hello);
+        }
         return;
     }
     st.session.adopt_machine_model();
@@ -17730,10 +18959,15 @@ fn undump_native_snapshot(st: &mut State, path: &str) -> Result<UndumpResult, St
         st.speed_profile = p;
         st.session.machine.vic.speed_profile = p;
     }
-    trx64_core::c64re_snapshot::restore_runtime_checkpoint(
+    let restored = trx64_core::c64re_snapshot::restore_runtime_checkpoint(
         &mut st.session.machine,
         &read.checkpoint,
-    )?;
+    );
+    // Spec 927 — the flash rides in the dump (`kawariFlash`); an older dump keeps the
+    // machine's. Also on the error path: the held copy is dropped either way.
+    let carried = read.checkpoint.get("kawariFlash").is_some_and(|v| !v.is_null());
+    kawari_after_power_cycle_restore(st, carried);
+    restored?;
 
     // Spec 793 — materialize the CART too (refine decision: cart also externalized).
     // The restore re-created the mapper from `cartBytes`; write those bytes out as a
@@ -18281,6 +19515,31 @@ fn ring_dump_info_to_json(info: &trx64_core::ring_dump::RingDumpInfo) -> Value {
 /// NULLED — those ride the recorder's gen-gated medium stream. The small cart
 /// bank/control state still rides the anchor's `media` metadata (c64re semantics).
 fn capture_recorder_anchor_payload(session: &mut Session) -> Value {
+    let (mut cp, cart_flash) = capture_anchor_without_pooled_blobs(session);
+    if let Some(b) = anchor_cart_bytes(&session.machine) {
+        cp["cartBytes"] = trx64_core::native_snapshot::ta_u8(b);
+    }
+    if let Some(f) = cart_flash {
+        cp["cartFlash"] = trx64_core::native_snapshot::ta_u8(&f);
+    }
+    if let Some(f) = session.machine.kawari_flash_image() {
+        cp["kawariFlash"] = trx64_core::native_snapshot::ta_u8(f);
+    }
+    cp
+}
+
+/// The cartridge's `.crt` bytes as an anchor carries them (`capture_cart_blobs`'s first
+/// half), borrowed: the ring's auto-capture hands them over raw.
+fn anchor_cart_bytes(machine: &trx64_core::Machine) -> Option<&[u8]> {
+    machine.cartridge.as_ref()?;
+    machine.cartridge_image.as_ref().map(|img| img.raw_bytes.as_slice())
+}
+
+/// [`capture_recorder_anchor_payload`] with `cartBytes`, `cartFlash` and `kawariFlash`
+/// left null, and the cart's writable flash returned beside it: the ring's auto-capture
+/// hands the blobs to the ring raw (`capture_with_blobs`), which stores the entry the
+/// full payload would give without a base64 round trip of up to 16 MiB per anchor.
+fn capture_anchor_without_pooled_blobs(session: &mut Session) -> (Value, Option<Vec<u8>>) {
     let (disk_path, disk_format) = match session.machine.drive8.get_attached_disk() {
         Some(d) => (
             d.backing_path.clone().unwrap_or_default(),
@@ -18326,8 +19585,10 @@ fn capture_recorder_anchor_payload(session: &mut Session) -> Value {
     // The `.crt` bytes never change during a session, so the ring's content-addressed
     // pool stores exactly ONE copy for the whole window regardless of its length. The
     // flash rides for the separate reason in §7b (a game that writes it, plus the
-    // picture-regeneration frames).
-    let (cart_bytes, cart_flash) = capture_cart_blobs(&mut session.machine);
+    // picture-regeneration frames). Both are returned or borrowed beside the tree, not
+    // put in it (the function's doc).
+    let clk = session.machine.c64_core.clk;
+    let cart_flash = session.machine.cartridge.as_mut().and_then(|c| c.writable_image(clk));
     // Spec 853 D6 — the ring omits the expansion RAM as well as the framebuffer. This is
     // the ONE caller that does: every persisting path (dump, vsf, undump round-trips)
     // carries it, because a `.c64re` pays the 16 MB once and a ring entry would pay it
@@ -18338,11 +19599,16 @@ fn capture_recorder_anchor_payload(session: &mut Session) -> Value {
         &disk_format,
         None,
         None,
-        cart_bytes.as_deref(),
-        cart_flash.as_deref(),
-        trx64_core::c64re_snapshot::CaptureOpts { omit_framebuffer: true, omit_expansion_ram: true },
+        None,
+        None,
+        trx64_core::c64re_snapshot::CaptureOpts {
+            omit_framebuffer: true,
+            omit_expansion_ram: true,
+            kawari_flash_raw: true,
+        },
     );
-    // The GCR overlay is the only slot still omitted here (see above).
+    // Of the media, the GCR overlay is the one an anchor leaves out (see above); the cart
+    // blobs and the Kawari flash ride beside this tree, and the caller puts them back.
     if cp.get("driveDiskImage").is_some() {
         cp["driveDiskImage"] = Value::Null;
     }
@@ -18362,7 +19628,7 @@ fn capture_recorder_anchor_payload(session: &mut Session) -> Value {
             .unwrap_or(true),
         "anchor payload carries a framebuffer — omit_framebuffer was not honoured"
     );
-    cp
+    (cp, cart_flash)
 }
 
 /// Build the live medium descriptors for the recorder gen-gate. Currently the
@@ -18474,17 +19740,22 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-/// Decode a RAM range to an RGBA buffer for the monitor `bitmap` verb. 1:1 with
-/// monitor-bitmap.ts `decode()` + `renderBitmapPng()` (Spec 754 §3.3b): the same
-/// monochrome FG/BG, the same per-mode dims, and the same byte-count, so the
-/// returned `(width, height, bytes)` match the TS render exactly. `read` peeks
-/// RAM through the live CPU lens (= TS `readByte(a, "cpu")`).
+/// Decode a memory range to an RGBA buffer for the monitor `bitmap` verb (Spec 754
+/// §3.3b): `hires`/`charset`/`sprite` in monochrome FG/BG. `read` peeks the lens the
+/// verb names (the CPU's view, or Kawari's VRAM).
+///
+/// Spec 927 — Kawari's hires bitmap layouts, one image pixel per picture pixel, each
+/// line `w` bytes, `h` lines: `640x200` 1 bit (monochrome, as `hires`), `640x200x4`
+/// 2 bits (index `bank << 2 | bits`), `320x200x16` and `160x200x16` 4 bits (high nibble
+/// first). `pal` turns an index into RGB.
 fn monitor_bitmap_decode(
     read: &dyn Fn(u16) -> u8,
     addr: u16,
     w: u32,
     h: u32,
     mode: &str,
+    pal: &dyn Fn(u8) -> [u8; 3],
+    bank: u8,
 ) -> (u32, u32, Vec<u8>, u32) {
     // Monochrome palette (= monitor-bitmap.ts FG/BG): bit set = foreground.
     const FG: [u8; 3] = [0xcc, 0xcc, 0xff];
@@ -18492,17 +19763,45 @@ fn monitor_bitmap_decode(
     let (width, height): (u32, u32) = match mode {
         "charset" => (w * 8, h * 8),
         "sprite" => (w * 24, h * 21),
-        _ => (w * 8, h), // hires
+        "640x200x4" => (w * 4, h),
+        "320x200x16" | "160x200x16" => (w * 2, h),
+        _ => (w * 8, h), // hires, 640x200
     };
     let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
-    let mut set = |x: u32, y: u32, on: bool| {
+    let mut put = |x: u32, y: u32, c: [u8; 3]| {
         let i = ((y * width + x) as usize) * 4;
-        let c = if on { FG } else { BG };
         rgba[i] = c[0];
         rgba[i + 1] = c[1];
         rgba[i + 2] = c[2];
         rgba[i + 3] = 0xff;
     };
+    let line_byte = |y: u32, bx: u32| read(((addr as u32 + y * w + bx) & 0xffff) as u16);
+    match mode {
+        "640x200x4" => {
+            for y in 0..h {
+                for bx in 0..w {
+                    let byte = line_byte(y, bx);
+                    for p in 0..4u32 {
+                        let bits = (byte >> (6 - 2 * p)) & 3;
+                        put(bx * 4 + p, y, pal(((bank & 3) << 2) | bits));
+                    }
+                }
+            }
+            return (width, height, rgba, w * h);
+        }
+        "320x200x16" | "160x200x16" => {
+            for y in 0..h {
+                for bx in 0..w {
+                    let byte = line_byte(y, bx);
+                    put(bx * 2, y, pal(byte >> 4));
+                    put(bx * 2 + 1, y, pal(byte & 0x0f));
+                }
+            }
+            return (width, height, rgba, w * h);
+        }
+        _ => {}
+    }
+    let mut set = |x: u32, y: u32, on: bool| put(x, y, if on { FG } else { BG });
     match mode {
         "charset" => {
             // w×h grid of 8×8 char cells; 8 bytes per cell.
@@ -18535,10 +19834,10 @@ fn monitor_bitmap_decode(
             }
         }
         _ => {
-            // hires: w bytes/row → w*8 px wide, h rows tall; linear.
+            // hires / 640x200: w bytes/row → w*8 px wide, h rows tall; linear.
             for y in 0..h {
                 for bx in 0..w {
-                    let byte = read(((addr as u32 + y * w + bx) & 0xffff) as u16);
+                    let byte = line_byte(y, bx);
                     for b in 0..8u32 {
                         set(bx * 8 + b, y, (byte >> (7 - b)) & 1 != 0);
                     }
@@ -18596,6 +19895,29 @@ fn render_screenshot(machine: &trx64_core::Machine, scale: usize) -> (String, u3
     (url, ow as u32, oh as u32)
 }
 
+/// Spec 927 — the picture at the display's shape, `scale` times: x is scaled by
+/// `scale / xscale`, where `xscale` is 2 for a Kawari canvas (768 wide, each pixel half a
+/// lores pixel) and 1 for the indexed one. `scale: 2` is 768×544 on PAL either way; on the
+/// Kawari canvas that keeps every hires pixel and doubles each line, as the board shows it.
+fn render_screenshot_display(machine: &trx64_core::Machine, scale: usize) -> (String, u32, u32) {
+    let scale = scale.max(1);
+    let xs = if machine.kawari_enabled() { 2 } else { 1 };
+    let (w, h, rgba) = machine.render_canvas_rgba();
+    let (ow, oh) = ((w * scale / xs).max(1), h * scale);
+    let mut out = vec![0u8; ow * oh * 4];
+    for y in 0..oh {
+        let sy = y / scale;
+        for x in 0..ow {
+            let sx = (x * xs / scale).min(w.saturating_sub(1));
+            let si = (sy * w + sx) * 4;
+            let di = (y * ow + x) * 4;
+            out[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+        }
+    }
+    let png = rgba_to_png(ow as u32, oh as u32, &out);
+    (format!("data:image/png;base64,{}", base64_encode(&png)), ow as u32, oh as u32)
+}
+
 /// Spec 769.5a — the downscale factor for a scrub-filmstrip thumbnail. 1:1 with
 /// `makeCheckpointThumbnail`'s default (factor 4 → the 384×272 canvas becomes 96×68).
 const THUMB_FACTOR: usize = 4;
@@ -18624,10 +19946,46 @@ struct CheckpointThumb {
     palette: Vec<u8>,
     /// width*height palette indices (0..15).
     indices: Vec<u8>,
+    /// Spec 927 — a Kawari picture: width*height RGB triplets; `palette` and `indices` are
+    /// empty then. `None` for every indexed thumbnail.
+    rgb: Option<Vec<u8>>,
 }
 
-/// Spec 769.5a — downscale the JUST-RENDERED live canvas (the per-frame 384×272
-/// 4-bit `indices` the run loop built for the video broadcast) into a thumbnail.
+/// Spec 927 — the live picture's thumbnail: indexed with Kawari off (exactly
+/// [`make_thumb_from_canvas`]), RGB with Kawari on ([`make_thumb_from_rgb`]).
+fn make_thumb_from_machine(m: &trx64_core::Machine) -> Option<CheckpointThumb> {
+    match m.render_canvas() {
+        trx64_core::kawari::video::Canvas::Indexed { width, height, indices } => {
+            make_thumb_from_canvas(width, height, &indices)
+        }
+        trx64_core::kawari::video::Canvas::Rgb { width, height, rgb } => make_thumb_from_rgb(width, height, &rgb),
+    }
+}
+
+/// Spec 927 — a thumbnail of a Kawari RGB canvas. The canvas is twice as wide as the
+/// indexed one (768 vs 384), so x is sampled every `2 × THUMB_FACTOR` pixels: the thumbnail
+/// has the indexed one's size (96×68 on PAL).
+fn make_thumb_from_rgb(w: usize, h: usize, rgb: &[u8]) -> Option<CheckpointThumb> {
+    let xf = THUMB_FACTOR * 2;
+    let ow = w / xf;
+    let oh = h / THUMB_FACTOR;
+    if ow == 0 || oh == 0 || rgb.len() < w * h * 3 {
+        return None;
+    }
+    let mut out = vec![0u8; ow * oh * 3];
+    for oy in 0..oh {
+        let sy = oy * THUMB_FACTOR * w;
+        for ox in 0..ow {
+            let si = (sy + ox * xf) * 3;
+            let di = (oy * ow + ox) * 3;
+            out[di..di + 3].copy_from_slice(&rgb[si..si + 3]);
+        }
+    }
+    Some(CheckpointThumb { width: ow, height: oh, palette: Vec::new(), indices: Vec::new(), rgb: Some(out) })
+}
+
+/// Spec 769.5a — downscale the live indexed canvas (384×272 4-bit `indices` on PAL, from
+/// [`make_thumb_from_machine`]) into a thumbnail.
 /// The TRX64 mirror of `makeCheckpointThumbnail` (inspect/checkpoint-thumbnail.ts:30):
 /// same nearest-neighbour 1/factor downscale, same `{ width, height, palette(48 RGB),
 /// indices(w*h) }` shape. c64re grabs the thumbnail from the live frame at capture
@@ -18660,6 +20018,7 @@ fn make_thumb_from_canvas(w: usize, h: usize, indices: &[u8]) -> Option<Checkpoi
         height: oh,
         palette,
         indices: out,
+        rgb: None,
     })
 }
 
@@ -18673,7 +20032,21 @@ fn make_thumb_from_canvas(w: usize, h: usize, indices: &[u8]) -> Option<Checkpoi
 /// 384×272 canvas via `index_buffer_to_canvas_indices`), same nearest-neighbour
 /// 1/factor downscale, same { width, height, palette(48 RGB), indices(w*h) } shape.
 /// Returns None if the checkpoint carries no usable presentation framebuffer.
-fn checkpoint_thumbnail(cp: &Value) -> Option<(usize, usize, Vec<u8>, Vec<u8>)> {
+///
+/// Spec 927 — a checkpoint of a machine with Kawari on carries Kawari's RGB frame in its
+/// `kawari.fbStable` (unless framebuffer-omitted); that is the picture, and the thumbnail is
+/// RGB ([`make_thumb_from_rgb`]).
+fn checkpoint_thumbnail(cp: &Value) -> Option<CheckpointThumb> {
+    if let Some(fb) = cp
+        .get("kawari")
+        .and_then(|k| k.get("fbStable"))
+        .and_then(trx64_core::native_snapshot::ta_u8_decode)
+        .filter(|fb| fb.len() == trx64_core::kawari::video::KW_FB_BYTES)
+    {
+        let window = trx64_core::vic_inspect::window_of(cp);
+        let (w, h, rgb) = trx64_core::kawari::video::rgb_buffer_to_canvas(&fb, &window);
+        return make_thumb_from_rgb(w, h, &rgb);
+    }
     // The `literalPortFbStable` = the displayed (last fully presented) frame, a
     // 520×312 colour-index buffer. (Live captures via checkpoint/capture keep it;
     // omitFramebuffer anchors null it — those simply yield no thumbnail.)
@@ -18705,7 +20078,7 @@ fn checkpoint_thumbnail(cp: &Value) -> Option<(usize, usize, Vec<u8>, Vec<u8>)> 
     for rgb in trx64_core::render::COLODORE.iter() {
         palette.extend_from_slice(rgb);
     }
-    Some((ow, oh, palette, out))
+    Some(CheckpointThumb { width: ow, height: oh, palette, indices: out, rgb: None })
 }
 
 // ── Connection handler ────────────────────────────────────────────────────────
@@ -18952,6 +20325,7 @@ pub fn build_state(mut session: Session, run_from_start: bool) -> State {
         stream_broke_on_jam: false,
         force_present_frame: false,
         audio_render: None,
+        kawari: KawariHost::default(),
     };
     // Spec 863 — the ring's window is seconds; at another model's frame rate that is
     // another number of anchors.
@@ -19018,12 +20392,21 @@ pub fn notify_hub(state: &SharedState) -> Arc<streaming::NotifyHub> {
 /// is `width*height` bytes, each 0..15 indexing the palette. Pure read; no engine,
 /// no state mutation, no `dispatch`.
 pub struct FrameBufferData {
+    /// Spec 927 — the picture's format, as the stream's BIN_VIC names it:
+    /// `streaming::VIC_FMT_INDEXED` (1, `palette` + `indices`) with Kawari off,
+    /// `streaming::VIC_FMT_RGB` (2, `rgb`) with a Kawari VIC-II on.
+    pub fmt: u8,
+    /// The picture's canvas: 384×272 PAL / 384×247 NTSC indexed, 768 wide in RGB.
     pub width: u32,
     pub height: u32,
     /// 48 bytes — 16 RGB triplets (COLODORE), R,G,B order, palette-index order.
     pub palette: Vec<u8>,
-    /// `width*height` bytes, each a 0..15 palette index.
+    /// `width*height` bytes, each a 0..15 palette index. Empty when `rgb` is set.
     pub indices: Vec<u8>,
+    /// Spec 927 — with a Kawari VIC-II on, the picture: `width*height` RGB triplets at the
+    /// 768-wide canvas (`indices` is empty then, `palette` still COLODORE). `None` with
+    /// Kawari off, where every other field is what it was before spec 927.
+    pub rgb: Option<Vec<u8>>,
 }
 
 /// Drained SID PCM since the last drain — mono `i16` at `sample_rate` Hz.
@@ -19035,22 +20418,33 @@ pub struct AudioDrainData {
     pub sample_rate: u32,
 }
 
-/// Pull the current full-resolution displayed frame as palette + indices. Reuses the
-/// core's `render_canvas_indices` (the live-stream / thumbnail index source) and the
-/// `COLODORE` palette — the exact extraction the screenshot + filmstrip use, at full
-/// 384×272 res.
+/// Pull the current full-resolution displayed frame: palette + indices (the model's
+/// canvas, 384×272 on PAL) with Kawari off, RGB at the 768-wide canvas with a Kawari VIC-II
+/// on (Spec 927). The core's `render_canvas`, the source the live stream and the
+/// thumbnails use.
 pub fn pull_frame_buffer(state: &SharedState) -> FrameBufferData {
     let st = state.lock().unwrap();
-    let (w, h, indices) = st.session.machine.render_canvas_indices();
     let mut palette = Vec::with_capacity(48);
     for rgb in trx64_core::render::COLODORE.iter() {
         palette.extend_from_slice(rgb);
     }
-    FrameBufferData {
-        width: w as u32,
-        height: h as u32,
-        palette,
-        indices,
+    match st.session.machine.render_canvas() {
+        trx64_core::kawari::video::Canvas::Indexed { width, height, indices } => FrameBufferData {
+            fmt: streaming::VIC_FMT_INDEXED,
+            width: width as u32,
+            height: height as u32,
+            palette,
+            indices,
+            rgb: None,
+        },
+        trx64_core::kawari::video::Canvas::Rgb { width, height, rgb } => FrameBufferData {
+            fmt: streaming::VIC_FMT_RGB,
+            width: width as u32,
+            height: height as u32,
+            palette,
+            indices: Vec::new(),
+            rgb: Some(rgb),
+        },
     }
 }
 
@@ -19710,6 +21104,7 @@ mod batch1_tests {
             stream_broke_on_jam: false,
             force_present_frame: false,
             audio_render: None,
+            kawari: KawariHost::default(),
         }))
     }
 
@@ -21079,6 +22474,33 @@ mod batch1_tests {
                 "the mutable GCR overlay stays out of the anchor by design"
             );
         }
+    }
+
+    /// The auto-capture hands the cart blobs to the ring raw; the entry must restore the
+    /// blobs the full anchor payload carries, byte for byte.
+    #[test]
+    fn an_auto_anchor_restores_the_cart_blobs_the_full_payload_carries() {
+        let st = make_state();
+        let mut g = st.lock().unwrap();
+        let crt = build_crt_for_test(
+            32, 1, 0, "EF",
+            &[(0, 0x8000, vec![0x11u8; 0x2000]), (0, 0xa000, vec![0x22u8; 0x2000])],
+        );
+        g.session.machine.attach_cart_from_bytes(&crt, "EF").expect("attach EF");
+        let want = capture_recorder_anchor_payload(&mut g.session);
+        assert!(!want["cartBytes"].is_null() && !want["cartFlash"].is_null());
+        let per = g.session.machine.timing().cycles_per_frame * g.checkpoint_cadence_frames.max(1);
+        for frame in 1..=2 {
+            stream_maybe_autocapture(&mut g, frame, per);
+        }
+        let ids: Vec<String> = g.checkpoint_ring.list().into_iter().map(|r| r.id).collect();
+        assert_eq!(ids.len(), 2);
+        for id in &ids {
+            let got = g.checkpoint_ring.restore_snapshot(id).unwrap();
+            assert_eq!(got["cartBytes"], want["cartBytes"]);
+            assert_eq!(got["cartFlash"], want["cartFlash"]);
+        }
+        assert_eq!(g.checkpoint_ring.stats().disk_image_versions, 2, "one .crt and one flash, pooled once");
     }
 
     /// PLAY after a rewind runs the EMULATION from here — it does not replay the anchors
@@ -28313,5 +29735,783 @@ mod batch1_tests {
         let line = log.lines().find(|l| l.contains("exec $C008")).unwrap_or_else(|| panic!("{log}"));
         assert!(line.contains("$C100=34 $C100=1234"), "{line}");
         assert!(line.contains("$D012=80") || line.contains("$D012=81"), "{line}");
+    }
+}
+
+/// Spec 927 C1 — the daemon's Kawari doors: the switch at the frame boundary, the status,
+/// VRAM and overlay, the co-processor, the image binding and its write-back, the frame
+/// consumers (stream, screenshot, frame indices, thumbnails, VSF), and a dump that carries
+/// Kawari across. In-process, on the embedded state. The scratch rule (`--scratch`) is a
+/// process-wide switch, so it is proven against the binary in `tests/no_writeback.rs`.
+#[cfg(test)]
+mod kawari_c1_tests {
+    use super::*;
+
+    /// A fresh directory for one state's default image location: `cargo test` must never
+    /// read or write the user's `~/.trx64/kawari`.
+    pub(super) fn default_dir() -> std::path::PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!("trx64_kawari_default_{}_{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    pub(super) fn state() -> SharedState {
+        let st = Arc::new(Mutex::new(build_state(Session::new("integrated-1"), false)));
+        st.lock().unwrap().kawari.default_dir = KawariDefaultDir::At(default_dir());
+        call(&st, "session/power", json!({ "op": "on" }));
+        call(&st, "debug/pause", json!({ "source": "test" }));
+        st
+    }
+
+    pub(super) fn call(state: &SharedState, method: &str, params: Value) -> Value {
+        let req = Request { jsonrpc: "2.0".into(), id: json!(1), method: method.into(), params };
+        let resp = dispatch(req, state);
+        assert!(resp.error.is_none(), "{method}: unexpected error {:?}", resp.error);
+        resp.result.unwrap_or(Value::Null)
+    }
+
+    pub(super) fn call_err(state: &SharedState, method: &str, params: Value) -> String {
+        let req = Request { jsonrpc: "2.0".into(), id: json!(1), method: method.into(), params };
+        dispatch(req, state).error.expect("expected an error").message
+    }
+
+    /// The machine somewhere inside a frame, not on line 0.
+    pub(super) fn mid_frame(st: &SharedState) {
+        let mut g = st.lock().unwrap();
+        run_inline(&mut g, 5_000);
+        assert_ne!(g.session.machine.vic.raster_line, 0, "the test needs a machine inside a frame");
+    }
+
+    pub(super) fn on(st: &SharedState) -> Value {
+        mid_frame(st);
+        call(st, "session/kawari", json!({ "on": true }))
+    }
+
+    /// The `av/hello` notifications a subscriber received, in order.
+    fn hellos(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Message>) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let Message::Text(t) = m {
+                let v: Value = serde_json::from_str(&t.to_string()).unwrap();
+                if v["method"] == "av/hello" {
+                    out.push(v["params"].clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn tmp(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("trx64_kawari_c1_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn kawari_switches_at_the_frame_boundary_reports_its_status_and_announces_the_format() {
+        let st = state();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+        let _sub = st.lock().unwrap().notify.subscribe(tx);
+
+        let off = call(&st, "session/kawari", json!({}));
+        assert_eq!(off["enabled"], false);
+        assert_eq!(off["frameFormat"], "indexed");
+        assert!(off.get("locked").is_none(), "{off}");
+
+        let r = on(&st);
+        assert_eq!(r["switched"], true, "{r}");
+        assert!(r["switchedAt"].is_u64(), "{r}");
+        assert_eq!(r["enabled"], true);
+        assert_eq!(r["installed"], true);
+        assert_eq!(r["locked"], true, "Kawari is locked until a program unlocks it");
+        assert_eq!(r["version"], "1.20");
+        assert_eq!(r["capLo"], 0xdf);
+        assert_eq!(r["capHi"], 0x03);
+        assert_eq!(r["variant"], "TRX64");
+        assert_eq!(r["frameFormat"], "rgb");
+        assert_eq!(r["canvas"], json!({ "width": 768, "height": 272 }));
+        assert!(r["coproc"].is_object(), "{r}");
+        assert_eq!(r["engines"]["copyBusy"], false);
+        assert_eq!(r["eepromBusy"], false);
+        assert_eq!(r["flashBusy"], false);
+        {
+            let g = st.lock().unwrap();
+            assert_eq!(g.session.machine.vic.raster_line, 0, "switched at the frame boundary");
+            assert!(g.session.machine.kawari_enabled());
+            assert!(!g.session.running, "a paused machine stays paused");
+        }
+        let h = hellos(&mut rx);
+        let last = h.last().expect("av/hello after the switch");
+        assert_eq!(last["kawari"], true);
+        assert_eq!(last["vicFmt"], 2);
+        assert_eq!(last["canvas"]["width"], 768);
+
+        // The state it is already in: nothing happens.
+        let again = call(&st, "session/kawari", json!({ "on": true }));
+        assert_eq!(again["switched"], false);
+        assert!(hellos(&mut rx).is_empty());
+
+        mid_frame(&st);
+        let r = call(&st, "session/kawari", json!({ "on": false }));
+        assert_eq!(r["switched"], true);
+        assert_eq!(r["enabled"], false);
+        assert_eq!(st.lock().unwrap().session.machine.vic.raster_line, 0);
+        let h = hellos(&mut rx);
+        let last = h.last().expect("av/hello after switching off");
+        assert!(last.get("kawari").is_none(), "with Kawari off the hello is the model's: {last}");
+        assert_eq!(last["canvas"]["width"], 384);
+    }
+
+    #[test]
+    fn kawari_survives_a_power_cycle_and_a_powered_off_machine_takes_it_at_power_on() {
+        let st = state();
+        on(&st);
+        call(&st, "session/power", json!({ "op": "off" }));
+        call(&st, "session/power", json!({ "op": "on" }));
+        assert!(st.lock().unwrap().session.machine.kawari_enabled(), "a power cycle does not take the chip out");
+
+        call(&st, "session/kawari", json!({ "on": false }));
+        call(&st, "session/power", json!({ "op": "off" }));
+        let r = call(&st, "session/kawari", json!({ "on": true }));
+        assert_eq!(r["atPowerOn"], true, "{r}");
+        call(&st, "session/power", json!({ "op": "on" }));
+        assert!(st.lock().unwrap().session.machine.kawari_enabled());
+    }
+
+    #[test]
+    fn vram_overlay_and_coproc_doors() {
+        let st = state();
+        assert!(call_err(&st, "session/kawari_vram", json!({ "addr": 0 })).contains("Kawari is off"));
+        assert!(call_err(&st, "session/kawari_overlay", json!({})).contains("Kawari is off"));
+        assert_eq!(call(&st, "session/kawari_coproc", json!({}))["coproc"], Value::Null);
+        on(&st);
+
+        // VRAM: written from the door, read back, the address wraps at $FFFF.
+        let w = call(&st, "session/kawari_vram", json!({ "addr": 0xfffe, "bytes": [1, 2, 3] }));
+        assert_eq!(w["bytes"], json!([1, 2, 3]));
+        let r = call(&st, "session/kawari_vram", json!({ "addr": 0xffff, "length": 2 }));
+        assert_eq!(r["bytes"], json!([2, 3]));
+        assert_eq!(st.lock().unwrap().session.machine.kawari_read_vram(0x0000), Some(3));
+        assert_eq!(call(&st, "session/kawari_vram", json!({ "addr": 0 }))["bytes"].as_array().unwrap().len(), 256);
+        assert!(call_err(&st, "session/kawari_vram", json!({ "addr": 0, "bytes": [256] })).contains("not a byte"));
+
+        // Overlay: the palette's first colour, 6-bit values.
+        let w = call(&st, "session/kawari_overlay", json!({ "index": 0x40, "bytes": [0x3f, 0x00, 0x15] }));
+        assert_eq!(w["bytes"], json!([0x3f, 0x00, 0x15]));
+        let r = call(&st, "session/kawari_overlay", json!({ "index": 0x40, "length": 3 }));
+        assert_eq!(r["bytes"], json!([0x3f, 0x00, 0x15]));
+        assert_eq!(call(&st, "session/kawari_overlay", json!({}))["bytes"].as_array().unwrap().len(), 256);
+        assert!(call_err(&st, "session/kawari_overlay", json!({ "index": 0xff, "bytes": [0, 0] })).contains("past $FF"));
+
+        // The co-processor powers on held in reset (CPU_CTRL bit 0).
+        let c = call(&st, "session/kawari_coproc", json!({}));
+        assert_eq!(c["enabled"], true);
+        assert_eq!(c["coproc"]["reset"], true, "{c}");
+    }
+
+    #[test]
+    fn images_bind_load_and_write_back_when_dirty() {
+        let st = state();
+        let dir = tmp("images");
+        let ee = dir.join("kawari.eeprom");
+        let fl = dir.join("kawari.flash");
+        let img: Vec<u8> = (0..2048usize).map(|i| (i * 7 + 1) as u8).collect();
+        std::fs::write(&ee, &img).unwrap();
+
+        // Bound while Kawari is off: nothing is loaded or written yet.
+        let r = call(&st, "session/kawari_images", json!({
+            "eeprom_path": ee.to_string_lossy(), "flash_path": fl.to_string_lossy(),
+        }));
+        assert_eq!(r["images"]["eeprom"]["exists"], true, "{r}");
+        assert_eq!(r["images"]["flash"]["exists"], false, "{r}");
+        assert!(!fl.exists());
+
+        // On: the EEPROM comes from its file; the missing flash file is written with the image.
+        on(&st);
+        assert_eq!(st.lock().unwrap().session.machine.kawari_eeprom_image().unwrap(), &img[..]);
+        assert_eq!(std::fs::read(&fl).unwrap().len(), 2 * 1024 * 1024);
+        assert_eq!(std::fs::read(&ee).unwrap(), img, "a clean image is not written");
+        let s = call(&st, "session/kawari", json!({}));
+        assert_eq!(s["images"]["eeprom"]["dirty"], false, "{s}");
+
+        // A restore marks the EEPROM dirty; the write-back takes it to the file once its
+        // generation has settled.
+        std::fs::write(&ee, vec![0xaau8; 2048]).unwrap();
+        let cp = call(&st, "checkpoint/capture", json!({}));
+        let cp_id = cp["ref"]["id"].as_str().unwrap().to_string();
+        call(&st, "checkpoint/restore", json!({ "id": cp_id, "then": "pause" }));
+        assert_eq!(call(&st, "session/kawari", json!({}))["images"]["eeprom"]["dirty"], true);
+        {
+            let mut g = st.lock().unwrap();
+            stream_maybe_autopersist_kawari(&mut g, 0);
+            stream_maybe_autopersist_kawari(&mut g, 100);
+        }
+        assert_eq!(std::fs::read(&ee).unwrap(), vec![0xaau8; 2048], "not before the generation settled");
+        stream_maybe_autopersist_kawari(&mut st.lock().unwrap(), CART_AUTOPERSIST_DEBOUNCE_MS + 1);
+        assert_eq!(std::fs::read(&ee).unwrap(), img, "written back");
+        assert_eq!(call(&st, "session/kawari", json!({}))["images"]["eeprom"]["dirty"], false);
+
+        // Load bytes, read them back, persist on demand.
+        let r = call(&st, "session/kawari_images", json!({ "eeprom_data": base64_encode(&[0x55u8; 16]), "read": "eeprom" }));
+        let data = base64_decode(r["data"].as_str().unwrap()).unwrap();
+        assert_eq!(data.len(), 2048);
+        assert_eq!(&data[..16], &[0x55u8; 16]);
+        let r = call(&st, "session/kawari_images", json!({ "persist": true }));
+        let p = r["written"]["eeprom"]["path"].as_str().unwrap();
+        assert_eq!(std::path::Path::new(p).file_name().unwrap(), "kawari.eeprom");
+        assert_eq!(&std::fs::read(&ee).unwrap()[..16], &[0x55u8; 16]);
+
+        // The images survive a power cycle (held, and on their files).
+        call(&st, "session/power", json!({ "op": "off" }));
+        call(&st, "session/power", json!({ "op": "on" }));
+        assert_eq!(&st.lock().unwrap().session.machine.kawari_eeprom_image().unwrap()[..16], &[0x55u8; 16]);
+
+        // Unbound: the default location takes over (spec 927 C3: a missing default is
+        // created with the session's image), nothing more goes to the old file.
+        let r = call(&st, "session/kawari_images", json!({ "eeprom_path": null }));
+        assert_eq!(r["images"]["eeprom"]["default"], true, "{r}");
+        let dp = r["images"]["eeprom"]["path"].as_str().expect("the default path").to_string();
+        assert!(dp.ends_with(KAWARI_EEPROM_FILE), "{r}");
+        assert_eq!(&std::fs::read(&dp).unwrap()[..16], &[0x55u8; 16], "created with the session's image");
+
+        // An image that is too big is refused by name.
+        let big = dir.join("big.eeprom");
+        std::fs::write(&big, vec![0u8; 4096]).unwrap();
+        assert!(call_err(&st, "session/kawari_images", json!({ "eeprom_path": big.to_string_lossy() })).contains("at most 2048"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_stream_frame_is_byte_identical_with_kawari_off_and_rgb_with_it_on() {
+        let st = state();
+        {
+            let mut g = st.lock().unwrap();
+            run_inline(&mut g, 2 * 19_656);
+            let m = &g.session.machine;
+            // Before spec 927 the loop built exactly this.
+            let (w, h, indices) = m.render_canvas_indices();
+            let old = streaming::build_vic_frame(9, m.c64_core.clk as u32, &indices, w as u16, h as u16);
+            assert_eq!(streaming::build_vic_frame_of(9, m), old, "Kawari off: the same bytes");
+            assert_eq!(old[9], streaming::VIC_FMT_INDEXED);
+        }
+        on(&st);
+        let mut g = st.lock().unwrap();
+        run_inline(&mut g, 2 * 19_656);
+        let msg = streaming::build_vic_frame_of(3, &g.session.machine);
+        assert_eq!(msg[0], streaming::BIN_VIC);
+        assert_eq!(u16::from_le_bytes([msg[5], msg[6]]), 768);
+        assert_eq!(u16::from_le_bytes([msg[7], msg[8]]), 272);
+        assert_eq!(msg[9], streaming::VIC_FMT_RGB);
+        assert_eq!(msg[10], 2, "xscale");
+        assert_eq!(msg.len(), 15 + 768 * 272 * 3);
+    }
+
+    #[test]
+    fn screenshot_frame_indices_thumbnails_pull_and_vsf_follow_kawari() {
+        let st = state();
+        let s = call(&st, "session/screenshot", json!({}));
+        assert_eq!((s["width"].clone(), s.get("format").cloned()), (json!(384), None));
+        let f = call(&st, "session/frame_indices", json!({}));
+        assert!(f.get("format").is_none() && f["indices"].is_string(), "unchanged with Kawari off");
+        assert_eq!(pull_frame_buffer(&st).fmt, streaming::VIC_FMT_INDEXED);
+
+        on(&st);
+        run_inline(&mut st.lock().unwrap(), 2 * 19_656);
+        let s = call(&st, "session/screenshot", json!({}));
+        assert_eq!(s["width"], 768);
+        assert_eq!(s["format"], "rgb");
+        let f = call(&st, "session/frame_indices", json!({}));
+        assert_eq!(f["format"], "rgb");
+        assert_eq!(f["width"], 768);
+        assert_eq!(base64_decode(f["rgb"].as_str().unwrap()).unwrap().len(), 768 * 272 * 3);
+        let fb = pull_frame_buffer(&st);
+        assert_eq!((fb.fmt, fb.width, fb.height), (streaming::VIC_FMT_RGB, 768, 272));
+        assert_eq!(fb.rgb.as_ref().map(|v| v.len()), Some(768 * 272 * 3));
+        assert!(fb.indices.is_empty());
+
+        call(&st, "checkpoint/capture", json!({}));
+        let t = call(&st, "checkpoint/thumbnails", json!({}));
+        let last = t["thumbnails"].as_array().unwrap().last().cloned().expect("a thumbnail");
+        assert_eq!(last["format"], "rgb", "{last}");
+        assert_eq!((last["width"].clone(), last["height"].clone()), (json!(96), json!(68)));
+        assert_eq!(base64_decode(last["rgb"].as_str().unwrap()).unwrap().len(), 96 * 68 * 3);
+
+        let dir = tmp("vsf");
+        let v = call(&st, "vsf/save", json!({ "output_path": dir.join("k.vsf").to_string_lossy() }));
+        assert_eq!(v["omitted"], json!(["kawari"]), "{v}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The ring's auto-capture hands the Kawari flash over raw; the anchor restores the
+    /// image the full payload carries.
+    #[test]
+    fn an_auto_anchor_carries_the_kawari_flash() {
+        let st = state();
+        on(&st);
+        call(&st, "session/kawari_images", json!({ "flash_data": base64_encode(&[0x77u8; 4]) }));
+        let mut g = st.lock().unwrap();
+        let want = capture_recorder_anchor_payload(&mut g.session);
+        assert!(!want["kawariFlash"].is_null());
+        let per = g.session.machine.timing().cycles_per_frame * g.checkpoint_cadence_frames.max(1);
+        stream_maybe_autocapture(&mut g, 1, per);
+        let id = g.checkpoint_ring.list().last().unwrap().id.clone();
+        let got = g.checkpoint_ring.restore_snapshot(&id).unwrap();
+        assert_eq!(got["kawariFlash"], want["kawariFlash"]);
+    }
+
+    #[test]
+    fn a_dump_carries_kawari_with_its_flash() {
+        let st = state();
+        on(&st);
+        call(&st, "session/kawari_vram", json!({ "addr": 0x100, "bytes": [0x42] }));
+        call(&st, "session/kawari_images", json!({ "flash_data": base64_encode(&[0x99u8; 4]) }));
+        let dir = tmp("dump");
+        let path = dir.join("k.c64re");
+        call(&st, "snapshot/dump", json!({ "path": path.to_string_lossy() }));
+        call(&st, "session/kawari_vram", json!({ "addr": 0x100, "bytes": [0x00] }));
+        call(&st, "session/kawari_images", json!({ "flash_data": base64_encode(&[0x55u8; 4]), "persist": true }));
+        call(&st, "snapshot/undump", json!({ "path": path.to_string_lossy() }));
+        let g = st.lock().unwrap();
+        assert!(g.session.machine.kawari_enabled(), "the dump had a Kawari");
+        assert_eq!(g.session.machine.kawari_read_vram(0x100), Some(0x42));
+        assert_eq!(&g.session.machine.kawari_flash_image().unwrap()[..4], &[0x99u8; 4], "the dump's flash, not the file's");
+        assert_eq!(g.session.machine.kawari_images_dirty().map(|d| d.1), Some(true), "and it goes to the file");
+        drop(g);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Spec 927 C3 — the monitor's `kawari on|off` through the daemon's one switch (its run to
+/// the frame boundary, its images, its journal), a recorded switch replayed at its cycle,
+/// the VRAM forms of the file verbs, the display-shaped render, and the images' default
+/// location. In-process, on the embedded state; the default location is a fresh temp
+/// directory per state (`kawari_c1_tests::state`), never the user's `~/.trx64/kawari`. The
+/// scratch rule is proven against the binary in `tests/no_writeback.rs`.
+#[cfg(test)]
+mod kawari_c3_tests {
+    use super::kawari_c1_tests::{call, mid_frame, on, state, tmp};
+    use super::*;
+
+    fn mon(st: &SharedState, cmd: &str) -> String {
+        let r = call(st, "monitor/exec", json!({ "command": cmd }));
+        r.get("output").or_else(|| r.get("error")).and_then(|v| v.as_str()).unwrap_or("").to_string()
+    }
+
+    fn default_dir_of(st: &SharedState) -> std::path::PathBuf {
+        match &st.lock().unwrap().kawari.default_dir {
+            KawariDefaultDir::At(d) => d.clone(),
+            KawariDefaultDir::User => panic!("a test state must not use the user's directory"),
+        }
+    }
+
+    #[test]
+    fn the_monitor_switches_away_from_line_0_through_the_daemons_switch_and_journals_it() {
+        let st = state();
+        let dir = tmp("c3hook");
+        let ee = dir.join("k.eeprom");
+        let fl = dir.join("k.flash");
+        call(&st, "session/kawari_images", json!({
+            "eeprom_path": ee.to_string_lossy(), "flash_path": fl.to_string_lossy(),
+        }));
+        call(&st, "session/input_journal", json!({ "arm": true }));
+
+        mid_frame(&st);
+        let out = mon(&st, "kawari on");
+        assert!(out.starts_with("kawari: on at line 0"), "{out}");
+        let on_at = {
+            let g = st.lock().unwrap();
+            assert!(g.session.machine.kawari_enabled());
+            assert_eq!(g.session.machine.vic.raster_line, 0, "switched at the frame boundary");
+            assert!(g.kawari.installed, "the session's setting, as session/kawari sets it");
+            assert!(!g.session.running, "a paused machine stays paused");
+            g.session.machine.clk
+        };
+        // The daemon's switch, not the bare machine's: the bound files are in use.
+        assert_eq!(std::fs::read(&fl).unwrap().len(), 2 * 1024 * 1024, "the bound flash file was created");
+        assert_eq!(std::fs::read(&ee).unwrap().len(), 2048);
+        assert_eq!(mon(&st, "kawari on"), "kawari: already on");
+        assert_eq!(call(&st, "session/kawari", json!({}))["enabled"], true, "the door sees the same chip");
+
+        mid_frame(&st);
+        let out = mon(&st, "kawari off");
+        assert!(out.starts_with("kawari: off at line 0"), "{out}");
+        assert!(!st.lock().unwrap().session.machine.kawari_enabled());
+
+        let j = call(&st, "session/input_journal", json!({ "arm": false }));
+        let sw: Vec<Value> =
+            j["entries"].as_array().unwrap().iter().filter(|e| e["kind"] == json!("kawari")).cloned().collect();
+        assert_eq!(sw.len(), 2, "{j}");
+        assert_eq!(sw[0]["cycle"].as_u64(), Some(on_at), "journaled at the cycle it happened on");
+        assert_eq!(sw[0]["detail"]["on"], true);
+        assert_eq!(sw[1]["detail"]["on"], false);
+        assert_eq!((sw[0]["method"].clone(), sw[0]["source"].clone()), (json!("monitor/exec"), json!("human")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_breakpoint_on_the_way_stops_the_monitors_switch_and_says_so() {
+        let st = state();
+        mid_frame(&st);
+        // $C000: SEI; NOP ($C001); JMP $C001 — the breakpoint at $C001 is reached long
+        // before the raster wraps.
+        {
+            let mut g = st.lock().unwrap();
+            g.session.machine.poke(0xC000, &[0x78, 0xEA, 0x4C, 0x01, 0xC0]);
+            g.session.machine.c64_core.reg_pc = 0xC000;
+            assert_ne!(g.session.machine.vic.raster_line, 0);
+        }
+        mon(&st, "bk c001");
+        let out = mon(&st, "kawari on");
+        assert!(out.starts_with("kawari: ") && out.contains("stopped at $c001"), "{out}");
+        assert!(!st.lock().unwrap().session.machine.kawari_enabled(), "a stopped switch changes nothing");
+        assert!(!st.lock().unwrap().kawari.installed);
+    }
+
+    #[test]
+    fn a_recorded_kawari_switch_replays_at_the_same_cycle() {
+        let st = state();
+        let dir = tmp("c3rec");
+        let path = dir.join("start.c64re");
+        call(&st, "snapshot/dump", json!({ "path": path.to_string_lossy() }));
+        {
+            let mut g = st.lock().unwrap();
+            let read = trx64_core::native_snapshot::read_native_snapshot(&std::fs::read(&path).unwrap()).unwrap();
+            trx64_core::c64re_snapshot::restore_runtime_checkpoint(&mut g.session.machine, &read.checkpoint).unwrap();
+        }
+        let start = st.lock().unwrap().session.machine.cpu6510.clk;
+        let j0 = call(&st, "session/input_journal", json!({ "arm": true }));
+        run_inline(&mut st.lock().unwrap(), 30_000);
+        let r = call(&st, "session/kawari", json!({ "on": true, "source": "llm" }));
+        let switched_at = r["switchedAt"].as_u64().unwrap();
+        run_inline(&mut st.lock().unwrap(), 20_000);
+        let end = st.lock().unwrap().session.machine.cpu6510.clk;
+        let j = call(&st, "session/input_journal", json!({ "arm": false }));
+        let inputs: Vec<Value> = j["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == json!("kawari"))
+            .map(|e| json!({ "atCycle": e["cycle"], "kind": "kawari", "payload": e["detail"] }))
+            .collect();
+        assert_eq!(inputs.len(), 1, "{j}");
+        assert_eq!(j["entries"][0]["source"], json!("llm"));
+        let scenario = json!({
+            "id": "rec-kawari", "model": j0["model"], "startSnapshot": path.to_string_lossy(),
+            "cycleBudget": end - start, "inputs": inputs,
+        });
+        call(&st, "session/kawari", json!({ "on": false }));
+        let rep = call(&st, "runtime/scenario_run", json!({ "scenario": scenario }));
+        assert_eq!(rep["kawariSwitches"][0]["cycle"].as_u64(), Some(switched_at), "the same switch at the same cycle: {rep}");
+        assert_eq!(rep["kawariSwitches"][0]["rasterLine"], json!(0));
+        assert_eq!(rep["kawariSwitches"][0]["on"], json!(true));
+        assert_eq!(rep["kawari"], json!(true));
+        assert!(rep["modelSwitches"].as_array().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vram_bsave_bload_save_and_load_round_trip_and_refuse_without_kawari() {
+        let st = state();
+        let dir = tmp("c3vram");
+        let bin = dir.join("v.bin");
+        let prg = dir.join("v.prg");
+        let e = mon(&st, &format!("bsave vram \"{}\" 0000 000f", bin.display()));
+        assert!(e.contains("kawari on"), "{e}");
+        on(&st);
+        call(&st, "session/kawari_vram", json!({ "addr": 0x1000, "bytes": [1, 2, 3, 4] }));
+        let out = mon(&st, &format!("bsave vram \"{}\" 1000 1003", bin.display()));
+        assert!(out.starts_with("bsaved v.bin from vram: $1000..$1003 (4 bytes, raw)"), "{out}");
+        assert_eq!(std::fs::read(&bin).unwrap(), vec![1, 2, 3, 4]);
+        // Back in, elsewhere, wrapping at $FFFF.
+        let ram = |st: &SharedState| {
+            let g = st.lock().unwrap();
+            [0xfffe, 0xffff, 0x0000, 0x0001].map(|a: usize| g.session.machine.ram[a])
+        };
+        let ram_before = ram(&st);
+        let out = mon(&st, &format!("bload vram \"{}\" fffe", bin.display()));
+        assert!(out.contains("4 bytes -> vram $fffe..$0001"), "{out}");
+        {
+            let g = st.lock().unwrap();
+            let m = &g.session.machine;
+            assert_eq!([0xfffe, 0xffff, 0x0000, 0x0001].map(|a| m.kawari_read_vram(a).unwrap()), [1, 2, 3, 4]);
+        }
+        assert_eq!(ram(&st), ram_before, "a vram load writes VRAM, not RAM");
+        // The PRG forms: the load address is a1, a load goes to the header's address.
+        let out = mon(&st, &format!("save vram \"{}\" 1000 1003", prg.display()));
+        assert!(out.contains("from vram"), "{out}");
+        assert_eq!(std::fs::read(&prg).unwrap(), vec![0x00, 0x10, 1, 2, 3, 4]);
+        call(&st, "session/kawari_vram", json!({ "addr": 0x1000, "bytes": [0, 0, 0, 0] }));
+        let out = mon(&st, &format!("load vram \"{}\"", prg.display()));
+        assert!(out.starts_with("loaded v.prg into vram: $1000..$1003"), "{out}");
+        assert_eq!(st.lock().unwrap().session.machine.kawari_read_vram(0x1003), Some(4));
+        // A file called vram is a file when quoted.
+        let quoted = mon(&st, "bload \"vram\" 1000");
+        assert!(quoted.contains("no such file") && quoted.ends_with("vram"), "{quoted}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_display_shaped_render_is_768x544_for_both_pictures() {
+        let st = state();
+        let r = call(&st, "runtime/render_screen", json!({ "scale": 2, "display": true }));
+        assert_eq!((r["width"].clone(), r["height"].clone(), r.get("format").cloned()), (json!(768), json!(544), None));
+        on(&st);
+        run_inline(&mut st.lock().unwrap(), 2 * 19_656);
+        let r = call(&st, "runtime/render_screen", json!({ "scale": 2, "display": true }));
+        assert_eq!((r["width"].clone(), r["height"].clone()), (json!(768), json!(544)), "{r}");
+        assert_eq!(r["format"], "rgb");
+        let r = call(&st, "runtime/render_screen", json!({ "scale": 2 }));
+        assert_eq!((r["width"].clone(), r["height"].clone()), (json!(1536), json!(544)), "the canvas as it is");
+    }
+
+    #[test]
+    fn with_nothing_bound_the_images_use_the_default_location() {
+        let st = state();
+        let dir = default_dir_of(&st);
+        assert!(!dir.exists(), "the directory is made on first use");
+        on(&st);
+        let ee = dir.join(KAWARI_EEPROM_FILE);
+        let fl = dir.join(KAWARI_FLASH_FILE);
+        assert_eq!(std::fs::read(&ee).unwrap(), vec![0xffu8; 2048], "created with the erased EEPROM");
+        assert_eq!(std::fs::read(&fl).unwrap().len(), 2 * 1024 * 1024, "created with the blank flash");
+        let s = call(&st, "session/kawari", json!({}));
+        for (which, file) in [("eeprom", &ee), ("flash", &fl)] {
+            assert_eq!(s["images"][which]["default"], true, "{s}");
+            assert_eq!(s["images"][which]["exists"], true, "{s}");
+            assert_eq!(std::path::Path::new(s["images"][which]["path"].as_str().unwrap()), file.as_path(), "{s}");
+        }
+        // An existing default is what the next switch-on loads.
+        let img: Vec<u8> = (0..2048usize).map(|i| (i * 3) as u8).collect();
+        call(&st, "session/kawari", json!({ "on": false }));
+        std::fs::write(&ee, &img).unwrap();
+        on(&st);
+        assert_eq!(st.lock().unwrap().session.machine.kawari_eeprom_image().unwrap(), &img[..]);
+        // `persist` takes the image to the default file.
+        call(&st, "session/kawari_images", json!({ "eeprom_data": base64_encode(&[0x5au8; 8]) }));
+        let w = call(&st, "session/kawari_images", json!({ "persist": true }));
+        assert_eq!(std::path::Path::new(w["written"]["eeprom"]["path"].as_str().unwrap()), ee.as_path(), "{w}");
+        assert_eq!(&std::fs::read(&ee).unwrap()[..8], &[0x5au8; 8]);
+        assert_eq!(call(&st, "session/kawari", json!({}))["images"]["eeprom"]["default"], true, "still the default");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_explicit_bind_wins_over_the_default() {
+        let st = state();
+        let dir = default_dir_of(&st);
+        let own = tmp("c3bind").join("mine.eeprom");
+        std::fs::write(&own, vec![0x42u8; 2048]).unwrap();
+        call(&st, "session/kawari_images", json!({ "eeprom_path": own.to_string_lossy() }));
+        on(&st);
+        assert_eq!(st.lock().unwrap().session.machine.kawari_eeprom_image().unwrap(), &[0x42u8; 2048][..]);
+        assert!(!dir.join(KAWARI_EEPROM_FILE).exists(), "the bound EEPROM leaves the default alone");
+        assert!(dir.join(KAWARI_FLASH_FILE).exists(), "the unbound flash uses its default");
+        let s = call(&st, "session/kawari", json!({}));
+        assert_eq!(s["images"]["eeprom"]["default"], false, "{s}");
+        assert_eq!(s["images"]["flash"]["default"], true, "{s}");
+        let _ = std::fs::remove_dir_all(own.parent().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_users_default_is_trx64_kawari_beside_the_roms() {
+        let st = build_state(Session::new("integrated-1"), false);
+        assert_eq!(kawari_default_dir(&st), trx64_core::user_dir::user_kawari_dir());
+        if let (Some(k), Some(r)) = (trx64_core::user_dir::user_kawari_dir(), trx64_core::user_dir::user_rom_dir()) {
+            assert_eq!(k.parent(), r.parent(), "next to ~/.trx64/roms");
+            assert!(k.ends_with("kawari"));
+        }
+    }
+}
+
+/// Spec 927 §5.10 — the VIC tools see Kawari, through the daemon's RPCs and the monitor.
+#[cfg(test)]
+mod kawari_vic_tools_tests {
+    use super::kawari_c1_tests::{call, on, state, tmp};
+    use super::*;
+
+    const FRAME: u64 = 312 * 63;
+
+    fn mon(st: &SharedState, cmd: &str) -> String {
+        let r = call(st, "monitor/exec", json!({ "command": cmd }));
+        r.get("output").or_else(|| r.get("error")).and_then(|v| v.as_str()).unwrap_or("").to_string()
+    }
+
+    fn palette(st: &SharedState, i: u8) -> [u8; 3] {
+        let g = st.lock().unwrap();
+        trx64_core::kawari::inspect::KawariRegs::from_kawari(g.session.machine.kawari.as_deref().unwrap(), 0).palette_rgb(i)
+    }
+
+    /// Kawari on, unlocked, in the 80-column text mode: matrix at VRAM $0000, attributes
+    /// at $0800, glyphs at $1000. Cell (5, 2) holds code 1 in colour 7, code 1's glyph only
+    /// its leftmost pixel. The CPU loops at $1000 with interrupts off.
+    fn text80(st: &SharedState) {
+        on(st);
+        let mut g = st.lock().unwrap();
+        {
+            let m = &mut g.session.machine;
+            m.poke(0x1000, &[0x78, 0x4c, 0x01, 0x10]);
+            m.c64_core.reg_pc = 0x1000;
+            m.poke_io(0xd011, &[0x1b]);
+            m.poke_io(0xd016, &[0x08]);
+            m.poke_io(0xd018, &[0x14]);
+            m.poke_io(0xd020, &[14, 6]);
+            for &b in b"VIC2" {
+                m.write_full(0xd03f, b);
+            }
+            m.write_full(0xd037, 0x11);
+            m.write_full(0xd038, 0x10);
+            let k = m.kawari.as_deref_mut().unwrap();
+            k.hires_cursor_hi = 0x7f;
+            k.hires_cursor_lo = 0xff;
+            m.kawari_write_vram(0x0800, &[3; 2000]).unwrap();
+            m.kawari_write_vram(2 * 80 + 5, &[1]).unwrap();
+            m.kawari_write_vram(0x0800 + 2 * 80 + 5, &[7]).unwrap();
+            m.kawari_write_vram(0x1008, &[0x80; 8]).unwrap();
+        }
+        run_inline(&mut g, 2 * FRAME);
+    }
+
+    #[test]
+    fn the_vic_rpcs_resolve_a_hires_pixel_to_its_vram_origin() {
+        let st = state();
+        text80(&st);
+        // The live inspect: display x 0..640, the node of the hires pixel, the RGB.
+        let live = call(&st, "vic/inspect", json!({ "x": 40, "y": 16 }));
+        assert_eq!(live["width"], 768);
+        assert_eq!(live["kawari"]["mode"], "kawari_text_80");
+        let n = &live["pixel"]["node"];
+        assert_eq!(n["type"], "kawari_text_cell", "{live}");
+        assert_eq!(n["cell"]["index"], 165);
+        assert_eq!(n["colorIndex"], 7);
+        assert_eq!(n["rgb"], json!(palette(&st, 7)));
+        let rgba = &live["pixel"]["rgba"];
+        assert_eq!(json!([rgba[0], rgba[1], rgba[2]]), n["rgb"], "the canvas pixel is the node's");
+
+        // An anchor, frames on, then the frozen frame.
+        call(&st, "checkpoint/capture", json!({}));
+        {
+            let mut g = st.lock().unwrap();
+            run_inline(&mut g, 3 * FRAME + 4_321);
+        }
+        let o = call(&st, "vic/inspect/open", json!({}));
+        assert_eq!(o["geometry"]["visible"]["width"], 768);
+        assert_eq!(o["geometry"]["displayOrigin"]["x"], 64);
+        assert_eq!(o["geometry"]["cell"], json!({ "w": 8, "h": 8, "cols": 80, "rows": 25 }));
+        assert_eq!(o["frame"]["displayWidth"], 640);
+        let cp = o["checkpointId"].as_str().unwrap().to_string();
+
+        let at = call(&st, "vic/inspect/at", json!({ "checkpoint_id": cp, "x": 104, "y": 51 }));
+        let refs = at["node"]["refs"].as_array().unwrap();
+        let mx = refs.iter().find(|r| r["kind"] == "vram_matrix").expect("matrix ref");
+        assert_eq!((mx["addr"].clone(), mx["space"].clone()), (json!(165), json!("vram")));
+        let ac = call(&st, "vic/inspect/at_capture", json!({ "checkpoint_id": cp, "x": 40, "y": 16 }));
+        assert_eq!(ac["node"]["cell"]["index"], 165);
+        assert_eq!(ac["node"]["rgb"], json!(palette(&st, 7)));
+        let rg = call(&st, "vic/inspect/region", json!({ "checkpoint_id": cp, "region": { "x": 104, "y": 51, "width": 8, "height": 8 } }));
+        assert!(rg["ranges"].as_array().unwrap().iter().any(|r| r["kind"] == "vram_charset" && r["space"] == "vram"));
+
+        // The origin join hashes the glyphs' VRAM half.
+        let org = call(&st, "vic/inspect/origin", json!({ "checkpoint_id": cp, "x": 104, "y": 51 }));
+        assert_eq!(org["result"]["memoryRange"], json!({ "addr": 0x1000, "length": 0x800, "space": "vram" }));
+        assert!(org["knowledge"]["finding"]["tags"].as_array().unwrap().contains(&json!("vram")));
+
+        // The line trace: verified against the RGB frame, the hires fetches per cycle.
+        let t = call(&st, "vic/line_trace", json!({ "checkpoint_id": cp, "from": 51, "to": 51 }));
+        assert_eq!(t["frame"]["verified"], true, "{}", t["frame"]);
+        assert_eq!(t["frame"]["kawari"]["canvasScale"], 2);
+        assert_eq!(t["lines"][0]["hiresBadLine"], true);
+        let fetched: Vec<u64> = t["lines"][0]["cycles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["kawari"]["phi2"]["matrix"]["a"].as_u64())
+            .collect();
+        assert_eq!(fetched, (0..80).step_by(2).collect::<Vec<u64>>(), "phi2 reads the even cells");
+
+        let fm = call(&st, "vic/frame_map", json!({ "checkpoint_id": cp, "include_cells": false }));
+        let kw = fm["objects"].as_array().unwrap().iter().find(|o| o["kind"] == "kawari").expect("the hires picture");
+        assert_eq!(kw["ranges"]["matrix"], json!([{ "addr": 0, "length": 2000 }]));
+        assert_eq!(kw["space"], "vram");
+    }
+
+    #[test]
+    fn kawari_off_keeps_the_vic_rpcs_as_they_were() {
+        let st = state();
+        let live = call(&st, "vic/inspect", json!({ "x": 40, "y": 16 }));
+        assert_eq!(live["width"], 384);
+        assert!(live.get("kawari").is_none());
+        assert!(live["pixel"].get("node").is_none());
+        let o = call(&st, "vic/inspect/open", json!({}));
+        assert_eq!(o["geometry"], json!({
+            "visible": { "width": 384, "height": 272 },
+            "displayOrigin": { "x": 32, "y": 35 },
+            "cell": { "w": 8, "h": 8, "cols": 40, "rows": 25 },
+        }));
+        assert!(o["frame"].get("kawari").is_none());
+    }
+
+    fn decode_png(path: &std::path::Path) -> (u32, u32, Vec<u8>) {
+        let bytes = std::fs::read(path).unwrap();
+        let mut r = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().unwrap();
+        let (w, h) = (r.info().width, r.info().height);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        r.next_frame(&mut buf).unwrap();
+        (w, h, buf)
+    }
+
+    fn px(buf: &[u8], i: usize) -> [u8; 3] {
+        [buf[i * 4], buf[i * 4 + 1], buf[i * 4 + 2]]
+    }
+
+    #[test]
+    fn bitmap_renders_kawari_vram_in_its_hires_layouts() {
+        let st = state();
+        let dir = tmp("vic_bitmap");
+        st.lock().unwrap().fs_cwd = Some(dir.to_string_lossy().to_string());
+        let out = mon(&st, "bitmap vram 0 320x200x16");
+        assert!(out.contains("no Kawari"), "{out}");
+        on(&st);
+        {
+            let mut g = st.lock().unwrap();
+            let m = &mut g.session.machine;
+            m.kawari_write_vram(0x4000, &[0x27, 0x0f]).unwrap();
+            m.kawari_write_vram(0x5000, &[0x1b]).unwrap();
+            m.kawari_write_vram(0x6000, &[0xa0]).unwrap();
+            for &b in b"VIC2" {
+                m.write_full(0xd03f, b);
+            }
+            m.write_full(0xd038, 0x20); // colour base 2: the 2-bit mode's bank 2
+        }
+        // 4 bits, high nibble first, through Kawari's palette.
+        let out = mon(&st, "bitmap vram 4000 2 1 320x200x16");
+        assert!(out.starts_with("bitmap 320x200x16 vram $4000 → 4×1px (2 bytes read)"), "{out}");
+        let (w, h, buf) = decode_png(&dir.join("bitmap_vram_4000_320x200x16_2x1.png"));
+        assert_eq!((w, h), (4, 1));
+        for (i, c) in [2u8, 7, 0, 15].into_iter().enumerate() {
+            assert_eq!(px(&buf, i), palette(&st, c), "pixel {i}");
+        }
+        // 2 bits: index = bank << 2 | bits.
+        mon(&st, "bitmap vram 5000 1 1 640x200x4");
+        let (w, _, buf) = decode_png(&dir.join("bitmap_vram_5000_640x200x4_1x1.png"));
+        assert_eq!(w, 4);
+        for (i, c) in [8u8, 9, 10, 11].into_iter().enumerate() {
+            assert_eq!(px(&buf, i), palette(&st, c), "pixel {i}");
+        }
+        // 1 bit: monochrome, as `hires`; the default size is a whole picture.
+        let out = mon(&st, "bitmap vram 6000 640x200");
+        assert!(out.starts_with("bitmap 640x200 vram $6000 → 640×200px (16000 bytes read)"), "{out}");
+        let (_, _, buf) = decode_png(&dir.join("bitmap_vram_6000_640x200_80x200.png"));
+        assert_eq!(px(&buf, 0), [0xcc, 0xcc, 0xff]);
+        assert_eq!(px(&buf, 1), [0x20, 0x20, 0x40]);
+        assert_eq!(px(&buf, 2), [0xcc, 0xcc, 0xff]);
+        // The CPU's view, unchanged.
+        let out = mon(&st, "bitmap 0400 1 1");
+        assert!(out.starts_with("bitmap hires $0400 → 8×1px (1 bytes read)"), "{out}");
+        assert!(dir.join("bitmap_0400_hires_1x1.png").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

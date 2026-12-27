@@ -61,6 +61,8 @@ pub use daemon::transport;
 pub(crate) use daemon::{
     loop_iteration, release_idle_control_owner, stream_maybe_autopersist_cart,
     stream_maybe_autopersist_disk,
+    // Spec 927 C1 — the Kawari images' lazy write-back, from the run loop.
+    stream_maybe_autopersist_kawari,
     // Spec 863 — the A/V hello the stream sends a client on subscribe.
     av_hello,
     // Spec 863 — the run loop catches a model change the transport made.

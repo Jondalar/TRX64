@@ -1,7 +1,15 @@
 # 927 — Kawari VIC-II
 
-**Status:** READY (2026-12-27) — assessed and refined with the owner, every decision in §5 taken;
-not built.
+**Status:** BUILT (2026-12-27), on main — every decision in §5 taken and built: the core (switch,
+state, dispatcher, register file, math, ports, overlay, IRQ bit 4, engines and DMA, reset,
+checkpoint/ring/delta ring), the picture (hires fetch and badline gate, modes 0–4, RGB per pixel,
+enhanced MC chars and sprites, collisions, the 1040/768 frame), the co-processor (Arlet's 6502
+in `kawari_cpu.rs` behind the `videoram_cpu.v` wrapper), the EEPROM and the W25Q16 flash with
+their image files, the dump with the flash image, the doors (daemon verbs, RGB stream, web
+player, FFI, CLI) and the monitor (§5.10: the co-processor as a debug target, VRAM watchpoints,
+the VIC tools in the 768-wide frame). Open before it is archived: the owner's test, and the gaps
+the build reported, each the owner's decision (`rstep` for the co-processor refuses by name
+until decided).
 **Source:** owner, 2026-12-27: "Ich möchte, dass wir Kawari in vollem Umfang supporten … Neuer
 Bildpfad dazu, I/O register, Coprozessor".
 **Kawari is a TRX64 feature:** a setting of the machine in TRX64 itself, not a separate build or
@@ -124,14 +132,23 @@ the inventory's §11.1 (A–N) is built or decided against here.
 6. **Flash — DECIDED (owner, 2026-12-27): in.** `$D034` in full:
    - the "SPI" unlock and the bit-bang path to both chips: the settings EEPROM (M95160) and the
      2 MiB SPI flash (W25Q16);
-   - the bulk transfer between flash and VRAM, in the RTL's 16 KiB blocks, not the VICE fork's 4 KiB;
+   - the bulk transfer between flash and VRAM, in the RTL's blocks: 16 pages of 256 bytes = 4 KiB
+     (`H/common.vh` `FLASH_PAGE_RANGE 3:0` in every build; its comments and `FLASH_WRITE`'s say 16 KiB,
+     the code does not);
    - the busy, verify and lock bits.
 
    How:
    - The flash reuses TRX64's SPI flash device (`spi_flash.rs`, the GMod4's, ported from VICE's
      `spi-flash.c`), with W25Q16 as a further type and the commands the RTL and the updater need.
-   - Both images persist like a cartridge's flash and EEPROM.
+   - Both images persist like a cartridge's flash and EEPROM. Owner, 2026-12-27: with no file
+     bound they live at a fixed place, `~/.trx64/kawari/eeprom.bin` and `flash.bin` (next to
+     `~/.trx64/roms`), so Kawari's settings survive a restart as on the board; an explicit bind
+     wins, and a sandbox writes only scratch copies.
    - An updater runs as on a board; what it writes changes nothing but the image.
+   - Owner, 2026-12-27: Kawari goes into the dump whole. A checkpoint carries the registers,
+     the VRAM, the co-processor, the EEPROM and the flash image (`kawariFlash`, pooled by the
+     ring like a cartridge's flash, so an unchanged image is one copy). A restore writes a
+     changed image back to the flash file. VICE's `.vsf` has no Kawari module and leaves it out.
 7. **Turbo registers — DECIDED (owner, 2026-12-27): one dispatcher.**
    - **Where:** one place in TRX64 decodes `$D02F-$D03F` (every mirror in `$D000-$D3FF`) and
      `$D07A/$D07B` and decides who answers each access.
@@ -145,6 +162,48 @@ the inventory's §11.1 (A–N) is built or decided against here.
 
 8. **Version pin — DECIDED (owner, 2026-12-27, with §5.2):** upstream `914f725` and the fork
    `3a77c9f`. A later upstream change is a new decision, not a silent drift.
+9. **A saved chip model TRX64 cannot run — DECIDED (owner, 2026-12-27):** at Kawari power-on
+   the EEPROM's saved chip (`$1F`) selects the machine's model, as on the board. When that model
+   cannot run in this build (6567R56A, `c64-old-ntsc`, always; 6569R1, `c64-old-pal`, when its
+   ROM set is missing), Kawari switches on anyway: the machine keeps its model, Kawari runs the
+   chip the model's VIC maps to, the EEPROM keeps the saved value, and every status door names
+   the chip the EEPROM asked for (`chip_wanted`). A machine on a row that is none of the four
+   chips (C64C, PAL-N) keeps its model the same way. **Not built, by this decision:** the
+   6567R56A model itself (64 cycles per line, the old light-pen IRQ, the old luminances). It is
+   a VIC model of its own, missing without Kawari too, and gets its own spec if wanted.
+10. **The monitor — DECIDED (owner, 2026-12-27): the full program for the co-processor.**
+    `device coproc` becomes a debug target like the C64 CPU (the drives stay read-inspect):
+    - `r` reads and sets its registers; a set lands at a co-processor instruction boundary.
+    - `z`, `n`, `ret`, `until`, `sd`: the machine runs (the C64 and all that is clocked with
+      it) until the co-processor reaches its next instruction, steps over a JSR, returns, or
+      reaches the address. A co-processor in reset or held refuses by name.
+    - `bk` and `obs … when exec|load|store` on the co-processor's PC and bus, with conditions
+      on its registers and every action (`break`, `log`, `mark`, `cmd`, `trace`).
+    - VRAM watchpoints from every source (`obs … when load|store vram …`): the C64's ports,
+      the copy, fill, DMA and blitter engines, the co-processor, the bulk flash, and for a load
+      the VIC's own fetch; the stop and the log name the source.
+    - `d`, `df`, `sd` decode as Arlet's core executes, undocumented opcodes included, from the
+      core's own decode.
+    - `a`, `asm`, `asm-file` assemble into the co-processor's space.
+    - `flow`, `focus`, `sf`, `nf`, `bt` for its IRQ, NMI and stack; `chis` from a live history
+      ring; a `kawari-coproc` trace domain; `whowrote vram <addr>`.
+    - The VIC tools see Kawari: `vic/inspect`, `vic/line_trace`, `vic/frame_map` and the origin
+      join work in the 768-wide frame and the hires modes with their VRAM addresses; `screen`
+      and `bitmap` read the hires text and bitmap modes.
+
+    **Built (branch `spec-927-mon`):** every bullet above but the VIC tools. The core freezes
+    the co-processor at its instruction boundary (`kawari/debug.rs`: a goal, an exec table,
+    bus and VRAM watch tables, a step record) and the run returns at the end of the C64
+    instruction (`RunStop::Coproc`); the clocks it did not take are replayed before it goes
+    on. Deviation of the replay: a VRAM byte another master changed in the frozen window is
+    read at its new value, and the bulk flash engine reads its own address there. Watch
+    conditions see the registers of whoever made the access (the co-processor's for its own,
+    the C64's for its port and the engines it started). Trace op `0x38` KAWARI_CPU_STEP
+    (CPU_STEP's layout, the C64 clock) carries the `kawari-coproc` domain; its rows have
+    their own channel (`kawari_pc`) and stay out of the `instructions` view. **Open:** `rstep`
+    for the co-processor (with the known gap that reverse-step does not restore Kawari's
+    register state) — the owner decides; until then it refuses on `device coproc`. C64RE's
+    `.c64retrace` reader does not know op `0x38` yet.
 
 ## 6. Build order, as proposed (each step complete, with its tests)
 

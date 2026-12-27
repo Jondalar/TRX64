@@ -325,6 +325,10 @@ pub struct FullBus<'a> {
     /// one sync. (An IRQ acknowledge no longer depends on it: the core samples the lines
     /// at every turbo CPU cycle.)
     pub io_touched: bool,
+    /// Spec 927 — the machine's Kawari, `None` with Kawari off. The VIC's register window
+    /// goes through `kawari::io_read` / `io_write`, and each VIC tick is followed by
+    /// Kawari's cycle ([`FullBus::kawari_cycle`]).
+    pub kawari: Option<&'a mut crate::kawari::Kawari>,
 }
 
 /// The ROMH the VIC fetches through under a REAL ultimax board, or `None` for every
@@ -505,22 +509,18 @@ impl<'a> FullBus<'a> {
         self.io_touched = true;
         match addr {
             0xd000..=0xd3ff => {
-                // Spec 851 — the U64's SuperCPU detection sits at a full address.
-                if let Some(v) = self.vic.u64_extra_read(addr) {
-                    return v;
-                }
                 // $D01E (sprite-sprite) / $D01F (sprite-background) collision
                 // registers (mirrored every $40): compute the live collision
                 // latches from the current frozen state, fire the collision IRQ on
-                // the 0→nonzero edge, then read-clear (read_reg_mut). Every other
-                // VIC register is an ordinary register read.
-                match (addr as u8) & 0x3f {
-                    0x1e | 0x1f => {
-                        self.recompute_collisions();
-                        self.vic.read_reg_mut(addr as u8)
-                    }
-                    _ => self.vic.read_reg(addr as u8),
+                // the 0→nonzero edge, then read-clear (read_reg_mut, in
+                // `kawari::io_read`'s legacy path).
+                if matches!((addr as u8) & 0x3f, 0x1e | 0x1f) {
+                    self.recompute_collisions();
                 }
+                // Spec 927 — the one decode of the VIC window: Kawari while unlocked,
+                // else the VIC with the speed profile in front (Spec 851's SuperCPU
+                // detection at a full address among it).
+                crate::kawari::io_read(self.vic, self.kawari.as_deref_mut(), addr)
             }
             0xd400..=0xd7ff => {
                 // SID: 32-byte register mirror every $20.
@@ -685,15 +685,11 @@ impl<'a> FullBus<'a> {
         self.io[(addr as usize) - 0xd000] = value;
         match addr {
             0xd000..=0xd3ff => {
-                // The Ultimate's SuperCPU speed switches at `$D07A`/`$D07B` take the store
-                // before the VIC, which has nothing there.
-                if !self.vic.u64_extra_write(addr) {
-                    if self.access_kind == crate::expansion::AccessKind::Host {
-                        self.vic.poke_reg(addr as u8, value)
-                    } else {
-                        self.vic.write_reg(addr as u8, value)
-                    }
-                }
+                // Spec 927 — Kawari while unlocked; else the Ultimate's SuperCPU speed
+                // switches at `$D07A`/`$D07B` take the store before the VIC, which has
+                // nothing there (`kawari::io_write`).
+                let host = self.access_kind == crate::expansion::AccessKind::Host;
+                crate::kawari::io_write(self.vic, self.kawari.as_deref_mut(), addr, value, host);
             }
             0xd400..=0xd7ff => {
                 let (chip, reg) = match crate::sid::resolve_sid(self.sid_map, addr) {
@@ -810,18 +806,48 @@ impl<'a> FullBus<'a> {
 }
 
 impl<'a> FullBus<'a> {
+    /// Spec 927 — Kawari's cycle after a VIC tick (`Kawari::cycle`). One `Option` test on
+    /// a stock machine.
+    #[inline]
+    pub(crate) fn kawari_cycle(&mut self) {
+        if let Some(k) = self.kawari.as_deref_mut() {
+            k.cycle(self.vic, self.ram);
+        }
+    }
+
     /// `check_ba_before_read` over `steal_cycles_g::<REC>` (Spec 859).
     pub(crate) fn check_ba_g<const REC: bool>(&mut self) -> u32 {
         let vbank = self.vic_bank_base();
         let romh = vic_romh_window(self.config.ultimax, self.cartridge.as_deref());
-        let view = crate::vic::VicMemView {
-            ram: self.ram,
-            char_rom: Some(self.char_rom),
-            color_ram: &self.io[0x0800..0x0c00],
-            vbank,
-            romh,
+        let stolen = if let Some(k) = self.kawari.as_deref_mut() {
+            // Spec 927 — Kawari's cycle beside each stolen VIC cycle.
+            let ram: &mut [u8; 0x10000] = &mut *self.ram;
+            let char_rom: &[u8; 0x1000] = self.char_rom;
+            let color_ram = &self.io[0x0800..0x0c00];
+            self.vic.steal_loop(|v| {
+                let view = crate::vic::VicMemView {
+                    ram: &*ram,
+                    char_rom: Some(char_rom),
+                    color_ram,
+                    vbank,
+                    romh,
+                    kawari: Some(&*k),
+                };
+                let ba = v.tick_g::<REC>(&view);
+                k.cycle(v, ram);
+                ba
+            })
+        } else {
+            let view = crate::vic::VicMemView {
+                ram: self.ram,
+                char_rom: Some(self.char_rom),
+                color_ram: &self.io[0x0800..0x0c00],
+                vbank,
+                romh,
+                kawari: None,
+            };
+            self.vic.steal_cycles_g::<REC>(&view)
         };
-        let stolen = self.vic.steal_cycles_g::<REC>(&view);
         if stolen != 0 {
             self.clk = self.clk.wrapping_add(stolen as u64);
             self.cia1.clk = self.clk;
@@ -1305,8 +1331,10 @@ impl<'a> Bus for FullBus<'a> {
             color_ram: &self.io[0x0800..0x0c00],
             vbank,
             romh,
+            kawari: self.kawari.as_deref(),
         };
         self.vic.tick(&view);
+        self.kawari_cycle();
         self.clk = self.clk.wrapping_add(1);
         self.cia1.clk = self.clk;
         self.cia2.clk = self.clk;
@@ -1436,6 +1464,7 @@ mod joystick_gate_tests {
             host_lines: crate::expansion::PortLines::default(),
             port_active: false,
             io_touched: false,
+            kawari: None,
         }
     }
 
@@ -1679,8 +1708,10 @@ impl<'a> crate::reu::DmaBus for FullBus<'a> {
             color_ram: &self.io[0x0800..0x0c00],
             vbank,
             romh,
+            kawari: self.kawari.as_deref(),
         };
         self.vic.tick(&view);
+        self.kawari_cycle();
         self.cia1.clk = self.clk;
         self.cia2.clk = self.clk;
     }

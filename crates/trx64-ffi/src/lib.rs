@@ -222,6 +222,99 @@ impl Runtime {
             })
     }
 
+    /// Spec 927 — [`Runtime::screenshot`] with the picture's format and size: 384 wide
+    /// indexed, 768 wide while a Kawari VIC-II is on.
+    pub fn screenshot_frame(&self) -> Result<Screenshot, Trx64Error> {
+        let v = self.rpc("session/screenshot", json!({}))?;
+        screenshot_from(&v)
+    }
+
+    // ── Kawari VIC-II (spec 927) ─────────────────────────────────────────────────
+    //
+    // Thin calls over `session/kawari`, `session/kawari_images` and `session/kawari_vram`.
+    // The switch is the monitor's `kawari on|off`: at the frame boundary, never a power
+    // cycle, recorded by an armed input journal.
+
+    /// The Kawari switch, the chip and its images (`session/kawari {}`).
+    pub fn kawari_status(&self) -> Result<KawariStatus, Trx64Error> {
+        let v = self.rpc("session/kawari", json!({}))?;
+        decode(v)
+    }
+
+    /// Switch the Kawari VIC-II in (`on`) or out at the next frame boundary. The machine
+    /// pauses, runs to raster line 0, switches and runs on as it was. The images are
+    /// loaded from their files at switch-on (a missing file is created) and a dirty image
+    /// is written back at switch-off. From the next frame `frameBuffer()` delivers the
+    /// other format.
+    pub fn set_kawari(&self, on: bool) -> Result<KawariStatus, Trx64Error> {
+        let v = self.rpc("session/kawari", json!({ "on": on, "source": "human" }))?;
+        decode(v)
+    }
+
+    /// Bind `image` to the host file `path`, or with `None` write a dirty image back and
+    /// return to the default file (`~/.trx64/kawari/eeprom.bin` / `flash.bin`). An existing
+    /// file is loaded into a running Kawari now; a missing one is written with the image.
+    pub fn kawari_bind_image(&self, image: KawariImage, path: Option<String>) -> Result<KawariImages, Trx64Error> {
+        let key = match image {
+            KawariImage::Eeprom => "eeprom_path",
+            KawariImage::Flash => "flash_path",
+        };
+        let v = self.rpc("session/kawari_images", json!({ key: path }))?;
+        decode(v.get("images").cloned().unwrap_or(v))
+    }
+
+    /// Load `bytes` into the running Kawari's `image` (at most 2 KiB EEPROM, 2 MiB flash).
+    /// The file is not written by the load; [`Runtime::kawari_persist_images`] does that.
+    pub fn kawari_load_image(&self, image: KawariImage, bytes: Vec<u8>) -> Result<KawariImages, Trx64Error> {
+        let key = match image {
+            KawariImage::Eeprom => "eeprom_data",
+            KawariImage::Flash => "flash_data",
+        };
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let v = self.rpc("session/kawari_images", json!({ key: b64 }))?;
+        decode(v.get("images").cloned().unwrap_or(v))
+    }
+
+    /// The running Kawari's `image`, as bytes. Refused with Kawari off.
+    pub fn kawari_read_image(&self, image: KawariImage) -> Result<Vec<u8>, Trx64Error> {
+        let which = match image {
+            KawariImage::Eeprom => "eeprom",
+            KawariImage::Flash => "flash",
+        };
+        let v = self.rpc("session/kawari_images", json!({ "read": which }))?;
+        let b64 = v.get("data").and_then(|d| d.as_str()).ok_or_else(|| Trx64Error::Decode {
+            message: format!("session/kawari_images: no data in {v}"),
+        })?;
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| Trx64Error::Decode { message: format!("kawari image base64: {e}") })
+    }
+
+    /// Write both images to their files now (a sandbox writes only its scratch copies).
+    pub fn kawari_persist_images(&self) -> Result<KawariImages, Trx64Error> {
+        let v = self.rpc("session/kawari_images", json!({ "persist": true }))?;
+        decode(v.get("images").cloned().unwrap_or(v))
+    }
+
+    /// `length` bytes of Kawari's 64 KiB video RAM from `addr` (at most 4096; the address
+    /// wraps at $FFFF). Side-effect free. Refused with Kawari off.
+    pub fn kawari_vram_read(&self, addr: u16, length: u32) -> Result<Vec<u8>, Trx64Error> {
+        let v = self.rpc("session/kawari_vram", json!({ "addr": addr, "length": length }))?;
+        decode(v.get("bytes").cloned().unwrap_or(v))
+    }
+
+    /// Write `bytes` into Kawari's video RAM from `addr` (the address wraps at $FFFF), from
+    /// the door: no CPU cycle, no port auto-increment. Refused with Kawari off.
+    pub fn kawari_vram_write(&self, addr: u16, bytes: Vec<u8>) -> Result<(), Trx64Error> {
+        if bytes.len() > 0x10000 {
+            return Err(Trx64Error::InvalidArgument {
+                message: format!("kawari_vram_write: {} bytes; the video RAM has 65536", bytes.len()),
+            });
+        }
+        self.rpc("session/kawari_vram", json!({ "addr": addr, "bytes": bytes }))?;
+        Ok(())
+    }
+
     // ── live A/V (pull) ──────────────────────────────────────────────────────────
     //
     // Two ADDITIVE typed PULL methods for the native app's render/audio loops. A/V is
@@ -232,19 +325,14 @@ impl Runtime {
     // video frame, per audio callback). `Vec<u8>`/`Vec<i16>` map to Swift `Data`/
     // `[Int16]`, so no base64 and no JSON on the hot path.
 
-    /// The CURRENT displayed frame at FULL resolution as a palette + index image (the
-    /// model's canvas — 384×272 PAL, 384×247 NTSC; the SAME `displayed` buffer
-    /// `screenshot()` and the scrub thumbnails come from, here full-res + un-palettized).
-    /// Pull this once per video frame (~50 Hz PAL, ~60 Hz NTSC) and blit it at the
-    /// `width`/`height` it carries. See [`FrameBuffer`] for the draw recipe.
+    /// The CURRENT displayed frame at FULL resolution: a palette + index image at the
+    /// model's canvas (384×272 PAL, 384×247 NTSC), or, while a Kawari VIC-II is on, an RGB
+    /// image twice as wide (`format`, `rgb`, `xscale`; spec 927). The SAME `displayed`
+    /// buffer `screenshot()` and the scrub thumbnails come from, here full-res. Pull this
+    /// once per video frame (~50 Hz PAL, ~60 Hz NTSC) and blit it at the `width`/`height`
+    /// and in the `format` it carries. See [`FrameBuffer`] for the draw recipe.
     pub fn frame_buffer(&self) -> FrameBuffer {
-        let fb = pull_frame_buffer(&self.state);
-        FrameBuffer {
-            width: fb.width,
-            height: fb.height,
-            palette: fb.palette,
-            indices: fb.indices,
-        }
+        frame_buffer_from(pull_frame_buffer(&self.state))
     }
 
     /// Drain + return the SID PCM accumulated since the last `audioDrain()` — mono
@@ -754,6 +842,46 @@ impl Runtime {
         let mut guard = self.forwarder.lock().unwrap();
         *guard = None;
     }
+}
+
+/// Spec 927 — the typed frame from the daemon's pull: the format the stream names
+/// (`streaming::VIC_FMT_INDEXED` / `VIC_FMT_RGB`), and the RGB picture with Kawari on.
+pub(crate) fn frame_buffer_from(fb: trx64_daemon::FrameBufferData) -> FrameBuffer {
+    let rgb = fb.fmt == trx64_daemon::streaming::VIC_FMT_RGB;
+    FrameBuffer {
+        width: fb.width,
+        height: fb.height,
+        palette: fb.palette,
+        indices: fb.indices,
+        format: if rgb { FrameFormat::Rgb } else { FrameFormat::Indexed },
+        xscale: if rgb { 2 } else { 1 },
+        rgb: fb.rgb,
+    }
+}
+
+/// Spec 927 — `session/screenshot`'s reply as a [`Screenshot`]: the PNG from the data URL,
+/// `format: "rgb"` with Kawari on (absent = indexed), `width`/`height`.
+pub(crate) fn screenshot_from(v: &Value) -> Result<Screenshot, Trx64Error> {
+    let data_url = v.get("dataUrl").and_then(|d| d.as_str()).ok_or_else(|| Trx64Error::Decode {
+        message: format!("session/screenshot: no dataUrl in {v}"),
+    })?;
+    let b64 = data_url.split_once(',').map(|(_, d)| d).unwrap_or(data_url);
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| Trx64Error::Decode { message: format!("screenshot base64: {e}") })?;
+    let dim = |k: &str| {
+        v.get(k).and_then(|x| x.as_u64()).map(|x| x as u32).ok_or_else(|| Trx64Error::Decode {
+            message: format!("session/screenshot: no {k} in {v}"),
+        })
+    };
+    let format = match v.get("format").and_then(|f| f.as_str()) {
+        Some("rgb") => FrameFormat::Rgb,
+        None | Some("indexed") => FrameFormat::Indexed,
+        Some(other) => {
+            return Err(Trx64Error::Decode { message: format!("session/screenshot: unknown format {other:?}") })
+        }
+    };
+    Ok(Screenshot { png, format, width: dim("width")?, height: dim("height")? })
 }
 
 /// Write PRG bytes to a unique temp file; returns the path. The caller deletes it.

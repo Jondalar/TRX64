@@ -169,3 +169,79 @@ pub fn boot_engine_with_model(
         .map_err(|e| rom_missing_help(rom_dir, &e))?;
     Ok(Engine::new(state))
 }
+
+/// Spec 927 — the Kawari VIC-II a machine starts with: `--kawari` switches it on,
+/// `--kawari-eeprom <file>` / `--kawari-flash <file>` bind its images to host files instead
+/// of the default location (`~/.trx64/kawari/eeprom.bin` / `flash.bin`). A bind without
+/// `--kawari` holds for a later `/kawari on`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KawariStart {
+    pub on: bool,
+    pub eeprom: Option<std::path::PathBuf>,
+    pub flash: Option<std::path::PathBuf>,
+}
+
+impl KawariStart {
+    /// No Kawari option was given.
+    pub fn is_empty(&self) -> bool {
+        !self.on && self.eeprom.is_none() && self.flash.is_none()
+    }
+}
+
+/// Apply [`KawariStart`] to a freshly booted machine: bind the images through
+/// `session/kawari_images` (an existing file is loaded at the switch, a missing one is
+/// created then), then switch Kawari on through `session/kawari` — the monitor's `kawari
+/// on`, at the frame boundary. A relative path is taken from the working directory. Returns
+/// what was done, one line per step, for the caller to print or log.
+pub fn start_kawari(engine: &Engine, k: &KawariStart) -> Result<Vec<String>, String> {
+    let mut log = Vec::new();
+    let abs = |p: &Path| {
+        std::path::absolute(p)
+            .map(|a| a.to_string_lossy().to_string())
+            .map_err(|e| format!("{}: {e}", p.display()))
+    };
+    let mut bind = serde_json::Map::new();
+    if let Some(p) = &k.eeprom {
+        bind.insert("eeprom_path".into(), serde_json::Value::String(abs(p)?));
+    }
+    if let Some(p) = &k.flash {
+        bind.insert("flash_path".into(), serde_json::Value::String(abs(p)?));
+    }
+    if !bind.is_empty() {
+        let r = engine
+            .rpc("session/kawari_images", serde_json::Value::Object(bind))
+            .map_err(|e| format!("--kawari-eeprom/--kawari-flash: {e}"))?;
+        for which in ["eeprom", "flash"] {
+            if r["images"][which]["default"] == serde_json::json!(false) {
+                if let Some(p) = r["images"][which]["path"].as_str() {
+                    log.push(format!("kawari {which}: {p}"));
+                }
+            }
+        }
+    }
+    if k.on {
+        let r = engine
+            .rpc("session/kawari", serde_json::json!({ "on": true, "source": "human" }))
+            .map_err(|e| format!("--kawari: {e}"))?;
+        let at = r["switchedAt"].as_u64().map(|c| format!(" at cycle {c}")).unwrap_or_default();
+        log.push(format!("kawari: on{at}"));
+    }
+    Ok(log)
+}
+
+/// On exit: write the Kawari images to their files (`session/kawari_images {persist:true}`)
+/// — the explicit half of the write-back; the daemon writes a dirty image lazily while the
+/// machine runs. Nothing with Kawari off (its images exist only while it is on).
+pub fn persist_kawari_on_exit(engine: &Engine) -> Result<(), String> {
+    let s = engine.rpc("session/kawari", serde_json::json!({}))?;
+    if s["enabled"] != serde_json::json!(true) {
+        return Ok(());
+    }
+    let w = engine.rpc("session/kawari_images", serde_json::json!({ "persist": true }))?;
+    for which in ["eeprom", "flash"] {
+        if let Some(e) = w["written"][which]["error"].as_str() {
+            return Err(format!("kawari {which}: {e}"));
+        }
+    }
+    Ok(())
+}

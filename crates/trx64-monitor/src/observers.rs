@@ -103,9 +103,21 @@ pub struct TraceScope {
 /// `Clone` so the daemon can keep a persistent store of DSL-registered observers
 /// (`obs when … do …`) that survives the per-run `sync_observers` rebuild — each
 /// run re-applies a clone of every stored spec onto the freshly-cleared registry.
+/// Spec 927 §5.10 — whose bus an observer watches: the C64's, Kawari's co-processor's
+/// (`obs` while `device coproc`; `bk` there too), or Kawari's VRAM from every source
+/// (`obs … when load|store vram …`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ObsSpace {
+    #[default]
+    C64,
+    Coproc,
+    Vram,
+}
+
 #[derive(Clone)]
 pub struct ObsSpec {
     pub name: String,
+    pub space: ObsSpace,
     pub trigger: ObsTrigger,
     pub lo: u16,
     pub hi: u16,
@@ -493,6 +505,12 @@ pub struct ObserverRegistry {
     /// store observer fires inside the instruction, where the registry cannot reach the
     /// machine; its memory fields stay `??`.
     exec_peeks: Vec<(u16, u8)>,
+    /// Spec 927 §5.10 — what a log line and a halt say before the trigger: empty for the
+    /// C64's registry, `coproc ` for the co-processor's, `vram ` for the VRAM one.
+    pub prefix: &'static str,
+    /// The master of the access being evaluated ([`Self::on_access_from`]): a VRAM
+    /// watch's log and halt name it.
+    source: Option<&'static str>,
 }
 
 impl Default for ObserverRegistry {
@@ -518,7 +536,27 @@ impl ObserverRegistry {
             observers: Vec::new(),
             env: CpuSnapshot::default(),
             exec_peeks: Vec::new(),
+            prefix: "",
+            source: None,
         }
+    }
+
+    /// A registry whose log lines and halts say `prefix` before the trigger.
+    pub fn with_prefix(prefix: &'static str) -> Self {
+        Self { prefix, ..Self::new() }
+    }
+
+    /// Spec 927 §5.10 — [`Self::on_access_policy`] for an access another master made
+    /// (Kawari's engines, its port, the bulk flash, the VIC's fetch): the log and the
+    /// halt name `source`.
+    pub fn on_access_from(&mut self, kind: BusKind, addr: u16, value: u8, cx: trx64_core::AccessCtx, source: &'static str) {
+        self.source = Some(source);
+        self.on_access_policy(kind, addr, value, cx);
+        self.source = None;
+    }
+
+    fn by_source(&self) -> String {
+        self.source.map(|s| format!(" by {s}")).unwrap_or_default()
     }
 
     /// ts:145 — `add(spec): Observer | { error }`. Parse + register; an existing
@@ -760,7 +798,7 @@ impl ObserverRegistry {
                 halt = true;
                 self.last_halt = Some(HaltInfo {
                     name: self.observers[idx].name.clone(),
-                    message: format!("exec ${:04X}", pc),
+                    message: format!("{}exec ${:04X}", self.prefix, pc),
                     pc,
                 });
             }
@@ -792,7 +830,7 @@ impl ObserverRegistry {
                 let want_str = if want == ObsTrigger::Store { "store" } else { "load" };
                 self.last_halt = Some(HaltInfo {
                     name: self.observers[idx].name.clone(),
-                    message: format!("{want_str} ${:04X}=${:02X}", addr, value),
+                    message: format!("{}{want_str} ${:04X}=${:02X}{}", self.prefix, addr, value, self.by_source()),
                     pc,
                 });
             }
@@ -895,13 +933,19 @@ impl ObserverRegistry {
             ObsAction::Log => {
                 let trigger = self.observers[idx].trigger;
                 let where_str = if trigger == ObsTrigger::Exec {
-                    format!("exec ${:04X}", pc)
+                    format!("{}exec ${:04X}", self.prefix, pc)
                 } else {
                     let t = match trigger {
                         ObsTrigger::Store => "store",
                         _ => "load",
                     };
-                    format!("{t} ${:04X}=${:02X}", addr.unwrap_or(0), value.unwrap_or(0))
+                    format!(
+                        "{}{t} ${:04X}=${:02X}{}",
+                        self.prefix,
+                        addr.unwrap_or(0),
+                        value.unwrap_or(0),
+                        self.by_source()
+                    )
                 };
                 // BUG-042 — the accumulator and cycle of THIS access, not of whatever
                 // the segment started with. These two fields are what the report saw
@@ -1122,11 +1166,13 @@ mod tests {
     fn rebuild_fills_exec_and_access_tables() {
         let mut reg = ObserverRegistry::new();
         reg.add(ObsSpec {
+            space: ObsSpace::C64,
             name: "bp".into(), trigger: ObsTrigger::Exec, lo: 0x1000, hi: 0x1002,
             cond_src: None, action: ObsAction::Break, log_exprs: None,
             cmd_src: None, mark_label: None, trace_scope: None,
         }).unwrap();
         reg.add(ObsSpec {
+            space: ObsSpace::C64,
             name: "wp".into(), trigger: ObsTrigger::Store, lo: 0x2000, hi: 0x2000,
             cond_src: None, action: ObsAction::Break, log_exprs: None,
             cmd_src: None, mark_label: None, trace_scope: None,
@@ -1153,6 +1199,7 @@ mod tests {
     fn on_exec_hit_and_ignore_counts() {
         let mut reg = ObserverRegistry::new();
         reg.add(ObsSpec {
+            space: ObsSpace::C64,
             name: "bp".into(), trigger: ObsTrigger::Exec, lo: 0x1000, hi: 0x1000,
             cond_src: None, action: ObsAction::Break, log_exprs: None,
             cmd_src: None, mark_label: None, trace_scope: None,
@@ -1170,6 +1217,7 @@ mod tests {
     fn on_exec_conditional_gate() {
         let mut reg = ObserverRegistry::new();
         reg.add(ObsSpec {
+            space: ObsSpace::C64,
             name: "cbp".into(), trigger: ObsTrigger::Exec, lo: 0x2000, hi: 0x2000,
             cond_src: Some("a == $42".into()), action: ObsAction::Break, log_exprs: None,
             cmd_src: None, mark_label: None, trace_scope: None,
@@ -1190,6 +1238,7 @@ mod tests {
     fn log_action_does_not_halt_and_records() {
         let mut reg = ObserverRegistry::new();
         reg.add(ObsSpec {
+            space: ObsSpace::C64,
             name: "tp".into(), trigger: ObsTrigger::Exec, lo: 0x3000, hi: 0x3000,
             cond_src: None, action: ObsAction::Log, log_exprs: None,
             cmd_src: None, mark_label: None, trace_scope: None,
@@ -1238,6 +1287,7 @@ mod tests {
                 }
                 RunStop::Observer => return (true, m.c64_core.reg_pc, "observer"),
                 RunStop::Device => return (true, m.c64_core.reg_pc, "device"),
+                RunStop::Coproc => return (true, m.c64_core.reg_pc, "coproc"),
                 RunStop::CycleBudget | RunStop::Completed => {}
             }
         }
@@ -1251,6 +1301,7 @@ mod tests {
         let mut reg = ObserverRegistry::new();
         // $EA31 = the KERNAL IRQ handler, reached during boot after the first IRQ.
         reg.add(ObsSpec {
+            space: ObsSpace::C64,
             name: "irq".into(), trigger: ObsTrigger::Exec, lo: 0xEA31, hi: 0xEA31,
             cond_src: None, action: ObsAction::Break, log_exprs: None,
             cmd_src: None, mark_label: None, trace_scope: None,
@@ -1271,6 +1322,7 @@ mod tests {
             let mut m = booted();
             let mut reg = ObserverRegistry::new();
             reg.add(ObsSpec {
+                space: ObsSpace::C64,
                 name: "w".into(), trigger: ObsTrigger::Store, lo: 0x0002, hi: 0x00ff,
                 cond_src: Some("addr == addr".into()), // always-true, log to discover
                 action: ObsAction::Log, log_exprs: None,
@@ -1290,6 +1342,7 @@ mod tests {
         let mut m = booted();
         let mut reg = ObserverRegistry::new();
         reg.add(ObsSpec {
+            space: ObsSpace::C64,
             name: "w".into(), trigger: ObsTrigger::Store, lo: target, hi: target,
             cond_src: None, action: ObsAction::Break, log_exprs: None,
             cmd_src: None, mark_label: None, trace_scope: None,
@@ -1326,6 +1379,7 @@ mod tests {
         let mut m = booted();
         let mut reg = ObserverRegistry::new();
         reg.add(ObsSpec {
+            space: ObsSpace::C64,
             name: "never".into(), trigger: ObsTrigger::Exec, lo: 0xEA31, hi: 0xEA31,
             cond_src: Some("a == $FF && a == $00".into()), // contradiction → never
             action: ObsAction::Break, log_exprs: None,
@@ -1339,6 +1393,7 @@ mod tests {
         let mut m2 = booted();
         let mut reg2 = ObserverRegistry::new();
         reg2.add(ObsSpec {
+            space: ObsSpace::C64,
             name: "yes".into(), trigger: ObsTrigger::Exec, lo: 0xEA31, hi: 0xEA31,
             cond_src: Some("pc == $EA31".into()), action: ObsAction::Break, log_exprs: None,
             cmd_src: None, mark_label: None, trace_scope: None,
@@ -1356,6 +1411,7 @@ mod tests {
         let mut m = booted();
         let mut reg = ObserverRegistry::new();
         reg.add(ObsSpec {
+            space: ObsSpace::C64,
             name: "irq".into(), trigger: ObsTrigger::Exec, lo: 0xEA31, hi: 0xEA31,
             cond_src: None, action: ObsAction::Break, log_exprs: None,
             cmd_src: None, mark_label: None, trace_scope: None,
@@ -1376,6 +1432,7 @@ mod tests {
         let mut m = booted();
         let mut reg = ObserverRegistry::new();
         reg.add(ObsSpec {
+            space: ObsSpace::C64,
             name: "__until__".into(), trigger: ObsTrigger::Exec, lo: 0xEA31, hi: 0xEA31,
             cond_src: None, action: ObsAction::Break, log_exprs: None,
             cmd_src: None, mark_label: None, trace_scope: None,

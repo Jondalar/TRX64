@@ -299,6 +299,34 @@ pub struct DeltaRing {
     /// even after several body passes. `None` when no candidate is forming.
     cand_dst: Option<u16>,
     cand_src: Option<DeltaEntry>,
+
+    // ── Spec 927 — writes that are not the CPU's store to a C64 address ─────────────
+    /// One mark per write slot, parallel to `writes`: [`SPACE_CPU`] (0), [`SPACE_VRAM`]
+    /// or [`SPACE_RAM`]. Empty until a machine with Kawari arms it
+    /// ([`enable_space_records`](Self::enable_space_records)), so a stock machine pays
+    /// one length test per write.
+    marks: Vec<u8>,
+}
+
+/// Spec 927 — the space of a recorded write. `SPACE_CPU` is a CPU store as the C64 bus
+/// landed it (restored by `Machine::restore_byte`); `SPACE_VRAM` a Kawari VRAM byte
+/// (port, engine, DMA); `SPACE_RAM` a C64 RAM byte written by Kawari's VRAM→DRAM DMA,
+/// which reaches RAM under I/O and ROM alike.
+pub const SPACE_CPU: u8 = 0;
+pub const SPACE_VRAM: u8 = 1;
+pub const SPACE_RAM: u8 = 2;
+
+/// The space of a mark: a VRAM mark carries its writer in the high nibble
+/// (`kawari::VramSource`, 0 = none named).
+#[inline]
+pub fn space_of(mark: u8) -> u8 {
+    mark & 0x0f
+}
+
+/// The writer of a VRAM mark (`kawari::VramSource` code, 0 = none named).
+#[inline]
+pub fn vram_source_of(mark: u8) -> u8 {
+    mark >> 4
 }
 
 impl DeltaRing {
@@ -340,6 +368,50 @@ impl DeltaRing {
             loop_iters: 0,
             cand_dst: None,
             cand_src: None,
+            marks: Vec::new(),
+        }
+    }
+
+    /// Spec 927 — allocate the per-write space marks (idempotent). A machine with
+    /// Kawari on calls this; until then every write is a CPU write.
+    pub fn enable_space_records(&mut self) {
+        if self.marks.len() != self.writes.len() {
+            self.marks = vec![SPACE_CPU; self.writes.len()];
+        }
+    }
+
+    /// Spec 927 — record a write that is not a CPU store (see [`SPACE_VRAM`],
+    /// [`SPACE_RAM`]) into the in-flight instruction. A no-op unless the marks are on.
+    #[inline]
+    pub fn record_space_write(&mut self, space: u8, addr: u16, old: u8, new: u8) {
+        if !self.enabled || !self.in_flight || self.marks.is_empty() {
+            return;
+        }
+        let cap = self.writes.len();
+        let slot = (self.write_head % cap as u64) as usize;
+        self.writes[slot] = WriteRec { addr, old_value: old, new_value: new };
+        self.marks[slot] = space;
+        self.write_head = self.write_head.wrapping_add(1);
+        self.cur.write_count = self.cur.write_count.saturating_add(1);
+    }
+
+    /// The space mark of write slot `slot` ([`SPACE_CPU`] while the marks are off).
+    #[inline]
+    fn mark_at(&self, slot: usize) -> u8 {
+        self.marks.get(slot).copied().unwrap_or(SPACE_CPU)
+    }
+
+    /// Spec 927 — every write of `e` with its space, in store order (`writes_for` gives
+    /// the CPU ones only).
+    pub fn all_writes_for(&self, e: &DeltaEntry, out: &mut Vec<(u8, WriteRec)>) {
+        out.clear();
+        if e.write_count == 0 || !self.writes_readable(e) {
+            return;
+        }
+        let cap = self.writes.len();
+        for k in 0..e.write_count as u64 {
+            let slot = ((e.write_start as u64 + k) % cap as u64) as usize;
+            out.push((self.mark_at(slot), self.writes[slot]));
         }
     }
 
@@ -369,6 +441,9 @@ impl DeltaRing {
         let wcap = writes_cap.max(1);
         self.entries = vec![DeltaEntry::default(); ecap].into_boxed_slice();
         self.writes = vec![WriteRec::default(); wcap].into_boxed_slice();
+        if !self.marks.is_empty() {
+            self.marks = vec![SPACE_CPU; wcap];
+        }
         // TRX64 feature-request #2 — the caller-chain slab rides the entry-slab size.
         self.callers = vec![CallerChain::default(); ecap].into_boxed_slice();
         self.cur_callers = CallerChain::default();
@@ -450,19 +525,25 @@ impl DeltaRing {
         let len = self.len();
         let mut entries: Vec<DeltaEntry> = Vec::with_capacity(len);
         let mut writes: Vec<WriteRec> = Vec::new();
-        let mut scratch: Vec<WriteRec> = Vec::new();
+        let mut marks: Vec<u8> = Vec::new();
+        let mut scratch: Vec<(u8, WriteRec)> = Vec::new();
         let cap = self.entries.len() as u64;
         let start = self.entry_head - len as u64;
         for k in 0..len as u64 {
             let slot = ((start + k) % cap) as usize;
             let mut e = self.entries[slot];
-            self.writes_for(&e, &mut scratch);
+            self.all_writes_for(&e, &mut scratch);
             // Re-base the entry's write window onto the FLAT dump-writes vec so the
             // restore can re-lay both slabs contiguously (write_start = running count).
             e.write_start = writes.len() as u32;
             e.write_count = scratch.len() as u16;
-            writes.extend_from_slice(&scratch);
+            writes.extend(scratch.iter().map(|(_, w)| *w));
+            marks.extend(scratch.iter().map(|(m, _)| *m));
             entries.push(e);
+        }
+        // Spec 927 — the space marks ride along only when the ring has them.
+        if self.marks.is_empty() {
+            marks.clear();
         }
         DeltaRingDump {
             entry_cap: self.entries.len() as u32,
@@ -470,6 +551,7 @@ impl DeltaRing {
             enabled: self.enabled,
             entries: entries.iter().flat_map(delta_entry_to_le).collect(),
             writes: writes.iter().flat_map(write_rec_to_le).collect(),
+            marks,
         }
     }
 
@@ -480,6 +562,9 @@ impl DeltaRing {
     pub fn from_dump(d: &DeltaRingDump) -> Self {
         let mut ring = Self::with_capacity(d.entry_cap.max(1) as usize, d.writes_cap.max(1) as usize);
         ring.enabled = d.enabled;
+        if !d.marks.is_empty() {
+            ring.enable_space_records();
+        }
         let dumped_entries: Vec<DeltaEntry> =
             d.entries.chunks_exact(DELTA_ENTRY_LE).map(delta_entry_from_le).collect();
         let dumped_writes: Vec<WriteRec> =
@@ -499,9 +584,12 @@ impl DeltaRing {
                 write_start: ring.write_head as u32,
                 ..*e
             };
-            for w in ws {
+            for (i, w) in ws.iter().enumerate() {
                 let slot = (ring.write_head % wcap as u64) as usize;
                 ring.writes[slot] = *w;
+                if !ring.marks.is_empty() {
+                    ring.marks[slot] = d.marks.get(lo + i).copied().unwrap_or(SPACE_CPU);
+                }
                 ring.write_head = ring.write_head.wrapping_add(1);
             }
             let slot = (ring.entry_head % ecap as u64) as usize;
@@ -592,6 +680,9 @@ impl DeltaRing {
         let cap = self.writes.len();
         let slot = (self.write_head % cap as u64) as usize;
         self.writes[slot] = WriteRec { addr, old_value: old, new_value: new };
+        if !self.marks.is_empty() {
+            self.marks[slot] = SPACE_CPU;
+        }
         self.write_head = self.write_head.wrapping_add(1);
         self.cur.write_count = self.cur.write_count.saturating_add(1);
     }
@@ -764,10 +855,11 @@ impl DeltaRing {
         e.write_count == 0 || e.write_start as u64 >= oldest_live
     }
 
-    /// Copy an entry's writes (in stored order: oldest→newest as recorded) into `out`,
-    /// clearing it first. Empty if the entry has no writes OR they have been
-    /// overwritten (the slab wrapped) — caller checks `out.len() == e.write_count` to
-    /// detect the stale case. NOT on the hot path.
+    /// Copy an entry's CPU writes (in stored order: oldest→newest as recorded) into
+    /// `out`, clearing it first. Empty if the entry has no writes OR they have been
+    /// overwritten (the slab wrapped). Spec 927: Kawari's VRAM and DMA records are left
+    /// out (`all_writes_for` has them), so `out.len()` can be below `e.write_count` on a
+    /// machine with Kawari. NOT on the hot path.
     pub fn writes_for(&self, e: &DeltaEntry, out: &mut Vec<WriteRec>) {
         out.clear();
         if e.write_count == 0 || !self.writes_readable(e) {
@@ -776,7 +868,10 @@ impl DeltaRing {
         let cap = self.writes.len();
         for k in 0..e.write_count as u64 {
             let slot = ((e.write_start as u64 + k) % cap as u64) as usize;
-            out.push(self.writes[slot]);
+            // Spec 927 — only CPU stores: a VRAM or DMA byte is not a C64-bus write.
+            if self.mark_at(slot) == SPACE_CPU {
+                out.push(self.writes[slot]);
+            }
         }
     }
 
@@ -833,7 +928,7 @@ impl DeltaRing {
             for wk in (0..e.write_count as u64).rev() {
                 let wslot = ((e.write_start as u64 + wk) % wcap as u64) as usize;
                 let w = self.writes[wslot];
-                if w.addr == addr {
+                if w.addr == addr && self.mark_at(wslot) == SPACE_CPU {
                     hits.push((e, w));
                     if hits.len() >= limit {
                         return hits;
@@ -879,12 +974,43 @@ impl DeltaRing {
             for wk in (0..e.write_count as u64).rev() {
                 let wslot = ((e.write_start as u64 + wk) % wcap as u64) as usize;
                 let w = self.writes[wslot];
-                if w.addr == addr {
+                if w.addr == addr && self.mark_at(wslot) == SPACE_CPU {
                     hits.push((e, w, self.callers[slot]));
                     if hits.len() >= limit {
                         return hits;
                     }
                     break;
+                }
+            }
+        }
+        hits
+    }
+
+    /// Spec 927 §5.10 — [`who_wrote_with_callers`](Self::who_wrote_with_callers) for a VRAM
+    /// byte: the newest `limit` instructions in flight when a VRAM write to `addr` landed,
+    /// each with the write and its writer's code ([`vram_source_of`]).
+    pub fn who_wrote_vram(&self, addr: u16, limit: usize) -> Vec<(DeltaEntry, WriteRec, u8)> {
+        let mut hits = Vec::new();
+        let len = self.len();
+        if limit == 0 || len == 0 || self.marks.is_empty() {
+            return hits;
+        }
+        let cap = self.entries.len();
+        let wcap = self.writes.len();
+        for back in 0..len as u64 {
+            let logical = self.entry_head - 1 - back;
+            let e = self.entries[(logical % cap as u64) as usize];
+            if !self.writes_readable(&e) {
+                break;
+            }
+            for wk in (0..e.write_count as u64).rev() {
+                let wslot = ((e.write_start as u64 + wk) % wcap as u64) as usize;
+                let (w, m) = (self.writes[wslot], self.mark_at(wslot));
+                if w.addr == addr && space_of(m) == SPACE_VRAM {
+                    hits.push((e, w, vram_source_of(m)));
+                    if hits.len() >= limit {
+                        return hits;
+                    }
                 }
             }
         }
@@ -972,6 +1098,7 @@ impl Clone for DeltaRing {
             loop_iters: 0,
             cand_dst: None,
             cand_src: None,
+            marks: vec![SPACE_CPU; self.marks.len()],
         }
     }
 }
@@ -1082,6 +1209,10 @@ pub struct DeltaRingDump {
     /// Flat LE write payload (`writes.len()/WRITE_REC_LE` records).
     #[serde(with = "crate::ring_dump::b64_bytes")]
     pub writes: Vec<u8>,
+    /// Spec 927 — one space mark per write (`SPACE_*`); empty for a ring without them
+    /// (every dump written before spec 927).
+    #[serde(default, with = "crate::ring_dump::b64_bytes")]
+    pub marks: Vec<u8>,
 }
 
 impl DeltaRingDump {

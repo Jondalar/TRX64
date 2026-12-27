@@ -26,8 +26,9 @@ One line per feature, as of 0.14.12. Details: [`README.md`](../README.md), monit
 - Canvas 384×272 PAL, 384×247 NTSC; PNG screenshots (`session/screenshot`).
 - Colour registers (`$D020`-`$D02E`: border, background, multicolour, sprite colours) change per VIC pixel under U64 turbo, sampled once per pixel on the grid measured on a C64 Ultimate.
 - Native window (`trx64cli --window`, `/window`), aspect-locked resizing.
-- `vic/inspect`, `vic/line_trace` (one raster line cycle by cycle, replayed in a clone), `vic/frame_map`.
-- `bitmap` renders a RAM range as hires, charset or sprites.
+- Kawari VIC-II (`--kawari`, `kawari on|off`, switched at a frame boundary): 64 KiB video RAM, ports, copy/fill/DMA/blitter, math, hires modes, enhanced MC chars and sprites, RGB palette per pixel, the 6502 co-processor, EEPROM and 2 MiB flash in `~/.trx64/kawari/`; the picture is RGB, 768 wide, while it is on.
+- `vic/inspect`, `vic/line_trace` (one raster line cycle by cycle, replayed in a clone), `vic/frame_map`. With a Kawari they work in the 768-wide frame: a pixel of a hires mode names the VRAM bytes that drew it and its RGB, the line trace shows the hires fetches with their VRAM addresses, the hires badline and the DMA slots, the frame map the hires pictures with their VRAM ranges.
+- `bitmap` renders a RAM range as hires, charset or sprites; `bitmap vram` reads Kawari's video RAM, with Kawari's 640×200, 640×200×4, 320×200×16 and 160×200×16 layouts. `screen` decodes Kawari's 80×25 text from VRAM.
 
 ## Sound
 
@@ -85,7 +86,7 @@ One line per feature, as of 0.14.12. Details: [`README.md`](../README.md), monit
 ## Debugging
 
 - Monitor based on VICE, same verbs in the cockpit, over WebSocket and through the FFI (`monitor/exec`).
-- Bank lens `cpu|ram|rom|io|cart` on `m`/`d`; `device drive<unit>` reads a drive CPU.
+- Bank lens `cpu|ram|rom|io|cart|vram` on `m`/`d`; `device drive<unit>` reads a drive CPU; `device coproc` debugs the Kawari co-processor (registers, step, breakpoints, observers, history, trace domain `kawari-coproc`); `obs … vram` watches the Kawari video RAM from every source.
 - Breakpoints (`bk`), observers on exec, load or store with conditions and actions (`obs`).
 - Step into, over, until, return (until and step over end at the caller's cycle budget and report cycles and instructions); flow focus on main, IRQ, NMI or BRK (`focus`, `sf`, `nf`, `flow`, `bt`); JAM auto-break with `triage`, `traprules`.
 - Traces of CPU, drive CPU, IEC, VIC, memory, drive mechanism and cartridge reads to `.c64retrace`, indexed into DuckDB (`trace`, `tracedb`, `traceindex`); stack pulls are data reads like any other; the drive's block reads carry both clocks and the header/data split, credited to the sector under the head. Each capture names the media it ran on by sha256 — the cartridge (with its CRT hardware type, bank count and header name) and the disk in each drive — in its header, and records a disk going in or out at its cycle; a cartridge change is a power cycle, so a capture ends there and says so (`trace_media` in the index). `session/state` reports the same hashes.

@@ -37,6 +37,10 @@
     <p class="note">Click the picture to grab the keyboard. Toggle
       <b>⌨ keyboard ⇄ 🕹 joystick</b> in the bar (games want joystick: arrows/WASD move,
       Space fires). Audio starts on the first click.</p>
+
+    <p class="note">With a Kawari VIC-II switched on (<code>session/kawari {"on": true}</code>) the
+      stream carries 768-wide RGB frames; the player switches to them and back at the frame
+      boundary, and shows them at the same size as the 384-wide picture.</p>
   </main>
 
   <script type="module" src="./trx64-player.js"></script>

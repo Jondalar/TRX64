@@ -16,35 +16,36 @@ monitor (VICE-superset):
     flow             interrupt/trap flow frame stack (panel)
     bt               backtrace (stack scan + flow frames)
     reset [cold]     warm reset (the RESET line, RAM kept); `reset cold` power-cycles
-  MEMORY (bank lens: cpu|ram|rom|io|cart, default cpu = what CPU sees)
+  MEMORY (bank lens: cpu|ram|rom|io|cart|vram, default cpu = what CPU sees; vram = the Kawari VIC-II's 64 KiB video RAM, with Kawari on)
     m [lens] <a> [b] memory dump ($20/row + petscii; default len $800)
     d [lens] [a] [end] disassemble: a..end range (VICE), or ~16 from a/PC
     sd [n]           step+disasm: the REAL executed path, loops folded (dynamic)
     df [-i] [a] [n]  follow-disasm: walk control flow (static); -i asks at branches (df t|f|b)
-    screen           decode the 40x25 text screen (real screen pointer)
-    io [1|addr]      I/O area per device: register hex (peek) + state details (VICE io)
+    screen [vram]    decode the 40x25 text screen (real screen pointer); Kawari's 80x25 from VRAM
+    io [1|addr]      I/O area per device: register hex (peek) + state details (VICE io); with Kawari on also its $d02f-$d03f, the lock and the 256-byte overlay, side-effect free
     iec              the serial bus: ATN/CLK/DATA, their level, and WHICH side is pulling each one low, plus both ends as their CPUs see them ($DD00 and the 1541's $1800). A released line is high and any device may pull it low, so "who is low" is per-device, not a bus-wide state. Answers the only question an IEC stall ever asks.
     folder [unit]    a folder device on the bus: its protocol state, open channels and last status
     folder attach <unit> <path> [ultimate|vice|sd2iec] [ro] [boot=<file>] [open_us=<N>] [sector_us=<N>] · folder detach <unit>  put a folder (or, with sd2iec, a card of .d64/.d81 images) on the bus at unit 8-11, or take it off. A powered drive at that unit refuses: `drivepower <unit> off` first
     pot [<1|2> <x> <y> | <1|2> off]  the POT lines ($D419/$D41A): the selection CIA1 drives, each port's value or open, what a read answers now, cycles to the next sample, reads. With a port: set its x/y bytes (final, $FF = open) or clear it
-    bitmap <a> [w h] [hires|charset|sprite]  render a RAM range to a PNG (scrub gfx)
-    bank [lens]      show/set the sticky default lens for m/d
+    bitmap [vram] <a> [w h] [hires|charset|sprite|640x200|640x200x4|320x200x16|160x200x16]  render a memory range to a PNG (scrub gfx); vram and the Kawari hires layouts
+    bank [lens]      show/set the sticky default lens for m/d/wr
     wr [lens] <a> <b..>  write exactly these bytes from a
-    f <a> <b> <d..>  fill range a..b with repeating data
+    f [lens] <a> <b> <d..>  fill range a..b with repeating data (lens default cpu, e.g. `f vram 0000 03ff 20`)
     a <a> [instr]    assemble; `a c000` enters assemble mode (type lines, empty exits)
     asm <a> [<<TAG]  assemble a BLOCK at a: lines are collected until `end` (or TAG), then assembled as one — labels (`loop:`), `name = value`, `*`, `<`/`>`, `+`/`-`, `.byte`, `.word`, one `*=`/`.org` before the first byte. Not a build system: no includes, no macros.
     asm-file <path> [a]  the same, from a file (the file's `*=` gives the address if a is omitted)
-    t <a> <b> <dst>  move/copy a..b to dst (overlap-safe)
-    c <a> <b> <dst>  compare a..b vs dst (list diffs)
-    h <a> <b> <d..>  hunt for a byte pattern (xx = wildcard)
+    t [lens] <a> <b> <dst>  move/copy a..b to dst (overlap-safe), both in one lens (default cpu)
+    c [lens] <a> <b> <dst>  compare a..b vs dst (list diffs), both in one lens (default cpu)
+    h [lens] <a> <b> <d..>  hunt for a byte pattern (xx = wildcard; lens default cpu)
   BREAKPOINTS / OBSERVERS
     bk               list breakpoints (#num $addr)
     bk <a> | bk -<a> set / remove breakpoint (by addr)
     del <n..> | del  delete by #num / delete all
-    obs <name> when exec|load|store <a[..b]> [if <cond>] do <action> [fields]
+    obs <name> when exec|load|store [vram] <a[..b]> [if <cond>] do <action> [fields]
+      vram: Kawari's video RAM from every source (c64 port, copy, fill, dma, blitter, coproc, flash; a load also the vic fetch) — the log and the stop name it
       actions: break | log [fields] | mark ["label"] | cmd "<cmd>" | trace [domains]|off
       log fields: a/x/y/sp/pc/fl or $addr[:w]  e.g. `do log $fd $fe $ff a x y`
-      trace domains: c64-cpu|drive8-cpu|iec|vic|memory (default c64-cpu+memory)
+      trace domains: c64-cpu|drive8-cpu|iec|vic|memory|kawari-coproc (default c64-cpu+memory)
         bracket: `obs c when exec $4000 do trace` … `obs c2 when exec $4100 do trace off`
     obs | obs log    list observers / show log lines
     obs <name> on|off|del   (name may glob: `obs * del` = all, `obs c* off`)
@@ -54,7 +55,14 @@ monitor (VICE-superset):
     r                registers (+ flow + IRQ/NMI vectors)
     r a=$42 x=$10    set registers (a/x/y/sp/pc/fl)
     sidefx [on|off]  monitor read side effects (default off = peek)
-    device [c64|drive<unit>]  target the C64 or the drive CPU at a unit, 1541 or 1581 (drive8 … drive11 = read-inspect r/m/d)
+    device [c64|drive<unit>|coproc]  target the C64, the drive CPU at a unit, 1541, 1570, 1571 or 1581 (drive8 … drive11, read-inspect r/m/d), or the Kawari co-processor with Kawari on (coproc: its 6502 over the video RAM, a debug target — see CO-PROCESSOR)
+  CO-PROCESSOR (`device coproc`, Kawari on: these verbs act on Kawari's 6502, every other verb is refused there)
+    r [a=.. pc=..]   its registers and where it stands; a set lands at its next instruction boundary
+    z|n|ret|until <a>  the machine runs (the C64 and all clocked with it) until the co-processor reaches its next instruction, steps over a JSR, returns, or reaches a; sd [n] steps and lists
+    bk|del|obs       on its PC and bus (cond: its a/x/y/sp/fl); g runs on to the next stop
+    d|df|a|asm|asm-file  decode as its core executes (undocumented opcodes included); assemble into VRAM
+    flow|focus|sf|nf|bt|chis  its IRQ/NMI/BRK frames, its stack page in VRAM, its instruction history
+      refused: a co-processor in reset or held (CPU_CTRL) does not run; rstep undoes the C64 only
   STATE / TRACE
     dump|snapshot <p>  write a .c64re snapshot; undump|loadsnapshot <p>  restore it
     savecrt ["<p>"]  write live flash state to the mounted .crt (or to <p> as a copy)
@@ -72,12 +80,13 @@ monitor (VICE-superset):
   REVERSE-DEBUG (always-on full-delta ring — no pre-arming; inspect-backward only)
     rstep [n] | reverse [n]   UNDO the last n instructions (default 1): restore CPU+RAM+IO bytes to before them; reports the landed regs + writes rolled back
     whowrote <addr> [n]       last n writer(s) of <addr> from the ring (newest first): PC + cycle + old->new + caller chain (top return frames -> identifies the CALLER of a shared store). Emits `ring_exhausted: true` + a depth hint on a miss past a wrapped ring.
+    whowrote [vram] <addr> [n]  the VRAM writer(s): the source (c64 port, copy, fill, dma, blitter, coproc and its instruction, flash) and the C64 PC and cycle; plain `whowrote <addr>` on `device coproc`
     triage [pc]               guided crash-triage: causal chain (crash -> wild RTS/JMP transfer -> stack corruptor) from the rings; auto-printed on a JAM. Confidence-tagged. Surfaces a PINNED `loop entry: $SRC -> $DST` for a tight-loop/halt; `ring_exhausted` when the transfer is older than the ring.
     traprules <path> | traprules [clear]   load/list/clear project on-trap dump rules (JSON {pc,label,dump:[[name,addr,len]],decode}); auto-emits `label: name=$XX (decode)` on reaching that PC (JAM / breakpoint)
     revdepth [seconds]        report / set the always-on reverse-ring depth: rebuilds the delta+cpuhistory rings (DISCARDS history; future capture only; 1..=600s). TRX64_REVERSE_SECONDS = boot default
     diff <idA> <idB>          typed by-ID diff of two checkpoint anchors (RAM runs + per-chip register changes). READ-ONLY (live machine unchanged). ids from `checkpoint/list`
   MEDIA + DRIVE (the same verbs on every front-end)
-    mount <path>              put a .d64/.g64/.d81/.crt/.prg/.c64re in the machine. The TYPE comes from the file's CONTENT, not its extension; a relative path resolves against `pwd`/`cd`. A cartridge power-cycles, a disk does not.
+    mount <path>              put a .d64/.g64/.d71/.g71/.d81/.crt/.prg/.c64re in the machine. The TYPE comes from the file's CONTENT, not its extension; a relative path resolves against `pwd`/`cd`. A cartridge power-cycles, a disk does not.
     eject [cart|disk|<unit>]  take it out (`eject 9`: the disk in the drive at unit 9). Bare `eject` targets whatever is actually in (cartridge first, else the disk). Both persist to the host file FIRST — a disk eject leaves the drive turning, a cartridge eject cold-resets the machine (that is what pulling a cart does).
     drive [unit]              live status of the drive at that unit (default 8): motor, track, LED, what is mounted, whether it is dirty
     cart                      cartridge live status: type, bank, read/write activity — null when nothing is inserted
@@ -97,6 +106,7 @@ monitor (VICE-superset):
     turbo on|off              set/clear the speed bit the way the release would ($D030 bit 0, or $D031)
     turbo speed $NN           the extended speed value (u64 profile): the CPU runs at the clock it selects from the speed table
                               On 128 the speed bit is STORED, not acted on: the CPU stays at 1 MHz and the picture is unchanged.
+    kawari [on|off]           the Kawari VIC-II: off, or on with its lock, chip, ports, engines, co-processor and EEPROM/flash images. on|off switches it at the next frame boundary (raster line 0), never a power cycle; it powers on locked, so a program that does not unlock it sees the model's VIC-II
     reu                       the REU on the expansion port, read-only: size, status, command, addresses, length, IRQ line
     georam                    the GeoRAM, read-only: size, bank, window (either verb reports whichever device is attached)
     uci                       the Ultimate Command Interface on the u64 profile, read-only: enabled, window, state, pointers, lengths, the IRQ and freeze lines, events the firmware has not taken. Disabled without a firmware, so the window reads open bus.
@@ -108,7 +118,7 @@ monitor (VICE-superset):
     A mark survives PLAY cutting the future, which is what lets you go there, try
     something, come back and try differently. `ringdump` carries marks, so a
     .c64rering is a session WITH its bookmarks.
-    identify <path>           what a file IS, from its content: c64re|crt|g64|d64|d81|prg (+ whether a PRG would autostart)
+    identify <path>           what a file IS, from its content: c64re|crt|g64|d64|d71|g71|d81|prg (+ whether a PRG would autostart)
   REWIND TRANSPORT (plays the MACHINE backwards, not cached pictures)
     play back|fwd [speed]     play through the anchors; every step is a real restore, so registers/memory/drive are correct at every frame. `play fwd` at the head just runs.
     pause                     stop where you are — the machine IS there, no second step needed
@@ -128,10 +138,11 @@ monitor (VICE-superset):
   FILE (rooted at the project dir; relative paths off the session cwd)
     pwd | cd [dir] | ls [dir]   FS shell (cd with no arg = project dir)
     mkdir <dir> | rmdir <dir>   make / remove a directory
-    load "<f>" [addr]   load a PRG into RAM (2-byte header, or override addr)
-    save "<f>" <a1> <a2>  save a1..a2 as a PRG (2-byte load addr = a1)
-    bload "<f>" <addr>   raw binary load (no header)
-    bsave "<f>" <a1> <a2>  raw binary save (no header)
+    load [vram] "<f>" [addr]   load a PRG into RAM (2-byte header, or override addr); vram = into the Kawari's video RAM
+    save [vram] "<f>" <a1> <a2>  save a1..a2 as a PRG (2-byte load addr = a1); vram = from the Kawari's video RAM
+    bload [vram] "<f>" <addr>   raw binary load (no header); vram wraps at $ffff
+    bsave [vram] "<f>" <a1> <a2>  raw binary save (no header), e.g. `bsave vram "hires.bin" 0000 7fff`
+    (a file named vram is quoted: `bload "vram" 1000`; a save never writes a medium the daemon was handed under --scratch)
    machine: c64 port $2f/$37 exrom 1 game 1 bank -
 
 $ r
@@ -188,7 +199,7 @@ $ m io d000 d00f
    machine: c64 port $2f/$37 exrom 1 game 1 bank -
 
 $ bank
-bank = cpu  (lens for m/d; one of cpu|ram|rom|io|cart)
+bank = cpu  (lens for m/d/wr; one of cpu|ram|rom|io|cart|vram)
    machine: c64 port $2f/$37 exrom 1 game 1 bank -
 
 $ bank rom
@@ -196,7 +207,7 @@ bank = rom
    machine: c64 port $2f/$37 exrom 1 game 1 bank -
 
 $ bank
-bank = rom  (lens for m/d; one of cpu|ram|rom|io|cart)
+bank = rom  (lens for m/d/wr; one of cpu|ram|rom|io|cart|vram)
    machine: c64 port $2f/$37 exrom 1 game 1 bank -
 
 $ bank cpu
@@ -577,7 +588,7 @@ $fd04  bd 0f fd  LDA $fd0f,x
    machine: c64 port $2f/$37 exrom 1 game 1 bank -
 
 $ device
-device: c64   (c64 | drive8 — anything but c64 is read-inspect r/m/d)
+device: c64   (c64 | drive8 — the drives are read-inspect r/m/d)
    machine: c64 port $2f/$37 exrom 1 game 1 bank -
 
 $ device drive8

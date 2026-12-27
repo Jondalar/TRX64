@@ -89,3 +89,23 @@ fn readme_documents_namespaces_colors_media_and_readline() {
     assert!(r.contains("~/.trx64/roms"), "README missing the user ROM directory");
     assert!(r.contains("seeds"), "README missing the first-run seeding note");
 }
+
+/// Spec 927 — the Kawari VIC-II on all three surfaces: the cockpit help names `/kawari` and
+/// the `vram` forms of the file verbs, the README documents `--kawari`, its two binds, the
+/// default image location and the window's RGB frame, and MONITOR.md the `vram` file forms.
+#[test]
+fn kawari_is_documented_on_every_surface() {
+    let h = help_text();
+    assert!(h.contains("/kawari [on|off]"), "help missing /kawari: {h}");
+    assert!(h.contains("!bsave [vram]"), "help missing the vram file forms: {h}");
+    let fs = fs_help_text();
+    for verb in ["!load [vram]", "!save [vram]", "!bload [vram]", "!bsave [vram]"] {
+        assert!(fs.contains(verb), "fs_help_text missing {verb}: {fs}");
+    }
+    let r = read_readme();
+    for needle in ["--kawari", "--kawari-eeprom", "--kawari-flash", "~/.trx64/kawari", "/kawari [on\\|off]", "768"] {
+        assert!(r.contains(needle), "README missing {needle}");
+    }
+    let m = read_monitor_md();
+    assert!(m.contains("bsave [vram]"), "MONITOR.md missing the vram file forms");
+}

@@ -7,8 +7,10 @@ tools/oracle/dist/
 /traces/
 *.ppm
 tools/oracle/corpus/**/*.out
-# scratch goldens — non-deterministic until scenario isolation lands; regenerate locally
+# scratch goldens — regenerate locally. The CIA corpus goldens are tracked: the always-on
+# iso_cia_gate replays against them, and a clone without them fails it.
 tools/oracle/corpus/**/*.golden.json
+!tools/oracle/corpus/cia/*.golden.json
 .DS_Store
 
 # Copyrighted Commodore ROM / commercial-game snapshots — local-only test fixtures, never tracked

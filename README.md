@@ -96,6 +96,14 @@ Nothing that worked stops working in a patch.
   write to a colour register (`$D020`-`$D02E`) leaves a light-grey dot on the beam, even when it
   writes the value the register already holds. The first-revision rows need KERNAL rev1/rev2,
   which TRX64 does not have; they are listed and refused by name.
+- **Kawari VIC-II** — `--kawari`, or `kawari on|off` at the next frame: the VIC-II replacement
+  in full, as the large board with every feature. 64 KiB video RAM with its ports, copy, fill,
+  DMA and blitter, the math unit, the hires modes (80 columns, 640×200, 640×200×4, 320×200×16,
+  160×200×16), enhanced multicolour chars and sprites, an RGB palette applied per pixel, the
+  6502 co-processor, the settings EEPROM and the 2 MiB flash (kept in `~/.trx64/kawari/`
+  unless bound). Locked, it is the stock VIC-II. While it is on the picture is RGB and
+  768 pixels wide. Dumps, the rewind ring and the VIC tools carry it, and the monitor debugs
+  the co-processor like the C64 CPU (`device coproc`).
 - **Shared sessions** — one machine, several clients, human and agent at once.
 - **Snapshots** — `.c64re` full machine, `.c64rering` the reverse-debug buffers.
 

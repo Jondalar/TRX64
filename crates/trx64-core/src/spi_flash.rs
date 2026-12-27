@@ -17,6 +17,10 @@
 //! The command set is deliberately the same small one VICE implements: enough for the
 //! vendor's own example programs (identify / read / write / erase), not a complete SPI
 //! flash. Unknown commands are ignored rather than guessed at — see `unknown_commands`.
+//!
+//! `SpiFlashType::W25q16jv` (Spec 927, the Kawari's 2 MiB bitstream flash) is the exception to
+//! "small command set": it runs its own line-level engine at the end of this file, and the
+//! GMod4 types never touch it.
 
 /// Flash device identities (`flash_types[]` in the GMod4 patch). The order matters only
 /// for readability here; unlike the C we key off the enum, not an index.
@@ -38,6 +42,12 @@ pub enum SpiFlashType {
     Zd25q64b,
     /// ZD25Q128C (Zetta) — 16 MiB.
     Zd25q128c,
+    /// W25Q16JV (Winbond), 2 MiB — the Kawari's bitstream flash (Spec 927). Unlike every
+    /// type above it is NOT driven by the GMod4 command FSM: it has its own engine
+    /// (`W25q16State`, below) with the real chip's write-enable gating, 4 KiB sector erase,
+    /// status register and busy time. Identity: the VICE Kawari fork's
+    /// `SPI_FLASH_MID/DID/JEDEC_TYPE/JEDEC_CAP` (`vicii-mem.c`).
+    W25q16jv,
 }
 
 /// The four identity bytes a device answers with (`flash_types_t`).
@@ -61,6 +71,7 @@ impl SpiFlashType {
             SpiFlashType::Zd25q32c => (0xba, 0x15, 0x60, 0x16),
             SpiFlashType::Zd25q64b => (0xba, 0x16, 0x32, 0x17),
             SpiFlashType::Zd25q128c => (0xba, 0x17, 0x40, 0x18),
+            SpiFlashType::W25q16jv => (0xef, 0x14, 0x40, 0x15),
         };
         SpiFlashIdent { manufacturer_id: m, device_id: d, memory_type: t, memory_capacity: c }
     }
@@ -127,6 +138,21 @@ pub struct SpiFlash {
     /// Opcodes seen that we do not implement. VICE logs and drops them; we count them so a
     /// test can assert the vendor examples never hit this path.
     pub unknown_commands: u32,
+
+    /// The W25Q16JV engine's state. Dormant (never read or written) for every other type,
+    /// so the GMod4 types behave exactly as before.
+    w25: W25q16State,
+}
+
+impl std::fmt::Debug for SpiFlash {
+    /// The image is 2..16 MiB: only the type and the bookkeeping are printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpiFlash")
+            .field("flash_type", &self.flash_type)
+            .field("dirty", &self.dirty)
+            .field("unknown_commands", &self.unknown_commands)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SpiFlash {
@@ -154,6 +180,7 @@ impl SpiFlash {
             dirty: false,
             generation: 0,
             unknown_commands: 0,
+            w25: W25q16State::new(),
         }
     }
 
@@ -187,6 +214,9 @@ impl SpiFlash {
 
     /// `spi_flash_read_data` — the DO line, valid only while selected.
     pub fn read_data(&self) -> u8 {
+        if self.is_w25() {
+            return self.w25.lines.out();
+        }
         if self.cs == 0 {
             self.data_out
         } else {
@@ -196,6 +226,10 @@ impl SpiFlash {
 
     /// `spi_flash_write_data` — the DI line. Ignored while deselected.
     pub fn write_data(&mut self, value: u8) {
+        if self.is_w25() {
+            self.w25.di = value & 1;
+            return;
+        }
         if self.cs == 0 {
             self.data_in = value;
         }
@@ -204,6 +238,11 @@ impl SpiFlash {
     /// `spi_flash_write_select`. CS is active low: 1→0 begins an instruction (both shift
     /// registers reset), 0→1 ends it and is where the deferred commands actually execute.
     pub fn write_select(&mut self, value: u8) {
+        if self.is_w25() {
+            let (clk, di) = (self.w25.lines.clk(), self.w25.di);
+            self.w25_drive(value & 1, clk, di);
+            return;
+        }
         if self.cs == 1 && value == 0 {
             self.reset_input();
             self.reset_output();
@@ -237,6 +276,11 @@ impl SpiFlash {
     /// one bit is shifted in, the byte/word boundaries drive the command FSM, and finally
     /// one bit is shifted out onto DO.
     pub fn write_clock(&mut self, value: u8) {
+        if self.is_w25() {
+            let (sel, di) = (self.w25.lines.sel(), self.w25.di);
+            self.w25_drive(sel, value & 1, di);
+            return;
+        }
         if self.cs == 0 && value == 1 && self.clock == 0 {
             self.shift_input();
             match self.input_count {
@@ -420,6 +464,452 @@ pub struct SpiFlashSnapState {
     pub write_enable_status: u8,
     pub ready_busy_status: u8,
     pub dirty: bool,
+}
+
+// ───────────────────────────── Spec 927: Kawari's SPI devices ─────────────────────────────
+//
+// Everything below serves the W25Q16JV (and `m95160.rs`). It is a line-level model of the
+// real parts, ported from the VICE Kawari fork (`src/viciisc/vicii-mem.c`, "SPI FLASH
+// EMULATION"), which drives the same chips the way Kawari's RTL and Randy Rossi's updater
+// (`disks/util/common/flash.c`) do: SPI mode 3, DI sampled on the RISING edge, the next DO
+// bit shifted out on the FALLING edge, MSB first. The GMod4 engine above samples differently
+// (see its test helper) and is left alone.
+
+/// One SPI device's line level state: select (active low), clock edge detection, the input
+/// shifter, and the output shifter driving DO. Shared by the W25Q16JV and the M95160.
+/// Port of `spi_dev_t` + `spi_dev_set_lines` in the fork.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpiLines {
+    sel: u8, // 1 = deselected
+    clk: u8,
+    in_shift: u8,
+    in_bits: u8,
+    out_shift: u8,
+    out_active: bool,
+    out: u8, // DO
+}
+
+/// What one change of the lines completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpiEvent {
+    None,
+    /// Eight bits were clocked in.
+    Byte(u8),
+    /// CS went high. `aligned` = it happened on a byte boundary (the real chips execute
+    /// a program/erase/write only then).
+    Deselect { aligned: bool },
+}
+
+impl SpiLines {
+    /// Idle: deselected, clock high (mode 3), DO released (reads 0, `SPI_DO_IDLE`).
+    pub const fn new() -> Self {
+        SpiLines { sel: 1, clk: 1, in_shift: 0, in_bits: 0, out_shift: 0, out_active: false, out: 0 }
+    }
+    pub fn sel(&self) -> u8 {
+        self.sel
+    }
+    pub fn clk(&self) -> u8 {
+        self.clk
+    }
+    /// DO as the host sees it. 0 while not driven.
+    pub fn out(&self) -> u8 {
+        self.out
+    }
+    /// The line state as 7 bytes, for a checkpoint (spec 927 B3).
+    pub fn to_bytes(&self) -> [u8; 7] {
+        [self.sel, self.clk, self.in_shift, self.in_bits, self.out_shift, self.out_active as u8, self.out]
+    }
+    /// Inverse of [`to_bytes`](Self::to_bytes); `None` for a wrong length.
+    pub fn from_bytes(b: &[u8]) -> Option<SpiLines> {
+        if b.len() != 7 || b[3] > 7 {
+            return None;
+        }
+        Some(SpiLines {
+            sel: b[0] & 1,
+            clk: b[1] & 1,
+            in_shift: b[2],
+            in_bits: b[3],
+            out_shift: b[4],
+            out_active: b[5] != 0,
+            out: b[6] & 1,
+        })
+    }
+    /// Queue the byte to clock out; its first bit appears on the next falling edge.
+    pub fn set_out(&mut self, value: u8) {
+        self.out_shift = value;
+        self.out_active = true;
+    }
+    /// New levels of CS / CLK / DI. A select change is handled alone (a clock edge in the
+    /// same write is not seen), exactly as the fork's if/else chain.
+    pub fn drive(&mut self, sel: u8, clk: u8, di: u8) -> SpiEvent {
+        let (sel, clk, di) = (sel & 1, clk & 1, di & 1);
+        let mut ev = SpiEvent::None;
+        if sel == 1 {
+            if self.sel == 0 {
+                ev = SpiEvent::Deselect { aligned: self.in_bits == 0 };
+                self.in_bits = 0;
+                self.out_active = false;
+                self.out = 0;
+            }
+        } else if self.sel == 1 {
+            self.in_bits = 0;
+            self.out_active = false;
+            self.out = 0;
+        } else if clk == 1 && self.clk == 0 {
+            self.in_shift = (self.in_shift << 1) | di;
+            self.in_bits += 1;
+            if self.in_bits == 8 {
+                self.in_bits = 0;
+                ev = SpiEvent::Byte(self.in_shift);
+            }
+        } else if clk == 0 && self.clk == 1 {
+            if self.out_active {
+                self.out = (self.out_shift >> 7) & 1;
+                self.out_shift <<= 1;
+            } else {
+                self.out = 0;
+            }
+        }
+        self.sel = sel;
+        self.clk = clk;
+        ev
+    }
+}
+
+impl Default for SpiLines {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// W25Q16JV opcodes — the set Kawari's RTL (`registers_flash.vi`: $06, $02, $05, $03), the
+// fork and the updater (`flash.h`/`flash.c`: $03 $06 $05 $20 $02 $90, reset $66/$99) use.
+// Anything else is ignored and counted in `unknown_commands`.
+const W25_PAGE_PROGRAM: u8 = 0x02;
+const W25_READ: u8 = 0x03;
+const W25_WRITE_DISABLE: u8 = 0x04;
+const W25_READ_STATUS: u8 = 0x05;
+const W25_WRITE_ENABLE: u8 = 0x06;
+const W25_SECTOR_ERASE_4K: u8 = 0x20;
+const W25_ENABLE_RESET: u8 = 0x66;
+const W25_DEVICE_ID: u8 = 0x90;
+const W25_RESET: u8 = 0x99;
+const W25_JEDEC_ID: u8 = 0x9f;
+
+const W25_CMD_NONE: i16 = -1;
+const W25_CMD_IGNORED: i16 = -2;
+
+const W25_PAGE: usize = 256;
+const W25_SECTOR: usize = 4096;
+
+/// How long the chip reports BUSY (status bit 0) after a page program, in C64 CPU cycles.
+/// Source: the fork's `SPI_PROGRAM_BUSY_TICKS 1600` at 4 `do_flash()` ticks per CPU cycle
+/// (`vicii-cycle.c`: two `do_flash()` per half cycle) = 400 cycles; the fork's comment names
+/// the datasheet typical, 0.4 ms. The RTL has no timing of its own: it polls RDSR.
+pub const W25_PROGRAM_BUSY_CYCLES: u32 = 400;
+/// Sector (4 KiB) erase BUSY time in CPU cycles. Source: the fork's
+/// `SPI_ERASE_BUSY_TICKS 180000` / 4 = 45 000 cycles (datasheet typical 45 ms).
+pub const W25_SECTOR_ERASE_BUSY_CYCLES: u32 = 45_000;
+
+/// The W25Q16JV's whole serial state (everything except the image). This IS the snapshot:
+/// a command caught mid-way (address half in, page bytes buffered, busy countdown) resumes
+/// from it. The image travels with the host's persisted file, like the GMod4's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct W25q16State {
+    pub lines: SpiLines,
+    /// DI level last written through `write_data` (the fork samples it at the rising edge).
+    pub di: u8,
+    pub cmd: i16,
+    pub arg_count: u32,
+    pub addr: u32,
+    pub page_buf: [u8; W25_PAGE],
+    pub page_count: u32,
+    /// Write enable latch (status bit 1).
+    pub wel: bool,
+    /// The previous instruction was $66.
+    pub reset_enabled: bool,
+    /// Remaining BUSY time in CPU cycles; 0 = ready.
+    pub busy_cycles: u32,
+    pub dirty: bool,
+}
+
+impl W25q16State {
+    fn new() -> Self {
+        W25q16State {
+            lines: SpiLines::new(),
+            di: 0,
+            cmd: W25_CMD_NONE,
+            arg_count: 0,
+            addr: 0,
+            page_buf: [0xff; W25_PAGE],
+            page_count: 0,
+            wel: false,
+            reset_enabled: false,
+            busy_cycles: 0,
+            dirty: false,
+        }
+    }
+
+    /// The serial state as bytes (format version 1), for a checkpoint (spec 927 B3). The
+    /// image and the dirty flag are not in it, nor the chip's program/erase count
+    /// (`writable_generation`): they belong to the host's persisted file.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = vec![1u8];
+        b.extend_from_slice(&self.lines.to_bytes());
+        b.push(self.di);
+        b.extend_from_slice(&self.cmd.to_le_bytes());
+        b.extend_from_slice(&self.arg_count.to_le_bytes());
+        b.extend_from_slice(&self.addr.to_le_bytes());
+        b.extend_from_slice(&self.page_buf);
+        b.extend_from_slice(&self.page_count.to_le_bytes());
+        b.extend_from_slice(&[self.wel as u8, self.reset_enabled as u8]);
+        b.extend_from_slice(&self.busy_cycles.to_le_bytes());
+        b
+    }
+
+    /// Inverse of [`to_bytes`](Self::to_bytes); `None` for a wrong length or version.
+    pub fn from_bytes(b: &[u8]) -> Option<W25q16State> {
+        const LEN: usize = 1 + 7 + 1 + 2 + 4 + 4 + W25_PAGE + 4 + 2 + 4;
+        if b.len() != LEN || b[0] != 1 {
+            return None;
+        }
+        let u32_at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        let mut s = W25q16State::new();
+        s.lines = SpiLines::from_bytes(&b[1..8])?;
+        s.di = b[8] & 1;
+        s.cmd = i16::from_le_bytes([b[9], b[10]]);
+        s.arg_count = u32_at(11);
+        s.addr = u32_at(15);
+        s.page_buf.copy_from_slice(&b[19..19 + W25_PAGE]);
+        let p = 19 + W25_PAGE;
+        s.page_count = u32_at(p);
+        s.wel = b[p + 4] != 0;
+        s.reset_enabled = b[p + 5] != 0;
+        s.busy_cycles = u32_at(p + 6);
+        Some(s)
+    }
+}
+
+impl SpiFlash {
+    fn is_w25(&self) -> bool {
+        self.flash_type == SpiFlashType::W25q16jv
+    }
+
+    /// All three lines at once, as Kawari's `$D034` writes deliver them (CS, CLK, DI).
+    /// For the W25Q16JV this is the fork's `spi_dev_set_lines`; for the GMod4 types it is
+    /// the three existing line writes in the order select, data, clock.
+    pub fn set_lines(&mut self, cs: u8, clk: u8, di: u8) {
+        if self.is_w25() {
+            self.w25.di = di & 1;
+            self.w25_drive(cs & 1, clk & 1, di & 1);
+        } else {
+            self.write_select(cs);
+            self.write_data(di);
+            self.write_clock(clk);
+        }
+    }
+
+    /// Let `cycles` C64 CPU cycles pass: counts a program/erase BUSY time down, and drops
+    /// the write enable latch when it ends (the fork's `spi_flash_tick`). No effect on the
+    /// GMod4 types, which never report busy.
+    pub fn advance(&mut self, cycles: u64) {
+        if !self.is_w25() {
+            return;
+        }
+        let w = &mut self.w25;
+        if w.busy_cycles > 0 {
+            w.busy_cycles = (w.busy_cycles as u64).saturating_sub(cycles) as u32;
+            if w.busy_cycles == 0 {
+                w.wel = false;
+            }
+        }
+    }
+
+    /// Status register bit 0 (WIP) of the W25Q16JV.
+    pub fn is_busy(&self) -> bool {
+        self.is_w25() && self.w25.busy_cycles > 0
+    }
+
+    /// Replace the stored image (padded/truncated to the capacity) and mark it clean:
+    /// this is loading the persisted file, not a program.
+    pub fn load_image(&mut self, bytes: &[u8]) {
+        let n = bytes.len().min(self.data.len());
+        self.data[..n].copy_from_slice(&bytes[..n]);
+        self.data[n..].fill(0xff);
+        self.dirty = false;
+        self.w25.dirty = false;
+    }
+
+    /// The host has written the image back.
+    pub fn clear_dirty(&mut self) {
+        self.dirty = false;
+        self.w25.dirty = false;
+    }
+
+    /// The W25Q16JV's serial state (mid-command included), without the image.
+    pub fn w25_snapshot(&self) -> W25q16State {
+        let mut s = self.w25.clone();
+        s.dirty = self.dirty;
+        s
+    }
+
+    pub fn w25_restore(&mut self, s: &W25q16State) {
+        self.w25 = s.clone();
+        self.dirty = s.dirty;
+    }
+
+    fn w25_status(&self) -> u8 {
+        (self.w25.busy_cycles > 0) as u8 | ((self.w25.wel as u8) << 1)
+    }
+
+    fn w25_drive(&mut self, sel: u8, clk: u8, di: u8) {
+        match self.w25.lines.drive(sel, clk, di) {
+            SpiEvent::None => {}
+            SpiEvent::Byte(b) => self.w25_byte_in(b),
+            SpiEvent::Deselect { aligned } => self.w25_deselect(aligned),
+        }
+    }
+
+    /// `spi_flash_byte_in` of the fork.
+    fn w25_byte_in(&mut self, value: u8) {
+        let mask = self.size - 1;
+        if self.w25.cmd == W25_CMD_NONE {
+            let busy = self.w25.busy_cycles > 0;
+            let status = self.w25_status();
+            let id = self.flash_type.ident();
+            let w = &mut self.w25;
+            w.cmd = value as i16;
+            w.arg_count = 0;
+            w.addr = 0;
+            w.page_count = 0;
+            // While programming/erasing the chip answers only RDSR and the reset pair.
+            if busy && !matches!(value, W25_READ_STATUS | W25_ENABLE_RESET | W25_RESET) {
+                w.cmd = W25_CMD_IGNORED;
+                return;
+            }
+            match value {
+                W25_READ_STATUS => w.lines.set_out(status),
+                W25_JEDEC_ID => w.lines.set_out(id.manufacturer_id),
+                W25_PAGE_PROGRAM => w.page_buf.fill(0xff),
+                W25_READ | W25_WRITE_DISABLE | W25_WRITE_ENABLE | W25_SECTOR_ERASE_4K
+                | W25_ENABLE_RESET | W25_DEVICE_ID | W25_RESET => {}
+                _ => {
+                    self.unknown_commands = self.unknown_commands.wrapping_add(1);
+                    self.w25.cmd = W25_CMD_IGNORED;
+                }
+            }
+            return;
+        }
+
+        self.w25.arg_count += 1;
+        let n = self.w25.arg_count;
+        let id = self.flash_type.ident();
+        match self.w25.cmd {
+            c if c == W25_READ as i16 => {
+                if n <= 3 {
+                    self.w25.addr = ((self.w25.addr << 8) | value as u32) & mask;
+                }
+                if n >= 3 {
+                    let a = self.w25.addr;
+                    self.w25.lines.set_out(self.data[a as usize]);
+                    self.w25.addr = (a + 1) & mask;
+                }
+            }
+            c if c == W25_READ_STATUS as i16 => {
+                let st = self.w25_status();
+                self.w25.lines.set_out(st);
+            }
+            c if c == W25_PAGE_PROGRAM as i16 => {
+                if n <= 3 {
+                    self.w25.addr = ((self.w25.addr << 8) | value as u32) & mask;
+                } else {
+                    // Data wraps within the 256-byte page.
+                    let i = (self.w25.addr + self.w25.page_count) as usize & (W25_PAGE - 1);
+                    self.w25.page_buf[i] = value;
+                    self.w25.page_count += 1;
+                }
+            }
+            c if c == W25_SECTOR_ERASE_4K as i16 => {
+                if n <= 3 {
+                    self.w25.addr = ((self.w25.addr << 8) | value as u32) & mask;
+                }
+            }
+            c if c == W25_DEVICE_ID as i16 => {
+                if n <= 3 {
+                    self.w25.addr = ((self.w25.addr << 8) | value as u32) & mask;
+                }
+                // Address 0 gives MID then DID, address 1 DID then MID.
+                if n >= 3 {
+                    let odd = (n - 3 + self.w25.addr) & 1 != 0;
+                    self.w25.lines.set_out(if odd { id.device_id } else { id.manufacturer_id });
+                }
+            }
+            c if c == W25_JEDEC_ID as i16 => {
+                self.w25.lines.set_out(match n {
+                    1 => id.memory_type,
+                    2 => id.memory_capacity,
+                    _ => 0,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// `spi_flash_deselect`: instructions that change the chip run now, and only if CS rose
+    /// on a byte boundary.
+    fn w25_deselect(&mut self, aligned: bool) {
+        let cmd = if aligned { self.w25.cmd } else { W25_CMD_IGNORED };
+        let reset_was_enabled = self.w25.reset_enabled;
+        self.w25.reset_enabled = false;
+        let mask = self.size - 1;
+        let n = self.w25.arg_count;
+        match cmd {
+            c if c == W25_WRITE_ENABLE as i16 => {
+                if n == 0 {
+                    self.w25.wel = true;
+                }
+            }
+            c if c == W25_WRITE_DISABLE as i16 => {
+                if n == 0 {
+                    self.w25.wel = false;
+                }
+            }
+            c if c == W25_PAGE_PROGRAM as i16 => {
+                // A write without the latch is ignored (the fork warns).
+                if n > 3 && self.w25.wel {
+                    let base = (self.w25.addr & mask & !(W25_PAGE as u32 - 1)) as usize;
+                    // Programming can only clear bits.
+                    for i in 0..W25_PAGE {
+                        self.data[base + i] &= self.w25.page_buf[i];
+                    }
+                    self.mark_written();
+                    self.w25.busy_cycles = W25_PROGRAM_BUSY_CYCLES;
+                }
+            }
+            c if c == W25_SECTOR_ERASE_4K as i16 => {
+                if n == 3 && self.w25.wel {
+                    let base = (self.w25.addr & mask & !(W25_SECTOR as u32 - 1)) as usize;
+                    self.data[base..base + W25_SECTOR].fill(0xff);
+                    self.mark_written();
+                    self.w25.busy_cycles = W25_SECTOR_ERASE_BUSY_CYCLES;
+                }
+            }
+            c if c == W25_ENABLE_RESET as i16 => {
+                if n == 0 {
+                    self.w25.reset_enabled = true;
+                }
+            }
+            c if c == W25_RESET as i16 => {
+                // Only valid right after $66.
+                if n == 0 && reset_was_enabled {
+                    self.w25.wel = false;
+                    self.w25.busy_cycles = 0;
+                }
+            }
+            _ => {}
+        }
+        self.w25.cmd = W25_CMD_NONE;
+    }
 }
 
 #[cfg(test)]

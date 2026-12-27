@@ -448,7 +448,7 @@ fn ring_entry(m: &Machine) -> serde_json::Value {
         None,
         None,
         None,
-        CaptureOpts { omit_framebuffer: true, omit_expansion_ram: true },
+        CaptureOpts { omit_framebuffer: true, omit_expansion_ram: true, ..CaptureOpts::default() },
     )
 }
 

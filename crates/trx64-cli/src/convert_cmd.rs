@@ -109,7 +109,9 @@ pub fn run_convert(
             engine.rpc("session/run", json!({ "cycles": 20_000 }))?;
             done += 20_000;
         }
-        let r = engine.rpc("runtime/render_screen", json!({ "scale": 2 }))?;
+        // `display`: the picture at its shape, also when the snapshot carries a Kawari VIC-II
+        // (spec 927), whose canvas is twice as wide.
+        let r = engine.rpc("runtime/render_screen", json!({ "scale": 2, "display": true }))?;
         let url = r.get("dataUrl").and_then(|v| v.as_str()).unwrap_or("");
         let b64 = url.strip_prefix("data:image/png;base64,").unwrap_or(url);
         let png = base64::engine::general_purpose::STANDARD

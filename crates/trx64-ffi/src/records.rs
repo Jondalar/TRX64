@@ -546,31 +546,151 @@ pub struct Thumbnail {
     pub pinned: bool,
     pub width: u32,
     pub height: u32,
-    /// Base64 RGB palette.
+    /// Base64 RGB palette. Empty for a Kawari picture (`format` = `Rgb`).
+    #[serde(default)]
     pub palette: String,
-    /// Base64 colour-index bitmap.
+    /// Base64 colour-index bitmap. Empty for a Kawari picture.
+    #[serde(default)]
     pub indices: String,
+    /// Spec 927 — `Some(Rgb)` for a picture a Kawari VIC-II drew (then `rgb` holds it);
+    /// `None` for an indexed one, as every thumbnail before spec 927.
+    #[serde(default)]
+    pub format: Option<FrameFormat>,
+    /// Spec 927 — base64 RGB triplets, `width*height` of them, when `format` is `Rgb`.
+    #[serde(default)]
+    pub rgb: Option<String>,
 }
 
 // ── live A/V (pull) ───────────────────────────────────────────────────────────
 
-/// The current displayed frame at FULL resolution as a palette + index image
-/// (`frameBuffer()`). Same shape as a [`Thumbnail`]'s palette/indices, but full-res
-/// (the model's canvas: 384×272 PAL, 384×247 NTSC) and NOT base64 — `Vec<u8>` maps to Swift `Data`,
-/// and this is an in-process pull (no JSON), so raw bytes are correct + fast.
+/// Spec 927 — how a picture is stored. `Indexed`: 16 colours, a palette index per pixel
+/// (every stock VIC-II). `Rgb`: an RGB triplet per pixel, at twice the width (a Kawari
+/// VIC-II draws 16 pixels per cycle and its palette is free).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FrameFormat {
+    Indexed,
+    Rgb,
+}
+
+/// The current displayed frame at FULL resolution (`frameBuffer()`), in one of two formats:
 ///
-/// To draw: for each of `width*height` pixels, `i = indices[p]` (0..15) selects RGB
-/// `palette[i*3 .. i*3+3]`. `palette` is 16×3 = 48 bytes; `indices` is
-/// `width*height` bytes. This is NOT a serde record (built directly from core bytes,
-/// no JSON decode) — hence no `Deserialize`.
+/// - `format == Indexed` (a stock VIC-II): the model's canvas, 384×272 PAL / 384×247 NTSC.
+///   For each of `width*height` pixels, `i = indices[p]` (0..15) selects RGB
+///   `palette[i*3 .. i*3+3]`. `palette` is 16×3 = 48 bytes, `indices` `width*height`
+///   bytes, `rgb` is `nil`.
+/// - `format == Rgb` (a Kawari VIC-II is on): 768×272 PAL / 768×247 NTSC. `rgb` holds
+///   `width*height` RGB triplets, top-left first; `indices` is empty. `xscale` is 2: a
+///   pixel is half a lores pixel wide, so show the frame at `width / xscale` × `height`
+///   to keep the picture's shape.
+///
+/// The format can change between two pulls (Kawari switched, or a restore across a
+/// switch): read it on every frame. Raw bytes, NOT base64 — `Vec<u8>` maps to Swift
+/// `Data`, and this is an in-process pull (no JSON). Built directly from core bytes, no
+/// JSON decode — hence no `Deserialize`.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FrameBuffer {
     pub width: u32,
     pub height: u32,
-    /// RGB palette, 16×3 = 48 bytes (Swift `Data`).
+    /// RGB palette, 16×3 = 48 bytes (Swift `Data`). The COLODORE palette in both formats.
     pub palette: Vec<u8>,
-    /// `width*height` palette indices, each 0..15 (Swift `Data`).
+    /// `width*height` palette indices, each 0..15 (Swift `Data`). Empty in `Rgb`.
     pub indices: Vec<u8>,
+    /// Spec 927 — the picture's format.
+    pub format: FrameFormat,
+    /// Spec 927 — how many canvas pixels make one lores pixel across: 1 `Indexed`, 2 `Rgb`.
+    pub xscale: u32,
+    /// Spec 927 — `width*height` RGB triplets in `Rgb`; `nil` in `Indexed`.
+    pub rgb: Option<Vec<u8>>,
+}
+
+/// `screenshotFrame()` — the displayed frame as a PNG, with its format and size. The PNG
+/// is `width`×`height`: 384 wide indexed, 768 wide while a Kawari VIC-II is on.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Screenshot {
+    pub png: Vec<u8>,
+    pub format: FrameFormat,
+    pub width: u32,
+    pub height: u32,
+}
+
+// ── Kawari VIC-II (spec 927) ─────────────────────────────────────────────────
+
+/// One of Kawari's two images (`session/kawari` → `images.eeprom` / `images.flash`).
+#[derive(Debug, Clone, uniffi::Record, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KawariImageFile {
+    /// The file in use: a bound one, or the default location
+    /// (`~/.trx64/kawari/eeprom.bin` / `flash.bin`). `nil` when no home is known.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Whether `path` is the default location (nothing bound).
+    #[serde(rename = "default", default)]
+    pub is_default: bool,
+    /// Whether the file exists.
+    pub exists: bool,
+    /// Whether the image has writes the file does not have yet. `nil` with Kawari off.
+    #[serde(default)]
+    pub dirty: Option<bool>,
+}
+
+/// Kawari's images (`session/kawari` → `images`, `session/kawari_images` → `images`).
+#[derive(Debug, Clone, uniffi::Record, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KawariImages {
+    pub eeprom: KawariImageFile,
+    pub flash: KawariImageFile,
+    /// Counts the images' writes; `nil` with Kawari off.
+    #[serde(default)]
+    pub generation: Option<u64>,
+}
+
+/// `session/kawari` — the switch and the chip. The chip fields are `nil` with Kawari off.
+/// The full reply (engines, ports, co-processor) is in `call("session/kawari", "{}")`.
+#[derive(Debug, Clone, uniffi::Record, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KawariStatus {
+    /// Whether the machine has a Kawari VIC-II now.
+    pub enabled: bool,
+    /// The session's setting; survives a power cycle.
+    pub installed: bool,
+    /// `Rgb` with Kawari on, `Indexed` off: what `frameBuffer()` delivers.
+    pub frame_format: FrameFormat,
+    pub images: KawariImages,
+    /// Whether a switch happened in this call.
+    #[serde(default)]
+    pub switched: Option<bool>,
+    /// The cycle the switch happened on (a frame boundary).
+    #[serde(default)]
+    pub switched_at: Option<u64>,
+    /// The machine is off: the setting takes effect at the power-on.
+    #[serde(default)]
+    pub at_power_on: Option<bool>,
+    /// Whether the extended registers are still locked (a program unlocks them).
+    #[serde(default)]
+    pub locked: Option<bool>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub variant: Option<String>,
+    /// The chip Kawari runs (0 6567R8, 1 6569R3, 2 6567R56A, 3 6569R1).
+    #[serde(default)]
+    pub chip: Option<u8>,
+    #[serde(default)]
+    pub chip_name: Option<String>,
+    /// The chip the EEPROM's saved model asks for when that model cannot run here; the
+    /// machine then keeps its model. `nil` when the saved chip runs.
+    #[serde(default)]
+    pub chip_wanted: Option<u8>,
+    #[serde(default)]
+    pub chip_wanted_name: Option<String>,
+}
+
+/// Which Kawari image a call means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum KawariImage {
+    Eeprom,
+    Flash,
 }
 
 // ── checkpoint diff (Spec time-travel-tooling Piece 1) ──────────────────────────

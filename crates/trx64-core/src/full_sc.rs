@@ -216,8 +216,14 @@ impl<'a, 'o, 'w, 'h, O: Observer> C64Core6510Bus for FullScBus<'a, 'o, 'w, 'h, O
 
     /// CIA 1, CIA 2, IO1 and IO2 are bus cycles to a turbo CPU; the VIC, SID and colour
     /// RAM are fast; everything else is memory. Only where I/O is mapped.
+    ///
+    /// Spec 927 — a Kawari's own registers are bus cycles while it decodes them: its
+    /// ports, math, flags and `$D034` act once per 6510 bus cycle (the auto-increment, the
+    /// VRAM read in flight, the unlock sequence), and a turbo CPU must not hit them several
+    /// times in one. As trx64uk's `c64_turbo.v` `c_kx` (PORT.md patch 29): `$D030-$D03F`
+    /// and `$D02F` while unlocked, and any write to `$D03F` (the unlock sequence itself).
     #[inline]
-    fn turbo_access_kind(&self, addr: u16) -> u8 {
+    fn turbo_access_kind(&self, addr: u16, write: bool) -> u8 {
         use crate::c64_6510core::{
             TURBO_ACCESS_BUS, TURBO_ACCESS_FAST, TURBO_ACCESS_IO12, TURBO_ACCESS_MEMORY, TURBO_ACCESS_SID,
         };
@@ -229,6 +235,8 @@ impl<'a, 'o, 'w, 'h, O: Observer> C64Core6510Bus for FullScBus<'a, 'o, 'w, 'h, O
             TURBO_ACCESS_BUS
         } else if (0xd400..0xd800).contains(&addr) {
             TURBO_ACCESS_SID
+        } else if self.fb.kawari.as_deref().is_some_and(|k| k.turbo_bus_cycle(addr, write)) {
+            TURBO_ACCESS_BUS
         } else {
             TURBO_ACCESS_FAST
         }
@@ -443,12 +451,14 @@ impl<'a, 'o, 'w, 'h, O: Observer> C64Core6510Bus for FullScBus<'a, 'o, 'w, 'h, O
                 self.fb.config.ultimax,
                 self.fb.cartridge.as_deref(),
             ),
+            kawari: self.fb.kawari.as_deref(),
         };
         if O::RECORDS_VIC {
             self.fb.vic.tick_g::<true>(&view);
         } else {
             self.fb.vic.tick(&view);
         }
+        self.fb.kawari_cycle();
         self.fb.clk = clk;
         self.fb.cia1.clk = clk;
         self.fb.cia2.clk = clk;
@@ -561,8 +571,20 @@ pub fn execute_one<O: Observer>(
     let pre_sp = core.reg_sp;
     let pre_p = core.status();
     let pre_clk = core.clk;
+    // Spec 927 §5.10 — a co-processor frozen during the last C64 instruction replays the
+    // clocks it owes from its next clock on.
+    if let Some(k) = bus.fb.kawari.as_deref_mut() {
+        if k.cp_frozen.is_some() {
+            k.coproc_release();
+        }
+    }
     if let Some(dr) = bus.delta_ring.as_deref_mut() {
         dr.begin(pre_pc, pre_a, pre_x, pre_y, pre_sp, pre_p, pre_clk);
+        // Spec 927 — Kawari logs its VRAM and DMA writes for this instruction only.
+        if let Some(k) = bus.fb.kawari.as_deref_mut() {
+            k.write_log.clear();
+            k.log_writes = dr.enabled();
+        }
     }
     let result = c64_6510core_execute(core, bus, int);
     if let Some((opcode_pc, opcode, _p1, _p2hi, _fetch_clk)) = bus.fetch.take() {
@@ -702,6 +724,12 @@ pub fn execute_one<O: Observer>(
             // The monitor's boundary check took no interrupt: no cycle ran, nothing to undo.
             dr.abort();
         } else {
+            // Spec 927 — Kawari's writes of this instruction join its entry.
+            if let Some(k) = bus.fb.kawari.as_deref_mut() {
+                for (space, addr, old, new) in k.write_log.drain(..) {
+                    dr.record_space_write(space, addr, old, new);
+                }
+            }
             dr.commit();
         }
     }

@@ -17,8 +17,18 @@
 //! already-fetched buffers (`v.gbuf`, `v.vbuf[]`, `v.cbuf[]`, `v.sprite[].data`)
 //! are produced by the Φ1/Φ2 fetches in `vic.rs::tick()` before the draw runs.
 //!
+//! Spec 927 B2 — a machine with a Kawari draws through the `<KW = true>` instantiation
+//! of the same functions: 16 pixels per cycle beside the 8 (hires pixels, legacy pixels
+//! doubled, sprites and border over both, the RGB resolve), the enhanced multicolour
+//! chars and sprites, and the hires sprite-background collisions. The Kawari-specific
+//! work is in `kawari::video` (GPL-3.0-only, translated from the RTL); here are only
+//! the calls, each behind `if KW`, so the `<false>` instantiation every stock machine
+//! runs is the code it always was.
+//!
 //! Pure / sync / deterministic. No I/O.
 
+use crate::kawari::video as kv;
+use crate::kawari::Kawari;
 use crate::render::{FB_H, FB_W};
 use crate::vic::{
     cycle_get_sprite_num, cycle_get_xpos, cycle_is_check_spr_disp, cycle_is_sprite_dma1_dma2,
@@ -60,7 +70,7 @@ const COLORS: [u8; 32] = [
 /// vicii-draw-cycle.c:144 draw_graphics — emit one graphics pixel `i` into
 /// render_buffer/pri_buffer from the gbuf shift register + the pipelined mode.
 #[inline]
-fn draw_graphics(v: &mut VicII, i: usize) {
+fn draw_graphics<const KW: bool>(v: &mut VicII, i: usize, enh_mc: Option<&Kawari>) {
     // Load new gbuf/vbuf/cbuf values at offset == xscroll.
     if i as u8 == v.xscroll_pipe {
         v.vbuf_reg = v.vbuf_pipe1_reg;
@@ -109,6 +119,15 @@ fn draw_graphics(v: &mut VicII, i: usize) {
         _ => {}
     }
 
+    // Spec 927 — Kawari's enhanced multicolour chars (ECM=0 BMM=0 MCM=1): the cell's
+    // colour picks an extended palette (H/pixel_sequencer.v:309-337,
+    // F/vicii-draw-cycle.c `draw_graphics`).
+    if KW && vmode == 0x04 {
+        if let Some(k) = enh_mc {
+            cc = kv::enhanced_mc_colour(k, v.cbuf_reg, px);
+        }
+    }
+
     v.render_buffer[i] = cc;
     v.pri_buffer[i] = pixel_pri;
 }
@@ -117,31 +136,46 @@ fn draw_graphics(v: &mut VicII, i: usize) {
 /// mode-register pipelining (vmode11/16 latched mid-block) and the next-cycle
 /// gbuf/vbuf/cbuf pipe load.
 #[inline]
-fn draw_graphics8(v: &mut VicII, cycle_flags: u32) {
+fn draw_graphics8<const KW: bool>(v: &mut VicII, cycle_flags: u32, k: Option<&Kawari>) {
     let vis_en = cycle_is_visible(cycle_flags);
+    let enh_mc = if KW { k.filter(|k| k.enhanced_mc_char()) } else { None };
 
-    draw_graphics(v, 0);
-    draw_graphics(v, 1);
-    draw_graphics(v, 2);
-    draw_graphics(v, 3);
+    // Spec 927 — each lores pixel is followed by its two hires pixels
+    // (F/vicii-draw-cycle.c `draw_graphics8`).
+    macro_rules! px {
+        ($n:expr) => {
+            draw_graphics::<KW>(v, $n, enh_mc);
+            if KW {
+                if let Some(k) = k {
+                    kv::draw_hires(v, k, 2 * $n);
+                    kv::draw_hires(v, k, 2 * $n + 1);
+                }
+            }
+        };
+    }
+
+    px!(0);
+    px!(1);
+    px!(2);
+    px!(3);
     // pixel 4
     v.vmode16_pipe = (v.regs[0x16] & 0x10) >> 2;
     if v.color_latency {
         v.vmode11_pipe |= (v.regs[0x11] & 0x60) >> 2;
     }
-    draw_graphics(v, 4);
-    draw_graphics(v, 5);
+    px!(4);
+    px!(5);
     // pixel 6
     if v.color_latency {
         v.vmode11_pipe &= (v.regs[0x11] & 0x60) >> 2;
     }
-    draw_graphics(v, 6);
+    px!(6);
     // pixel 7
     if v.vmode16_pipe != 0 && v.vmode16_pipe2 == 0 {
         v.gbuf_mc_flop = 0;
     }
     v.vmode16_pipe2 = v.vmode16_pipe;
-    draw_graphics(v, 7);
+    px!(7);
 
     if !v.color_latency {
         v.vmode11_pipe = (v.regs[0x11] & 0x60) >> 2;
@@ -151,6 +185,10 @@ fn draw_graphics8(v: &mut VicII, cycle_flags: u32) {
     v.vbuf_pipe1_reg = v.vbuf_pipe0_reg;
     v.cbuf_pipe1_reg = v.cbuf_pipe0_reg;
     v.gbuf_pipe1_reg = v.gbuf_pipe0_reg;
+    if KW {
+        let in_window = vis_en && !v.vborder;
+        kv::pipe_hires(v, in_window);
+    }
 
     // Keep gbuf 0 outside the visible area.
     if vis_en && !v.vborder {
@@ -217,7 +255,7 @@ fn trigger_sprites(v: &mut VicII, xpos: u16, candidate_bits: u8) {
 /// vicii-draw-cycle.c:342 draw_sprites — emit the winning sprite pixel at `i`
 /// (with priority vs the foreground graphics pixel) and accumulate collisions.
 #[inline]
-fn draw_sprites(v: &mut VicII, i: usize) {
+fn draw_sprites<const KW: bool>(v: &mut VicII, i: usize, k: Option<&Kawari>) {
     if v.sprite_active_bits == 0 {
         return;
     }
@@ -243,11 +281,28 @@ fn draw_sprites(v: &mut VicII, i: usize) {
                         // fetch 1 bit -> 0 or 2
                         v.sbuf_pixel_reg[s] = (((v.sbuf_reg[s] >> 23) & 0x01) << 1) as u8;
                     }
+                    // Spec 927 — the 3-bit value of the pixel shifted out, used only if
+                    // the sprite shows enhanced (F/vicii-draw-cycle.c `draw_sprites`).
+                    if KW {
+                        if let Some(kw) = v.kw.as_deref_mut() {
+                            let pl = &kw.sbuf_plane[s];
+                            kw.sbuf_idx[s] = ((((pl[2] >> 23) & 1) << 2)
+                                | (((pl[1] >> 23) & 1) << 1)
+                                | ((pl[0] >> 23) & 1)) as u8;
+                        }
+                    }
                 }
 
                 // Shift + handle expansion flags.
                 if v.sbuf_expx_flops & m != 0 {
                     v.sbuf_reg[s] = (v.sbuf_reg[s] << 1) & 0xffff_ffff;
+                    if KW {
+                        if let Some(kw) = v.kw.as_deref_mut() {
+                            for p in kw.sbuf_plane[s].iter_mut() {
+                                *p = (*p << 1) & 0x00ff_ffff;
+                            }
+                        }
+                    }
                 }
                 if v.sprite_expx_bits & m != 0 {
                     v.sbuf_expx_flops ^= m;
@@ -270,15 +325,47 @@ fn draw_sprites(v: &mut VicII, i: usize) {
         let asx = active_sprite as usize;
         let spri = v.sprite_pri_bits & (1 << asx);
         if !(pixel_pri != 0 && spri != 0) {
-            match v.sbuf_pixel_reg[asx] {
-                1 => v.render_buffer[i] = COL_D025,
-                2 => v.render_buffer[i] = COL_D027 + asx as u8,
-                3 => v.render_buffer[i] = COL_D026,
-                _ => {}
+            if KW {
+                // Spec 927 — the sprite pixel covers its two hires pixels too, and an
+                // enhanced sprite's opaque pixel takes its extended-palette token
+                // (F/vicii-draw-cycle.c `draw_sprites`; H/pixel_sequencer.v:398-399).
+                if let (Some(k), Some(kw)) = (k, v.kw.as_deref_mut()) {
+                    let token = match v.sbuf_pixel_reg[asx] {
+                        1 => COL_D025,
+                        2 if kw.sbuf_idx[asx] != 0
+                            && k.sprite_enh() & (1 << asx) != 0
+                            && v.sprite_mc_bits & (1 << asx) == 0 =>
+                        {
+                            kv::COL_ENH_SPRITE | ((asx as u8) << 3) | kw.sbuf_idx[asx]
+                        }
+                        2 => COL_D027 + asx as u8,
+                        3 => COL_D026,
+                        _ => COL_NONE,
+                    };
+                    if token != COL_NONE {
+                        v.render_buffer[i] = token;
+                        kw.render16[2 * i] = token;
+                        kw.render16[2 * i + 1] = token;
+                    }
+                }
+            } else {
+                match v.sbuf_pixel_reg[asx] {
+                    1 => v.render_buffer[i] = COL_D025,
+                    2 => v.render_buffer[i] = COL_D027 + asx as u8,
+                    3 => v.render_buffer[i] = COL_D026,
+                    _ => {}
+                }
             }
         }
-        // Foreground pixel under a sprite -> sprite-background collision.
-        if pixel_pri != 0 {
+        // Foreground pixel under a sprite -> sprite-background collision. Spec 927: in a
+        // hires mode the background is the hires picture, two hires pixels under each
+        // sprite pixel, either one counts (H/sprites.v:818-820).
+        let foreground = if KW && k.is_some_and(|k| k.hires_enabled) {
+            v.kw.as_deref().is_some_and(|kw| kw.fg16[2 * i] | kw.fg16[2 * i + 1] != 0)
+        } else {
+            pixel_pri != 0
+        };
+        if foreground {
             v.sprite_background_collisions |= collision_mask;
         }
     }
@@ -310,10 +397,15 @@ fn update_sprite_mc_bits_8565(v: &mut VicII) {
 /// vicii-draw-cycle.c:451 update_sprite_data — load the freshly-DMA'd sprite data
 /// into the shift register at the DMA1/DMA2 Φ1 cycle.
 #[inline]
-fn update_sprite_data(v: &mut VicII, cycle_flags: u32) {
+fn update_sprite_data<const KW: bool>(v: &mut VicII, cycle_flags: u32) {
     if cycle_is_sprite_dma1_dma2(cycle_flags) {
         let s = cycle_get_sprite_num(cycle_flags);
         v.sbuf_reg[s] = v.sprite[s].data;
+        if KW {
+            if let Some(kw) = v.kw.as_deref_mut() {
+                kw.sbuf_plane[s] = kw.sprite_plane[s];
+            }
+        }
     }
 }
 
@@ -329,7 +421,7 @@ fn update_sprite_xpos(v: &mut VicII) {
 /// trigger + draw, the DMA halt/active bookkeeping, and the per-cycle pri/expx/mc
 /// register pipelining.
 #[inline]
-fn draw_sprites8(v: &mut VicII, cycle_flags: u32) {
+fn draw_sprites8<const KW: bool>(v: &mut VicII, cycle_flags: u32, k: Option<&Kawari>) {
     let xpos = cycle_get_xpos(cycle_flags);
     let spr_en = cycle_is_check_spr_disp(cycle_flags);
 
@@ -345,28 +437,28 @@ fn draw_sprites8(v: &mut VicII, cycle_flags: u32) {
 
     // pixel 0
     trigger_sprites(v, xpos, candidate_bits);
-    draw_sprites(v, 0);
+    draw_sprites::<KW>(v, 0, k);
     // pixel 1
     trigger_sprites(v, xpos + 1, candidate_bits);
-    draw_sprites(v, 1);
+    draw_sprites::<KW>(v, 1, k);
     // pixel 2
     v.sprite_active_bits &= !dma_cycle_2;
     trigger_sprites(v, xpos + 2, candidate_bits);
-    draw_sprites(v, 2);
+    draw_sprites::<KW>(v, 2, k);
     // pixel 3
     v.sprite_halt_bits |= dma_cycle_0;
     trigger_sprites(v, xpos + 3, candidate_bits);
-    draw_sprites(v, 3);
+    draw_sprites::<KW>(v, 3, k);
     // pixel 4
     if spr_en {
         v.sprite_pending_bits = v.sprite_display_bits;
     }
-    update_sprite_data(v, cycle_flags);
+    update_sprite_data::<KW>(v, cycle_flags);
     trigger_sprites(v, xpos + 4, candidate_bits);
-    draw_sprites(v, 4);
+    draw_sprites::<KW>(v, 4, k);
     // pixel 5
     trigger_sprites(v, xpos + 5, candidate_bits);
-    draw_sprites(v, 5);
+    draw_sprites::<KW>(v, 5, k);
     // pixel 6
     if !v.color_latency {
         update_sprite_mc_bits_8565(v);
@@ -374,14 +466,14 @@ fn draw_sprites8(v: &mut VicII, cycle_flags: u32) {
     v.sprite_pri_bits = v.regs[0x1b];
     v.sprite_expx_bits = v.regs[0x1d];
     trigger_sprites(v, xpos + 6, candidate_bits);
-    draw_sprites(v, 6);
+    draw_sprites::<KW>(v, 6, k);
     // pixel 7
     if v.color_latency {
         update_sprite_mc_bits_6569(v);
     }
     v.sprite_halt_bits &= !dma_cycle_2;
     trigger_sprites(v, xpos + 7, candidate_bits);
-    draw_sprites(v, 7);
+    draw_sprites::<KW>(v, 7, k);
 
     update_sprite_xpos(v);
 }
@@ -394,7 +486,7 @@ fn draw_sprites8(v: &mut VicII, cycle_flags: u32) {
 /// colour token across a border transition (CSEL handling for the partial-cycle
 /// left/right edge).
 #[inline]
-fn draw_border8(v: &mut VicII) {
+fn draw_border8<const KW: bool>(v: &mut VicII) {
     let csel = v.regs[0x16] & 0x8;
 
     // Early exit: no border this cycle.
@@ -404,13 +496,20 @@ fn draw_border8(v: &mut VicII) {
     // Early exit: continuous border.
     if v.border_state != 0 && v.main_border {
         v.render_buffer.fill(COL_D020);
+        if KW {
+            kw_border(v, 0..16);
+        }
         return;
     }
 
-    // Border transition.
+    // Border transition. Spec 927: the 16 hires pixels follow the 8 (F/vicii-draw-cycle.c
+    // `draw_border8`), the CSEL=0 edge at the last hires pixel.
     if csel != 0 {
         if v.border_state != 0 {
             v.render_buffer.fill(COL_D020);
+            if KW {
+                kw_border(v, 0..16);
+            }
         }
         v.border_state = u8::from(v.main_border);
     } else {
@@ -418,11 +517,25 @@ fn draw_border8(v: &mut VicII) {
             for k in 0..7 {
                 v.render_buffer[k] = COL_D020;
             }
+            if KW {
+                kw_border(v, 0..15);
+            }
         }
         v.border_state = u8::from(v.main_border);
         if v.border_state != 0 {
             v.render_buffer[7] = COL_D020;
+            if KW {
+                kw_border(v, 15..16);
+            }
         }
+    }
+}
+
+/// Spec 927 — the border token over hires pixels `r`.
+#[inline]
+fn kw_border(v: &mut VicII, r: std::ops::Range<usize>) {
+    if let Some(kw) = v.kw.as_deref_mut() {
+        kw.render16[r].fill(COL_D020);
     }
 }
 
@@ -442,7 +555,7 @@ fn update_cregs(v: &mut VicII) {
 /// vicii-draw-cycle.c:592 draw_colors_6569 — resolve the pipelined pixel ring
 /// (one-cycle latency) and write to dbuf. `base` = the dbuf line+offset origin.
 #[inline]
-fn draw_colors_6569(v: &mut VicII, base: usize, i: usize) {
+fn draw_colors_6569<const KW: bool>(v: &mut VicII, k: Option<&Kawari>, base: usize, i: usize) {
     let lookup_index = (i + 1) & 0x07;
     let token = v.pixel_buffer[lookup_index] as usize;
     // Spec 868 — the override belongs HERE, at the resolve, and not where the token was
@@ -461,9 +574,9 @@ fn draw_colors_6569(v: &mut VicII, base: usize, i: usize) {
     // session against real firmware — anomalous source columns at multiples of 8 only,
     // column 360 wrong in 462 of 462 drawn rows.
     v.pixel_buffer[lookup_index] = if v.subcycle_colour.mask == 0 {
-        v.cregs[token]
+        resolve::<KW>(v, k, token)
     } else {
-        v.subcycle_colour.pixel(token, i).unwrap_or(v.cregs[token])
+        v.subcycle_colour.pixel(token, i).unwrap_or_else(|| resolve::<KW>(v, k, token))
     };
     if base + i < FB_W * FB_H {
         v.dbuf[base + i] = v.pixel_buffer[i];
@@ -473,7 +586,7 @@ fn draw_colors_6569(v: &mut VicII, base: usize, i: usize) {
 
 /// vicii-draw-cycle.c:606 draw_colors_8565 — the no-latency path (grey-dot).
 #[inline]
-fn draw_colors_8565(v: &mut VicII, base: usize, i: usize) {
+fn draw_colors_8565<const KW: bool>(v: &mut VicII, k: Option<&Kawari>, base: usize, i: usize) {
     let lookup_index = i;
     if i == 0 && v.pixel_buffer[lookup_index] == v.draw_last_color_reg {
         v.pixel_buffer[lookup_index] = 0x0f;
@@ -485,9 +598,9 @@ fn draw_colors_8565(v: &mut VicII, base: usize, i: usize) {
         // a different statement.
         let token = v.pixel_buffer[lookup_index] as usize;
         v.pixel_buffer[lookup_index] = if v.subcycle_colour.mask == 0 {
-            v.cregs[token]
+            resolve::<KW>(v, k, token)
         } else {
-            v.subcycle_colour.pixel(token, lookup_index).unwrap_or(v.cregs[token])
+            v.subcycle_colour.pixel(token, lookup_index).unwrap_or_else(|| resolve::<KW>(v, k, token))
         };
     }
     if base + i < FB_W * FB_H {
@@ -496,10 +609,29 @@ fn draw_colors_8565(v: &mut VicII, base: usize, i: usize) {
     v.pixel_buffer[i] = v.render_buffer[i];
 }
 
-/// vicii-draw-cycle.c:626 draw_colors8 — the 8-pixel colour-resolve + dbuf store,
-/// then advance dbuf_offset by 8.
+/// A colour token to its colour index: `cregs`, and with a Kawari the enhanced-sprite
+/// token through the extended palettes (F/vicii-draw-cycle.c `resolve_color`).
 #[inline]
+fn resolve<const KW: bool>(v: &VicII, k: Option<&Kawari>, token: usize) -> u8 {
+    if KW && token & kv::COL_ENH_SPRITE as usize != 0 {
+        if let Some(k) = k {
+            return kv::resolve_enh(&v.cregs, k, token);
+        }
+    }
+    v.cregs[token]
+}
+
+/// The stock draw's colour stage (the tests drive it directly).
+#[cfg(test)]
 fn draw_colors8(v: &mut VicII) {
+    draw_colors8_g::<false>(v, None);
+}
+
+/// vicii-draw-cycle.c:626 draw_colors8 — the 8-pixel colour-resolve + dbuf store,
+/// then advance dbuf_offset by 8. Spec 927: with a Kawari, then the 16 pixels of the
+/// RGB frame (`kawari::video::draw_colors16`) through the palette latch.
+#[inline]
+fn draw_colors8_g<const KW: bool>(v: &mut VicII, k: Option<&Kawari>) {
     let offs = v.dbuf_offset;
     // Guard (= VICE: offs > VICII_DRAW_BUFFER_SIZE - 8). Our dbuf is a full frame;
     // a line never exceeds FB_W, so the per-line offset stays < FB_W-8.
@@ -512,27 +644,40 @@ fn draw_colors8(v: &mut VicII) {
     if v.draw_last_color_reg != 0xff {
         v.cregs[v.draw_last_color_reg as usize] = v.draw_last_color_value;
     }
+    if KW {
+        kv::palette_apply(v);
+    }
 
     if v.color_latency {
-        draw_colors_6569(v, base, 0);
-        draw_colors_6569(v, base, 1);
-        draw_colors_6569(v, base, 2);
-        draw_colors_6569(v, base, 3);
-        draw_colors_6569(v, base, 4);
-        draw_colors_6569(v, base, 5);
-        draw_colors_6569(v, base, 6);
-        draw_colors_6569(v, base, 7);
+        draw_colors_6569::<KW>(v, k, base, 0);
+        draw_colors_6569::<KW>(v, k, base, 1);
+        draw_colors_6569::<KW>(v, k, base, 2);
+        draw_colors_6569::<KW>(v, k, base, 3);
+        draw_colors_6569::<KW>(v, k, base, 4);
+        draw_colors_6569::<KW>(v, k, base, 5);
+        draw_colors_6569::<KW>(v, k, base, 6);
+        draw_colors_6569::<KW>(v, k, base, 7);
     } else {
-        draw_colors_8565(v, base, 0);
-        draw_colors_8565(v, base, 1);
-        draw_colors_8565(v, base, 2);
-        draw_colors_8565(v, base, 3);
-        draw_colors_8565(v, base, 4);
-        draw_colors_8565(v, base, 5);
-        draw_colors_8565(v, base, 6);
-        draw_colors_8565(v, base, 7);
+        draw_colors_8565::<KW>(v, k, base, 0);
+        draw_colors_8565::<KW>(v, k, base, 1);
+        draw_colors_8565::<KW>(v, k, base, 2);
+        draw_colors_8565::<KW>(v, k, base, 3);
+        draw_colors_8565::<KW>(v, k, base, 4);
+        draw_colors_8565::<KW>(v, k, base, 5);
+        draw_colors_8565::<KW>(v, k, base, 6);
+        draw_colors_8565::<KW>(v, k, base, 7);
     }
     v.dbuf_offset += 8;
+
+    if KW {
+        if let Some(k) = k {
+            let mut legacy = [0u8; 8];
+            legacy.copy_from_slice(&v.dbuf[base..base + 8]);
+            let line = v.dbuf_line;
+            kv::draw_colors16(v, k, line, offs, &legacy);
+            kv::palette_take(v, k);
+        }
+    }
 
     // Spec 868 — the slots are scratch for ONE PHI2 cycle: the pixels they described
     // have just been laid down. The pending latch carries only the LAST store of the
@@ -558,7 +703,7 @@ fn draw_colors8(v: &mut VicII) {
 /// vicii-draw-cycle.c:672 vicii_draw_cycle — the per-cycle draw entry. Resets the
 /// dbuf offset at raster_cycle 1 (capturing the line being drawn), runs the four
 /// 8-pixel passes on the LAGGED `cycle_flags_pipe`, then advances the pipe.
-pub(crate) fn vicii_draw_cycle(v: &mut VicII) {
+pub(crate) fn vicii_draw_cycle(v: &mut VicII, kawari: Option<&Kawari>) {
     // Reset rendering on raster cycle 1. Capture the line whose pixels we are
     // about to lay down so the full-frame dbuf indexes the correct row. (VICE
     // flushes a single-line buffer per line; we accumulate into a full frame.)
@@ -569,10 +714,20 @@ pub(crate) fn vicii_draw_cycle(v: &mut VicII) {
 
     let cycle_flags = v.cycle_flags_pipe;
 
-    draw_graphics8(v, cycle_flags);
-    draw_sprites8(v, cycle_flags);
-    draw_border8(v);
-    draw_colors8(v);
+    match kawari {
+        Some(k) if v.kw.is_some() => {
+            draw_graphics8::<true>(v, cycle_flags, Some(k));
+            draw_sprites8::<true>(v, cycle_flags, Some(k));
+            draw_border8::<true>(v);
+            draw_colors8_g::<true>(v, Some(k));
+        }
+        _ => {
+            draw_graphics8::<false>(v, cycle_flags, None);
+            draw_sprites8::<false>(v, cycle_flags, None);
+            draw_border8::<false>(v);
+            draw_colors8_g::<false>(v, None);
+        }
+    }
 
     v.cycle_flags_pipe = v.cycle_flags;
 }

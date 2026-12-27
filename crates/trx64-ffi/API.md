@@ -33,6 +33,26 @@ Swift names are uniffi's camelCase rendering of the Rust snake_case below.
 | `state` | `() throws -> MachineState` | Full machine state: CPU regs, cycles, run-state, VIC, flow, vectors, SID. |
 | `reset` | `(cold: Bool) throws -> ResetResult` | `cold` = power-cycle (fresh DRAM); else warm (RAM preserved). Runs nothing: the machine stands at the reset vector, running, and the reply says where. |
 | `screenshot` | `() throws -> Data` | PNG bytes of the current displayed frame (decoded from the handler's data URL). |
+| `screenshotFrame` | `() throws -> Screenshot` | The same PNG with its `format` and size: 384 wide indexed, 768 wide while a Kawari VIC-II is on. |
+
+## Kawari VIC-II
+
+Thin calls over `session/kawari`, `session/kawari_images` and `session/kawari_vram`. The
+switch is the monitor's `kawari on|off`: at the next frame boundary (the machine runs to
+raster line 0, switches and runs on), never a power cycle. An armed input journal records
+it. With nothing bound, the images use `~/.trx64/kawari/eeprom.bin` and `flash.bin`
+(beside `~/.trx64/roms`); a missing file is created at switch-on.
+
+| Method | Signature | Purpose |
+|--------|-----------|---------|
+| `kawariStatus` | `() throws -> KawariStatus` | The switch, the chip and the images. The full reply (engines, ports, co-processor) is `call("session/kawari", "{}")`. |
+| `setKawari` | `(on: Bool) throws -> KawariStatus` | Switch Kawari in or out at the frame boundary. From the next frame `frameBuffer()` delivers the other format. |
+| `kawariBindImage` | `(image: KawariImage, path: String?) throws -> KawariImages` | Bind an image to a host file; `nil` writes a dirty image back and returns to the default file. An existing file is loaded into a running Kawari now. |
+| `kawariLoadImage` | `(image: KawariImage, bytes: Data) throws -> KawariImages` | Load bytes into the running Kawari (at most 2 KiB EEPROM, 2 MiB flash). Does not write the file. |
+| `kawariReadImage` | `(image: KawariImage) throws -> Data` | The running Kawari's image. Throws with Kawari off. |
+| `kawariPersistImages` | `() throws -> KawariImages` | Write both images to their files now. A daemon with `--scratch` writes only its scratch copies. |
+| `kawariVramRead` | `(addr: UInt16, length: UInt32) throws -> Data` | Video RAM from `addr` (at most 4096 bytes; wraps at $FFFF). Side-effect free. Throws with Kawari off. |
+| `kawariVramWrite` | `(addr: UInt16, bytes: Data) throws` | Write the video RAM from `addr` (wraps at $FFFF), from the door: no CPU cycle. Throws with Kawari off. |
 
 ## Live A/V (pull)
 
@@ -46,7 +66,7 @@ do not touch `dispatch` or any existing method. `Vec<u8>` / `Vec<i16>` map to Sw
 
 | Method | Signature | Purpose |
 |--------|-----------|---------|
-| `frameBuffer` | `() -> FrameBuffer` | The CURRENT displayed frame at FULL resolution as a palette + index image — the model's canvas, 384×272 PAL or 384×247 NTSC (the same `displayed` buffer `screenshot()` and the scrub thumbnails come from, here full-res + un-palettized). Pull once per video frame and blit. Non-throwing (a pure read). |
+| `frameBuffer` | `() -> FrameBuffer` | The CURRENT displayed frame at FULL resolution: a palette + index image at the model's canvas, 384×272 PAL or 384×247 NTSC, or, while a Kawari VIC-II is on, an RGB image 768 wide (`format`, `rgb`, `xscale`). The same `displayed` buffer `screenshot()` and the scrub thumbnails come from, here full-res. Pull once per video frame, read `format` every time, and blit. Non-throwing (a pure read). |
 | `audioDrain` | `() -> [Int16]` | Drain + return the SID PCM accumulated since the last `audioDrain()` — **mono `Int16`** at `audioSampleRate()` (44100 Hz). Draining EMPTIES the buffer, so repeated calls don't re-deliver. Pull in the AVAudioEngine source callback. The FIRST call installs the SID capture hook + spawns the audio render thread (which constructs reSID once + primes it) and returns empty (no cycles elapsed yet); thereafter each call returns the samples for exactly the cycles run since the previous drain. Rendering is a **continuous persistent-engine render** off a PCM ring (as the daemon's streaming loop does): the render thread holds ONE reSID engine for the whole session, fed by a SID write-ring (emu→render); `audioDrain()` just pops the PCM ring — no per-pull engine reconstruct, so the stream is continuous across drain boundaries (no clicks, no hum). Non-throwing. |
 | `audioSampleRate` | `() -> UInt32` | The runtime's fixed SID sample rate (Hz) — **44100**. Fetch once when configuring the AVAudioEngine format. Every `audioDrain()` sample is mono at this rate. Non-throwing. |
 
@@ -54,8 +74,10 @@ do not touch `dispatch` or any existing method. `Vec<u8>` / `Vec<i16>` map to Sw
 feed AVAudioEngine, fill an `AVAudioPCMBuffer`'s `int16ChannelData` with the returned
 `[Int16]` (or duplicate L=R for a stereo node).
 
-**Frame format**: see `FrameBuffer` below. To draw, for each of `width*height` pixels,
-`i = indices[p]` (0..15) selects RGB `palette[i*3 ..< i*3+3]`.
+**Frame format**: see `FrameBuffer` below. `Indexed`: for each of `width*height` pixels,
+`i = indices[p]` (0..15) selects RGB `palette[i*3 ..< i*3+3]`. `Rgb`: `rgb` holds
+`width*height` RGB triplets; show the frame at `width / xscale` × `height` to keep the
+picture's shape.
 
 ## run / step
 
@@ -308,13 +330,41 @@ reset), `unitJumpers: UInt32` (where the jumpers stand now), `type: String`
 ### Thumbnail
 `id: String`, `cycles: UInt64`, `frame: UInt64`, `pinned: Bool`,
 `width: UInt32`, `height: UInt32`, `palette: String` (b64 RGB),
-`indices: String` (b64 indices)
+`indices: String` (b64 indices), `format: FrameFormat?` (`rgb` for a Kawari picture, else
+`nil`), `rgb: String?` (b64 RGB triplets; `palette` and `indices` are empty then)
 
 ### FrameBuffer (live A/V pull)
-`width: UInt32` (384), `height: UInt32` (272 PAL, 247 NTSC), `palette: Data` (RGB, 16×3 = 48 bytes),
-`indices: Data` (`width*height` bytes, each 0..15 indexing `palette`).
+`width: UInt32` (384; 768 in `Rgb`), `height: UInt32` (272 PAL, 247 NTSC), `palette: Data` (RGB, 16×3 = 48 bytes),
+`indices: Data` (`width*height` bytes, each 0..15 indexing `palette`; empty in `Rgb`),
+`format: FrameFormat` (`indexed` | `rgb`), `xscale: UInt32` (1; 2 in `Rgb`),
+`rgb: Data?` (`width*height` RGB triplets in `Rgb`, else `nil`).
 Full-resolution counterpart of `Thumbnail` — raw `Data`, NOT base64 (in-process pull,
-no JSON). `i = indices[p]` → RGB `palette[i*3 ..< i*3+3]`.
+no JSON). `Indexed`: `i = indices[p]` → RGB `palette[i*3 ..< i*3+3]`. The format changes
+when Kawari is switched or a restore crosses a switch.
+
+### FrameFormat (enum)
+`indexed` (a stock VIC-II, 16 colours) | `rgb` (a Kawari VIC-II, RGB at twice the width).
+
+### Screenshot
+`png: Data`, `format: FrameFormat`, `width: UInt32`, `height: UInt32`.
+
+### KawariImage (enum, input)
+`eeprom` | `flash`.
+
+### KawariImageFile
+`path: String?` (the bound file, or the default location), `isDefault: Bool`, `exists: Bool`,
+`dirty: Bool?` (`nil` with Kawari off).
+
+### KawariImages
+`eeprom: KawariImageFile`, `flash: KawariImageFile`, `generation: UInt64?`.
+
+### KawariStatus
+`enabled: Bool`, `installed: Bool` (the setting; survives a power cycle),
+`frameFormat: FrameFormat`, `images: KawariImages`, `switched: Bool?`,
+`switchedAt: UInt64?` (the cycle), `atPowerOn: Bool?`, and with Kawari on `locked: Bool?`,
+`version: String?`, `variant: String?`, `chip: UInt8?`, `chipName: String?` (the chip
+Kawari runs), `chipWanted: UInt8?`, `chipWantedName: String?` (the chip the EEPROM asks for
+when that model cannot run here; the machine keeps its model, `nil` otherwise).
 
 ### ReverseResult
 `stepsTaken: UInt64`, `pc, a, x, y, sp, p: UInt32`, `cycle: UInt64`,

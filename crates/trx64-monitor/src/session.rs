@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
 
-use crate::observers::{ObsAction, ObsSpec, ObsTrigger, ObserverRegistry};
+use crate::observers::{ObsAction, ObsSpace, ObsSpec, ObsTrigger, ObserverRegistry};
 
 /// Simple numbered breakpoint (debug/break_* methods, numeric IDs).
 pub struct BpEntry {
@@ -87,7 +87,7 @@ pub struct TrapRule {
 }
 
 /// T2.8 — the monitor-shell.ts module-level per-session state, collapsed for the
-/// daemon's single session. `bank_default` = sticky lens for m/d (monitor-shell
+/// daemon's single session. `bank_default` = sticky lens for m/d/wr (monitor-shell
 /// `bankDefaults`, default "cpu"); `mem_cursor`/`disasm_cursor` = the shared
 /// per-session cursors so a bare `m`/`d` follows the latest dump/step
 /// (`memCursors`/`disasmCursors`); `sidefx_on` = side-effect read toggle
@@ -111,7 +111,8 @@ pub struct MonitorState {
     /// Sticky inspect target (= monitor-shell `deviceSel`, default "c64"). When
     /// "drive8" / "drive9" … the read-inspect verbs `r`/`m`/`d` target that 1541's CPU
     /// (read-inspect ONLY — Spec 754 §3.3i); other verbs are blocked with a clear
-    /// message. `device c64|drive<unit>` (or `dev`) flips it.
+    /// message. "coproc" (Spec 927) does the same for the Kawari co-processor.
+    /// `device c64|drive<unit>|coproc` (or `dev`) flips it.
     pub device: String,
     /// Spec 754 §3.3c — modal assemble cursor (= monitor-shell `asmCursors`). When
     /// `Some(addr)` the monitor is in VICE-style `a` assemble mode: EVERY line is an
@@ -220,6 +221,7 @@ pub struct StepClass {
 /// `flow` panel observes is carried; the stepping COMMANDS themselves stay in the
 /// daemon's existing `z`/`n`/`ret` handlers (which already mirror stepInto/
 /// stepOver/runReturn), and call [`FlowTracker::apply`] per single step.
+#[derive(Clone)]
 pub struct FlowTracker {
     /// stepping.ts:146 — the interrupt/trap frame stack (innermost last).
     pub stack: Vec<CpuFlowFrame>,
@@ -344,6 +346,14 @@ pub struct MonitorSession {
     /// Project-supplied on-trap dump rules, keyed by trap PC (last write wins on a
     /// duplicate PC). Empty by default — no built-in engine knowledge.
     pub trap_rules: HashMap<u16, TrapRule>,
+    /// Spec 927 §5.10 — Kawari's co-processor as a debug target: its `bk` breakpoints,
+    /// the policy of its observers (exec/load/store on its bus, `ObsSpace::Coproc`) and of
+    /// the VRAM observers (every source, `ObsSpace::Vram`), both rebuilt from
+    /// `coproc_breakpoints` and `dsl_observers` like `observers`, and its flow tracker.
+    pub coproc_breakpoints: Breakpoints,
+    pub coproc_observers: ObserverRegistry,
+    pub vram_observers: ObserverRegistry,
+    pub coproc_flow: FlowTracker,
 }
 
 impl MonitorSession {
@@ -356,7 +366,80 @@ impl MonitorSession {
             dsl_disabled: HashSet::new(),
             flow: FlowTracker::new(),
             trap_rules: HashMap::new(),
+            coproc_breakpoints: Breakpoints::new(),
+            coproc_observers: ObserverRegistry::with_prefix("coproc "),
+            vram_observers: ObserverRegistry::with_prefix("vram "),
+            coproc_flow: FlowTracker::new(),
         }
+    }
+
+    /// Spec 927 §5.10 — rebuild the co-processor's and the VRAM registries.
+    pub fn sync_coproc_observers(&mut self) {
+        sync_space(ObsSpace::Coproc, &self.coproc_breakpoints, &self.dsl_observers, &self.dsl_disabled, &mut self.coproc_observers);
+        sync_space(ObsSpace::Vram, &Breakpoints::new(), &self.dsl_observers, &self.dsl_disabled, &mut self.vram_observers);
+    }
+
+    /// Spec 927 §5.10 — whether a co-processor breakpoint or observer, or a VRAM watch,
+    /// needs the gated run.
+    pub fn coproc_armed(&self) -> bool {
+        self.coproc_observers.exec_active || self.coproc_observers.access_armed() || self.vram_observers.access_armed()
+    }
+
+    /// Every registry, after an `obs`/`bk` edit.
+    pub fn sync_all_observers(&mut self) {
+        self.sync_observers();
+        self.sync_coproc_observers();
+    }
+
+    /// The registry an observer of `space` lives in.
+    pub fn registry_mut(&mut self, space: ObsSpace) -> &mut ObserverRegistry {
+        match space {
+            ObsSpace::C64 => &mut self.observers,
+            ObsSpace::Coproc => &mut self.coproc_observers,
+            ObsSpace::Vram => &mut self.vram_observers,
+        }
+    }
+
+    pub fn registry(&self, space: ObsSpace) -> &ObserverRegistry {
+        match space {
+            ObsSpace::C64 => &self.observers,
+            ObsSpace::Coproc => &self.coproc_observers,
+            ObsSpace::Vram => &self.vram_observers,
+        }
+    }
+
+    /// Spec 927 §5.10 — the tables the co-processor's run checks, from the two
+    /// registries: its exec breakpoints and exec observers, the load/store watch on its
+    /// bus, the VRAM watch. `None` when nothing is armed.
+    pub fn coproc_debug_tables(&self) -> Option<trx64_core::kawari::CoprocDebug> {
+        use trx64_core::kawari::{CoprocDebug, WATCH_LOAD, WATCH_STORE};
+        let bits = |t: ObsTrigger| if t == ObsTrigger::Store { WATCH_STORE } else { WATCH_LOAD };
+        let mut d = CoprocDebug::default();
+        let cp = self.coproc_observers.list().iter().filter(|o| o.enabled);
+        let exec: Vec<u16> = cp
+            .clone()
+            .filter(|o| o.trigger == ObsTrigger::Exec)
+            .flat_map(|o| o.lo..=o.hi)
+            .collect();
+        if !exec.is_empty() {
+            d.exec = Some(CoprocDebug::exec_table(exec));
+        }
+        let bus: Vec<(u16, u16, u8)> =
+            cp.filter(|o| o.trigger != ObsTrigger::Exec).map(|o| (o.lo, o.hi, bits(o.trigger))).collect();
+        if !bus.is_empty() {
+            d.bus = Some(CoprocDebug::watch_table(bus));
+        }
+        let vram: Vec<(u16, u16, u8)> = self
+            .vram_observers
+            .list()
+            .iter()
+            .filter(|o| o.enabled && o.trigger != ObsTrigger::Exec)
+            .map(|o| (o.lo, o.hi, bits(o.trigger)))
+            .collect();
+        if !vram.is_empty() {
+            d.vram = Some(CoprocDebug::watch_table(vram));
+        }
+        (d.exec.is_some() || d.bus.is_some() || d.vram.is_some()).then_some(d)
     }
 }
 
@@ -410,6 +493,7 @@ pub fn sync_observers(
             ObsAction::Break
         };
         let _ = reg.add(ObsSpec {
+            space: ObsSpace::C64,
             name: e.id.clone(),
             trigger,
             lo,
@@ -435,6 +519,7 @@ pub fn sync_observers(
         }
         let name = format!("bp#{}", e.num);
         let _ = reg.add(ObsSpec {
+            space: ObsSpace::C64,
             name: name.clone(),
             trigger: ObsTrigger::Exec,
             lo: e.pc,
@@ -456,6 +541,11 @@ pub fn sync_observers(
     // bp-derived one (add() replaces by name — DSL is the explicit, richer spec).
     for spec in dsl {
         let name = spec.name.clone();
+        // Spec 927 — the co-processor's and the VRAM observers live in their own
+        // registries (`MonitorSession::sync_coproc_observers`).
+        if spec.space != ObsSpace::C64 {
+            continue;
+        }
         // A DSL observer turned `off` is not re-armed (the c64re Observer.enabled=false).
         if dsl_disabled.contains(&name) {
             continue;
@@ -466,6 +556,44 @@ pub fn sync_observers(
         // restores from `prior` so the count is not lost mid-session.
         if let Some((hits, ignore_left)) = prior.get(&name).copied() {
             reg.set_counts(&name, hits, ignore_left);
+        }
+    }
+}
+
+/// Spec 927 §5.10 — [`sync_observers`] for one of Kawari's spaces: the numbered `bk`
+/// breakpoints as exec breaks, then the DSL observers of that space.
+fn sync_space(
+    space: ObsSpace,
+    bp: &Breakpoints,
+    dsl: &[ObsSpec],
+    dsl_disabled: &HashSet<String>,
+    reg: &mut ObserverRegistry,
+) {
+    let prior: HashMap<String, (u64, u64)> =
+        reg.list().iter().map(|o| (o.name.clone(), (o.hits, o.ignore_left))).collect();
+    reg.clear();
+    for e in bp.entries.iter().filter(|e| e.enabled) {
+        let name = format!("bp#{}", e.num);
+        let _ = reg.add(ObsSpec {
+            space,
+            name: name.clone(),
+            trigger: ObsTrigger::Exec,
+            lo: e.pc,
+            hi: e.pc,
+            cond_src: None,
+            action: ObsAction::Break,
+            log_exprs: None,
+            cmd_src: None,
+            mark_label: None,
+            trace_scope: None,
+        });
+        let (hits, ignore_left) = prior.get(&name).copied().unwrap_or((0, 0));
+        reg.set_counts(&name, hits, ignore_left);
+    }
+    for spec in dsl.iter().filter(|s| s.space == space && !dsl_disabled.contains(&s.name)) {
+        let _ = reg.add(spec.clone());
+        if let Some((hits, ignore_left)) = prior.get(&spec.name).copied() {
+            reg.set_counts(&spec.name, hits, ignore_left);
         }
     }
 }

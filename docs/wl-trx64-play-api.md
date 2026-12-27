@@ -73,7 +73,7 @@ All are JSON-RPC `method`s. `params` shown; omit `session_id` (single machine).
 | method | params | returns / effect |
 |---|---|---|
 | `ping` | — | `{ runtime_version, version, project, idleExit }` — liveness (use for the container healthcheck); `idleExit` as in `daemon/keep_alive` |
-| `daemon/keep_alive` | `{ "seconds": number \| null }` | with `--idle-exit`: hold the daemon at least `seconds` from now, `null` = never end on idle; the request itself resets the idle window. Returns `{ armed, armedSeconds, deadlineMs \| null, keptAliveUntilMs \| null, keptForever, holding: "subscriber"\|"trace"\|null }` (epoch ms; `deadlineMs` null = it will not end: off, kept forever, or held by an A/V subscriber or a recording trace). A plain RPC connection holds nothing — only its requests reset the window. `session/state` carries the same `idleExit` |
+| `daemon/keep_alive` | `{ "seconds": number \| null }` | with `--idle-exit`: hold the daemon at least `seconds` from now, `null` = never end on idle; the request itself resets the idle window. Returns `{ armed, armedSeconds, deadlineMs \| null, keptAliveUntilMs \| null, keptForever, holding: "subscriber"\|"trace"\|"request"\|null }` (epoch ms; `deadlineMs` null = it will not end: off, kept forever, or held by an A/V subscriber or a recording trace). A plain RPC connection holds nothing — only its requests reset the window. A request holds it until it is answered (a `debug/run` that waits longer than the window does not end the daemon under itself); `holding: "request"` names another client's request in progress, never the one asking. `session/state` carries the same `idleExit` |
 | `daemon/shutdown` | — (params ignored) | end the daemon cleanly: stops the run, ends a recording trace like `trace/run/stop` (its `.c64retrace` complete on disk), persists a dirty cartridge and both drives' disks as eject does, replies `{ ok: true, persisted: { cartridge: path \| null, disks: [path…] }, trace: path \| null, exitCode: 0 }`, flushes the reply to the caller's socket, then exits 0 (the caller sees the reply, then the connection close). SIGTERM and SIGINT (on Windows Ctrl-C, Ctrl-Break, console close) and the idle exit run the same exit work once |
 | `session/create` | `{ "model"?: "c64-pal"\|"c64-ntsc"\|…, "exerciser"?: bool }` | attaches/creates the one machine; returns session id + state. With a `model` other than the machine's, switches the machine to it at the next frame boundary (a machine that is off becomes that model at its next power-on). `exerciser: true` declares a CPU/chip exerciser — bytes poked, PC set, run cycle-exact on the CPU-isolated core without VIC, CIA keyboard scan or drive; `false` makes it a C64 again. Nothing else leaves the full machine: loading a PRG, typing or poking through the monitor never does, and a mounted disk or an inserted cartridge keeps even an exerciser on the full machine |
 | `session/state` | — | `{ c64Cycles, runState:"running"\|"paused", powered:bool, noWriteback:bool, scratchDir:string\|null, media:{cart,disk}, cpu:{pc,a,x,y,sp,flags}, vic:{…}, controlOwner, sid:{regs,streaming (an A/V client is subscribed and the machine runs)}, model, videoStandard, chip, cyclesPerLine, linesPerFrame, cyclesPerFrame, cpuHz, frameRate, canvas:{width,height}, … }` — see section 3.1 |
@@ -84,9 +84,14 @@ All are JSON-RPC `method`s. `params` shown; omit `session_id` (single machine).
 | `session/key_up` | `{ "key": "<NAME>" }` | release it |
 | `session/joystick_set` | `{ "port":2, "up":bool, "down":bool, "left":bool, "right":bool, "fire":bool }` | set port-2 joystick lines (omit = false) |
 | `session/joystick_clear` | `{ "port":2 }` | release all lines |
-| `session/screenshot` | — | `{ dataUrl:"data:image/png;base64,…" }` — one PNG at the model's canvas (384×272 PAL, 384×247 NTSC). For a thumbnail; the live view uses BIN_VIC, not this |
+| `session/screenshot` | — | `{ dataUrl:"data:image/png;base64,…" }` — one PNG at the model's canvas (384×272 PAL, 384×247 NTSC; 768 wide with a Kawari VIC-II on). For a thumbnail; the live view uses BIN_VIC, not this |
+| `session/kawari` | `{}` or `{ "on":bool }` | the Kawari VIC-II: `{}` reads its status; `on` switches it in or out at the frame boundary (the machine pauses, runs to raster line 0, switches and runs on; never a power cycle). Reply: the status plus `switched` and `switchedAt` (the cycle), or `atPowerOn` when the machine is off. `images.eeprom` / `images.flash` name each image's file (`path`, `exists`, `default`). `chip`/`chipName` is the chip Kawari runs; an EEPROM whose saved chip selects a model this build cannot run (6567R56A, or 6569R1 without its ROM set) still switches Kawari on, the machine keeps its model, and `chipWanted`/`chipWantedName` name the chip it asked for (null otherwise). The monitor's `kawari on|off` is the same switch. An armed input journal records it (`kind:"kawari"`, `detail.on`) and a replay switches at the same cycle |
+| `session/kawari_images` | `{ eeprom_path?, flash_path?, eeprom_data?, flash_data?, persist?, read? }` | Kawari's EEPROM and flash. With nothing bound each uses its default file, `~/.trx64/kawari/eeprom.bin` / `flash.bin` (beside `~/.trx64/roms`). A missing file is created at switch-on with the current image. A `*_path` binds another file; `null` writes a dirty image back and returns to the default. `*_data` (base64) loads bytes; `read:"eeprom"\|"flash"` returns `data`; `persist:true` writes now. A dirty image is written back once its writes settle. A daemon run with `--scratch` reads and writes only scratch copies, the defaults included |
+| `session/kawari_vram` | `{ addr, length? }` or `{ addr, bytes:[…] }` | read (default 256, at most 4096) or write Kawari's 64 KiB video RAM; the address wraps at $FFFF. The monitor's `vram` lens and `load`/`save`/`bload`/`bsave vram` reach the same RAM |
+| `session/kawari_overlay` | `{ index?, length? }` or `{ index, bytes:[…] }` | Kawari's 256 overlay registers (palette, luma/phase/amplitude, display flags, the co-processor's and the enhanced sprites' registers): read as the port would, without side effects (default all 256), or write from the door (no auto-increment, never saved to the EEPROM). Refused with Kawari off |
+| `session/kawari_coproc` | `{}` | Kawari's co-processor, read-only: `{ enabled, coproc }`, `coproc` null with Kawari off. `a x y s p pc` are the core's raw registers, `state` its microcode state, `inResetSequence`, the CPU_CTRL bits `reset irq nmi hold`, `speed`, `start`, `stalled`, and the bus it drives (`addr`, `write`). For a debugger: `insnPc` is the instruction it is in (between instructions, the next one), `atBoundary` whether it is between instructions, `frozen` whether a monitor stop holds it there, `setPending` whether a monitor register set is still to land, and `next {a,x,y,s,p}` the registers the next instruction sees. Its control registers are overlay registers |
 | `session/close` | — | soft-close (machine + media stay; a later create re-attaches) |
-| `debug/pause` / `debug/run` | `{ cycles?, pace?, wait? }` | freeze / resume. `debug/run` is the one bounded run: `cycles` pauses the machine on exactly that cycle, `pace:"warp"` runs it as fast as possible for the run, `wait:true` returns when it has stopped (`stop: {reason, pc, cycles}`). `session/run { cycles }` is the same run under its old name (as fast as possible), and works while the machine free-runs |
+| `debug/pause` / `debug/run` | `{ cycles?, pace?, wait? }` | freeze / resume. `debug/run` is the one bounded run: `cycles` pauses the machine on exactly that cycle, `pace:"warp"` runs it as fast as possible for the run, `wait:true` returns when it has stopped (`stop: {reason, pc, cycles}`; a stop of Kawari's co-processor also carries `device:"coproc"` and its `coproc` status, and `pc` is the co-processor's). `session/run { cycles }` is the same run under its old name (as fast as possible), and works while the machine free-runs |
 | `session/power` | `{ "op":"off"\|"on" }` | the general switch. **off** stops the machine entirely (use it around a build that replaces the mounted file); **on** boots it back with whatever is registered |
 | `session/set_pacing` | `{ "mode":"realtime"\|"warp"\|"fixed-ratio", "ratio":num }` | how fast the machine runs. `realtime` = the model's own frame rate (~50.12/s PAL, ~59.83/s NTSC; `pal` is accepted as its old name), **`warp`** = as fast as the host allows (measured ~8× on a Mac; less on a NAS, where realtime already costs ~40 % of a core). Reported back in `session/state.pacing` |
 | `session/reset` | `{ "mode":"soft"\|"cold" }` | **soft** = hardware RESET line (RAM + media preserved). **cold** = full power-cycle. Default when `mode` is omitted: **cold** |
@@ -102,6 +107,9 @@ Server **notifications** the consumer may observe (all text, no `id`): `debug/ru
 `av/hello` — sent when a client subscribes to the A/V stream and again whenever the machine's
 model changes: `{ session_id, model, videoStandard, chip, cyclesPerLine, linesPerFrame,
 cyclesPerFrame, cpuHz, frameRate, canvas:{width,height} }` — what the frames that follow are.
+It is sent again when a Kawari VIC-II is switched on or off (or a restore crosses such a
+switch). With Kawari on it also carries `kawari: true` and `vicFmt: 2`, and `canvas` is the
+768-wide RGB canvas; with Kawari off it is exactly the hello above.
 
 ### 3.1 `session/state.media` + `powered` — know what is in the machine
 
@@ -125,6 +133,44 @@ mounting a cart power-cycles, so a consumer that guesses reboots someone else's 
   shared machine a viewer must be able to see that *someone else* engaged warp, otherwise the
   game merely looks broken-fast.
 
+### 3.2 The VIC tools — what drew a pixel
+
+Read-only: they answer from a frozen checkpoint (`vic/inspect/open` captures and pins one) or
+from the live machine (`vic/inspect`), and never move the machine.
+
+| method | params | returns |
+|---|---|---|
+| `vic/inspect` | `{ x?, y? }` (display pixel) | the live VIC: `{ mode, modeName, bank, screen, charset, bitmap, border, background, width, height, pixel }`, `pixel.rgba` the colour at the pixel |
+| `vic/inspect/open` | — | captures and pins a checkpoint: `{ checkpointId, frame, provenance, runState, geometry:{ visible, displayOrigin, cell } }` |
+| `vic/inspect/at` · `vic/inspect/at_capture` | `{ checkpoint_id, x, y }` | `{ node }` — what drew the pixel: `type`, `mode`, `cell`, `colorIndex`, `refs` (each `{ kind, addr, length, value?, bytes?, note? }`). `at` takes a visible-frame pixel, `at_capture` a display pixel (and captures a checkpoint without `checkpoint_id`) |
+| `vic/inspect/region` | `{ checkpoint_id, region:{ x, y, width, height } }` | `{ nodes, ranges }` — the nodes the rectangle shows and the memory ranges they come from |
+| `vic/inspect/origin` | `{ checkpoint_id, x, y }` | `{ node, classification, result, knowledge, medium, search }` — the pixel's bytes matched against the disk in drive 8 |
+| `vic/line_trace` | `{ checkpoint_id, from?, to? }` (raster lines, at most 32) | `{ frame, lines }` — each line cycle by cycle: the VIC's two accesses, BA/AEC, the CPU's access, where the cycle's pixels land in the frame (`fbX`, `fbLine`) |
+| `vic/frame_map` | `{ checkpoint_id, include_cells? }` | the whole frame: `cells` (a bit set per line × cycle, `cellBits` names them), `lines`, `writes` (stores to the VIC), `objects` (what the screen shows, with its memory ranges), `techniques` |
+
+With a Kawari VIC-II (`session/kawari`) every coordinate is the 768-wide frame's: the display
+is 640 × 200, a lores pixel two frame pixels wide (`frame.displayWidth` 640, `frame.kawari`
+names the registers; `vic/inspect` `width` 768, `x` up to 639 and `kawari`; `vic/inspect/open`
+`geometry.canvasScale` 2, `geometry.display`, and `cell` 8 × 8 in 80 columns for the text and
+640 × 200 modes, 16 × 8 in a lores mode, `null` in the other hires modes). Every node carries
+`rgb`, the colour the frame shows there, and a `kawari` block (`unlocked`, `hires`,
+`rgbSource: "frame"|"palette"`). Where a hires mode draws, a node names the mode
+(`kawari_text_80`, `kawari_640x200`, `kawari_320x200x16`, `kawari_640x200x4`,
+`kawari_160x200x16`), its `type` is `kawari_text_cell` or `kawari_bitmap_cell`, and its refs
+carry `space: "vram"` for the VRAM bytes (`vram_matrix`, `vram_attr`, `vram_charset`,
+`vram_bitmap`, `vram_colour`, `vram_sprite_plane`) beside `$D037`/`$D038` and the palette entry
+(`kawari_palette`, `space: "overlay"`); `kawari.data` is the picture's whole VRAM range, the one
+`vic/inspect/origin` hashes (its `memoryRange` then has `space: "vram"`). The live `vic/inspect`
+gives a hires pixel's node as `pixel.node`. A locked Kawari or a lores mode answers as the stock VIC
+does, at x / 2. `vic/line_trace` adds a `kawari` block to each cycle (the hires counters, the
+badline gate, the phi1 and phi2 hires fetches as `{ a, v }` VRAM address and byte, a DMA slot
+with its C64 and VRAM address) and `hiresBadLine` to each line; a DMA slot's phi1 access is
+`kdma`, and `frame.verified` also compares Kawari's RGB frame. `vic/frame_map` adds the cell
+bits `kawariDma`, `hiresFetch`, `hiresBadLine`, per line `hiresBadLine` and `kawariDma`, and an
+object `kind: "kawari"` per run of hires lines with its VRAM ranges (`space: "vram"`); a stock
+display object a hires mode draws over has `hiddenByHires`. With Kawari off every reply is the
+one above.
+
 ---
 
 ## 4. Binary frame formats (byte-exact)
@@ -138,19 +184,41 @@ Payload after the 5-byte envelope:
 
 ```
 offset  size            field
-  0     u16 LE          w      (= 384)
+  0     u16 LE          w      (= 384; 768 with fmt 2)
   2     u16 LE          h      (= 272 PAL, 247 NTSC — the model's canvas; honour it)
-  4     u8              fmt    (= 1, palette-indexed — the only format)
-  5     u8              rsvd   (= 0)
+  4     u8              fmt    (1 = palette-indexed, 2 = RGB24 — read it on every frame)
+  5     u8              fmt 1: rsvd (= 0); fmt 2: xscale (= 2)
   6     u32 LE          cycle  (C64 CPU cycle count, truncated)
+```
+
+**fmt 1 — palette-indexed** (every frame of a stock VIC-II):
+
+```
  10     48 bytes        palette: 16 × (R,G,B), COLODORE order, index 0..15
  58     w*h bytes       indices: one byte per pixel; the LOW NIBBLE (& 0x0F) is the
                         palette index. Row-major, top-left first.
 ```
 
-Decode to RGBA: `rgb = palette[(indices[p] & 0x0F)]`, alpha = 0xFF. Blit onto a
-w×h canvas (`putImageData`). ~50 frames/s at PAL realtime, ~60 on NTSC; latest-frame-wins (drop
-if you can't keep up).
+Decode to RGBA: `rgb = palette[(indices[p] & 0x0F)]`, alpha = 0xFF.
+
+**fmt 2 — RGB24** (every frame while a Kawari VIC-II is on):
+
+```
+ 10     w*h*3 bytes     pixels: R, G, B per pixel. Row-major, top-left first.
+```
+
+The canvas is 768×272 PAL / 768×247 NTSC: the same window as fmt 1, twice as wide, because a
+Kawari draws 16 pixels per cycle. `xscale` = 2 says a pixel is half a lores pixel wide: show the
+frame at `w / xscale` × `h` to keep the picture's shape. The colour is already resolved through
+the Kawari's palette. No palette block.
+
+The stream switches between the two formats at a frame boundary, when Kawari is switched on or
+off or a restore crosses such a switch, and `av/hello` announces it. With Kawari off every
+frame is fmt 1, byte for byte as before, so a client that knows only fmt 1 keeps working as
+long as Kawari stays off; it must skip a frame whose `fmt` it does not know.
+
+Blit onto a w×h canvas (`putImageData`). ~50 frames/s at PAL realtime, ~60 on NTSC;
+latest-frame-wins (drop if you can't keep up).
 
 ### 4.2 BIN_AUDIO (0x02) — one audio chunk
 
@@ -316,7 +384,7 @@ the exact shape an editor embeds.
 **Building a client from scratch (non-JS / custom UI):** section 4 (byte-exact frames) + section 5
 (key names) are the full wire spec; `web/trx64-player.js` is the reference implementation
 to read. The Play loop is: connect WS → `session/create` → `media/mount` → blit BIN_VIC
-frames onto a canvas of the frame's own `w`×`h` (384×272 PAL, 384×247 NTSC) → forward keys as section 5 names.
+frames onto a canvas of the frame's own `w`×`h` (384×272 PAL, 384×247 NTSC; 768 wide in fmt 2) → forward keys as section 5 names.
 
 ---
 
@@ -362,7 +430,8 @@ return `prompt`.
 | CPU + memory state | `r` (registers) · `m <from> [to]` (hex dump) · `d <addr>` (disassemble). No names: every reply carries `spans` (where it printed each address) and `machine` (device + banking) — a consumer that wants names joins them itself |
 | stop / resume / step | `g` (go) · `z` (step) · `si`/`so` (step in/over) · `ret` · `until <addr>` |
 | breakpoints + watches | `bk <addr>` · `watch`/`watch_read`/`watch_write` · `del`/`toggle`/`ignore` |
-| what just happened | `chis` (CPU history from the live ring) · `bt` (backtrace) · `whowrote <addr>` |
+| what just happened | `chis` (CPU history from the live ring) · `bt` (backtrace) · `whowrote <addr>` · `whowrote vram <addr>` (Kawari) |
+| Kawari's co-processor | `device coproc`, then the same verbs act on it (`r`, `z`, `n`, `ret`, `until`, `bk`, `obs`, `d`, `a`, `chis`, `bt`); `device c64` back |
 | analysis | `map` (memory map) · `swimlane [from to]` · `taint <addr>` |
 | media | `crt`/`disk` (status) · `swapcrt` · `eject` |
 | state capture | `dump`/`undump` (`.c64re`) · `ringdump`/`ringload` (whole reverse-debug buffer) |

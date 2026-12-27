@@ -240,7 +240,7 @@ Rule (D/REGISTERS.md "General Notes", registers_ram.vi:1-18):
 - **Fork:**
   - It writes the byte to file offset `reg` at once: one bank, no busy (F:2633-2655). At start it loads 256 bytes of a cfg file into `overlayMem` (F/vicii.c:440-503, "TODO Pick bank here").
   - It also emulates bit-banged M95160 and W25Q16 behind $D034 (F:296-975), with busy ticks.
-  - Bulk flash uses 4 KiB pages "assume efinix" (F:2297-2344). The doc and H/common.vh:71 ("Write and verify 16k block") say 16 KiB, and `FLASH_PAGE_RANGE` is 4 bits.
+  - Bulk flash uses 4 KiB pages "assume efinix" (F:2297-2344). The doc and H/common.vh:71 ("Write and verify 16k block") say 16 KiB, but `FLASH_PAGE_RANGE` is 3:0 in every build (H/common.vh:35/47/59), so the RTL moves 16 × 256 B = 4 KiB too; TRX64 follows the code.
 
 ### 2.8 Model switch, version, CAP, ID
 

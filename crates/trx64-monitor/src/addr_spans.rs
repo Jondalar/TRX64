@@ -3,7 +3,7 @@
 //! TRX64 holds no symbols; C64RE names addresses. It must never find an address by
 //! parsing a formatted text column, so the runtime says where its addresses are: every
 //! `monitor/exec` reply carries `spans` — per line, the column range, the address, its
-//! space (`c64` | `drive8` … `drive11`) and its role (`pc` | `target` | `operand` | `memory`).
+//! space (`c64` | `drive8` … `drive11` | `vram`) and its role (`pc` | `target` | `operand` | `memory`).
 //!
 //! The runtime knows those positions because it formatted them. A formatter wraps an
 //! address it prints in an in-band MARK (private-use code points, never printable
@@ -29,6 +29,9 @@ pub enum Space {
     C64,
     /// A 1541, by the unit it answers to (Spec 871).
     Drive(u8),
+    /// Spec 927 — the Kawari VIC-II's 64 KiB video RAM: the `vram` lens, and the whole
+    /// address space of its co-processor.
+    Vram,
 }
 
 impl Space {
@@ -36,6 +39,7 @@ impl Space {
         match self {
             Space::C64 => "c64",
             Space::Drive(u) => crate::host::Device::Drive(u).name(),
+            Space::Vram => "vram",
         }
     }
 }
@@ -155,6 +159,50 @@ pub fn disasm_line_in(read: impl Fn(u16) -> u8, addr: u16, space: Space, lens: O
     (size, out)
 }
 
+/// Spec 927 §5.10 — one line of Kawari's co-processor: the same columns as
+/// [`disasm_line`], the instruction as the co-processor's core decodes it
+/// (`kawari_cpu::op_info`, undocumented opcodes included), its addresses marked in VRAM.
+pub fn disasm_line_coproc(read: impl Fn(u16) -> u8, addr: u16) -> (u16, String) {
+    let op = read(addr);
+    let info = trx64_core::kawari_cpu::op_info(op);
+    let size = info.len as u16;
+    let b1 = read(addr.wrapping_add(1));
+    let b2 = read(addr.wrapping_add(2));
+    let w = (b1 as u16) | ((b2 as u16) << 8);
+    let (text, at, target): (String, Option<(usize, usize, u16)>, bool) = match info.mode {
+        "imm" => (format!("#${b1:02x}"), None, false),
+        "zp" => (format!("${b1:02x}"), Some((0, 3, b1 as u16)), false),
+        "zpx" => (format!("${b1:02x},x"), Some((0, 3, b1 as u16)), false),
+        "zpy" => (format!("${b1:02x},y"), Some((0, 3, b1 as u16)), false),
+        "abs" => (format!("${w:04x}"), Some((0, 5, w)), matches!(op, 0x20 | 0x4c)),
+        "absx" => (format!("${w:04x},x"), Some((0, 5, w)), false),
+        "absy" => (format!("${w:04x},y"), Some((0, 5, w)), false),
+        "ind" => (format!("(${w:04x})"), Some((1, 6, w)), false),
+        "indx" => (format!("(${b1:02x},x)"), Some((1, 4, b1 as u16)), false),
+        "indy" => (format!("(${b1:02x}),y"), Some((1, 4, b1 as u16)), false),
+        "rel" => {
+            let t = (addr as i32 + 2 + b1 as i8 as i32) as u16;
+            (format!("${t:04x}"), Some((0, 5, t)), true)
+        }
+        _ => (String::new(), None, false),
+    };
+    let bytes: Vec<String> = (0..size).map(|i| format!("{:02x}", read(addr.wrapping_add(i)))).collect();
+    let head = format!("${:04x}  {:<8}  {}", addr, bytes.join(" "), info.mnemonic);
+    let pc = mark(&head[..5], addr, Space::Vram, Role::Pc, None, 1);
+    let head_marked = format!("{pc}{}", &head[5..]);
+    if text.is_empty() {
+        return (size, head_marked);
+    }
+    let text = match at {
+        Some((s, e, a)) => {
+            let role = if target { Role::Target } else { Role::Operand };
+            format!("{}{}{}", &text[..s], mark(&text[s..e], a, Space::Vram, role, None, 1), &text[e..])
+        }
+        None => text,
+    };
+    (size, format!("{head_marked} {text}"))
+}
+
 /// The number of characters a reader sees — marks excluded. For the few formatters that
 /// pad a marked string to a column (`format!("{:<30}")` would count the marks).
 pub fn visible_len(s: &str) -> usize {
@@ -239,6 +287,7 @@ fn parse_meta(meta: &str, line: usize, start: usize, end: usize) -> Option<AddrS
     let role = Role::from_str(it.next()?)?;
     let space = match it.next()? {
         "c64" => Space::C64,
+        "vram" => Space::Vram,
         other => Space::Drive(crate::host::Device::drive_unit(other)?),
     };
     let lens = it.next().filter(|l| !l.is_empty()).map(String::from);

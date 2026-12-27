@@ -22,6 +22,10 @@ cargo run -p trx64-cli --release -- --window
 # an NTSC C64 (`--model c64-ntsc`; also c64-paln) — cockpit, mon, boot and sandbox alike
 cargo run -p trx64-cli --release -- --video ntsc --window
 
+# with a Kawari VIC-II on (the cockpit, mon and boot); its EEPROM and flash live in
+# ~/.trx64/kawari/eeprom.bin and flash.bin unless bound with --kawari-eeprom / --kawari-flash
+cargo run -p trx64-cli --release -- --kawari --window
+
 # one-shot: run a single command, print, exit (scripting / CI)
 cargo run -p trx64-cli --release -- mon "d c000"
 
@@ -115,6 +119,7 @@ filesystem verbs sit behind `!`, like a coding tool's shell escape.
 | `/folder attach <unit> <path> [ultimate\|vice\|sd2iec] [ro] [boot=<file>] [open_us=<N>] [sector_us=<N>]` · `/folder detach <unit>` | put a host folder (or, with `sd2iec`, an SD2IEC: a folder of `.d64`/`.d81` images or one image, read-only) on the bus at unit 8-11, or take it off; a powered drive at that unit refuses, so `/drivepower 8 off` first; a relative path resolves against `!cd`; bare `/folder [unit]` shows the folder devices |
 | `/load <prg>` | load a `.prg` into RAM (no run) |
 | `/warp on\|off` | 8× / real-time pacing (the model's frame rate) |
+| `/kawari [on\|off]` | the Kawari VIC-II: its state, or switch it at the next frame boundary (never a power cycle); the window follows |
 | `/joystick off\|port1\|port2` | route WASD+Space to the joystick (off = type) |
 | `/window` | spawn the native emulator window |
 | `/dump <path>` · `/restore <path>` (`/undump`) | write / load a `.c64re` snapshot |
@@ -130,8 +135,8 @@ The monitor's file shell, re-prefixed with `!`. Paths are rooted at the project 
 |---|---|
 | `!pwd` · `!cd [dir]` · `!ls` (`!dir`) `[dir]` | print / change / list (`!cd` no arg = project dir) |
 | `!mkdir <dir>` · `!rmdir <dir>` | make (recursive) / remove an empty directory |
-| `!load "<f>" [addr]` · `!save "<f>" <a1> <a2>` | PRG load into RAM / save a RAM range as a PRG |
-| `!bload "<f>" <addr>` · `!bsave "<f>" <a1> <a2>` | raw binary load / save (no header) |
+| `!load [vram] "<f>" [addr]` · `!save [vram] "<f>" <a1> <a2>` | PRG load into RAM / save a RAM range as a PRG; `vram` = the Kawari's video RAM |
+| `!bload [vram] "<f>" <addr>` · `!bsave [vram] "<f>" <a1> <a2>` | raw binary load / save (no header); `vram` = the Kawari's video RAM |
 
 Everything else (a bare line) is sent verbatim to the monitor — see
 **[MONITOR.md](../../MONITOR.md)** for the full command reference (disassemble/dump/
@@ -209,7 +214,11 @@ A native window showing the live C64, on the same machine as the cockpit — **p
 window, debug in the cockpit at the same time**.
 
 - **Video** — the VIC framebuffer at the model's canvas (384×272 PAL, 384×247 NTSC), blitted
-  at the model's frame rate (~50 Hz PAL, ~60 Hz NTSC).
+  at the model's frame rate (~50 Hz PAL, ~60 Hz NTSC). With a Kawari VIC-II on (`--kawari`,
+  `/kawari on`) the frame is RGB and 768 pixels wide; the window keeps the picture's shape,
+  opens at 768×544 either way, and when Kawari is switched it follows at once (its minimum
+  becomes 768×544, so every one of the Kawari's pixels is shown). A `boot --render`
+  screenshot is 768×544 PAL either way.
 - **Audio** — the runtime's persistent reSID engine, drained per frame into a ring and
   played via cpal (pre-roll + governor, underrun = silence; mirrors the SwiftUI app's
   AudioOutput).

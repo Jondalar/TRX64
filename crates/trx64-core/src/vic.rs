@@ -145,9 +145,28 @@ pub struct VicMemView<'a> {
     /// the window (= VICE's non-NULL `ultimax_romh_phi1_ptr`). `None` on every ordinary
     /// machine, which is the condition the whole ultimax branch is gated on.
     pub romh: Option<&'a [u8]>,
+    /// Spec 927 — the machine's Kawari, when it has one; `None` on every stock machine.
+    /// The VIC reads its video RAM in a phi1 slot that carries a VRAM→DRAM transfer
+    /// (`KawariDmaPort`), and its registers for the picture (part B2: the hires fetch,
+    /// the badline gate, the enhanced sprites, the draw — `kawari::video`).
+    pub kawari: Option<&'a crate::kawari::Kawari>,
 }
 
 impl<'a> VicMemView<'a> {
+    /// Spec 927 — whether a VIC phi1 access at `addr` (14 bits, bank added) reaches RAM:
+    /// the same decode as [`vic_phi1`](Self::vic_phi1), asked for the write a Kawari
+    /// VRAM→DRAM transfer makes. Character ROM (banks 0/2, $1000-$1FFF) and an ultimax
+    /// cartridge's ROMH ($3000-$3FFF of each bank) take no write: the VIC drives R/W
+    /// low itself (`rw_ctl`, vicii.v:900-912), and the PLA selects a ROM there.
+    #[inline]
+    pub fn vic_phi1_is_ram(&self, addr: u16) -> bool {
+        let a = addr.wrapping_add(self.vbank);
+        if self.romh.is_some() {
+            return (a & 0x3fff) < 0x3000;
+        }
+        !((a & 0x7000) == 0x1000 && self.char_rom.is_some())
+    }
+
     /// PORT OF: vicii-fetch.c:50 fetch_phi1 (= fetch_phi2 — identical C64 wiring).
     /// `addr = ((addr + vbank) & $FFFF) | 0`; CHARGEN overlay when
     /// `(addr & $7000) == $1000` (banks 0 + 2). Else RAM.
@@ -201,7 +220,7 @@ impl VicMemView<'static> {
     /// A view returning 0 for every read (no char ROM, flat zero colour RAM).
     #[inline]
     pub fn null() -> Self {
-        VicMemView { ram: &ZERO_RAM, char_rom: None, color_ram: &ZERO_RAM[..0x400], vbank: 0, romh: None }
+        VicMemView { ram: &ZERO_RAM, char_rom: None, color_ram: &ZERO_RAM[..0x400], vbank: 0, romh: None, kawari: None }
     }
 }
 
@@ -1186,6 +1205,35 @@ pub fn u64_menu_as_d031(prefer: u8) -> u8 {
 }
 
 
+/// Spec 927 — the VIC's side of a Kawari DRAM↔VRAM transfer (H/registers_common.vi:
+/// 2035-2073, H/addressgen.v:195-252). Kawari arms it; the VIC, in each phi1 slot the RTL
+/// gives the transfer — an idle slot (`VIC_LI`) or a g-access slot while the matrix is
+/// idle (`VIC_LG && idle`) — puts `addr` (14 bits) on its own bus instead of the idle
+/// address, and records what the slot moved. Kawari consumes the record after the tick.
+///
+/// Lives in the VIC because the slot IS the VIC's fetch: the byte a DRAM→VRAM slot
+/// reads is the byte the VIC's fetch latch sees, and the byte a VRAM→DRAM slot drives
+/// is what the idle g-access shows. Disarmed it costs one test in the two idle fetches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KawariDmaPort {
+    /// A transfer has bytes left. Set and cleared by Kawari.
+    pub armed: bool,
+    /// VRAM→DRAM (`video_ram_copy_dir` = 1); else DRAM→VRAM.
+    pub to_dram: bool,
+    /// `dma_addr`; only bits 13:0 reach the VIC's bus, CIA2 gives the bank.
+    pub addr: u16,
+    /// `video_ram_copy_src`, the VRAM byte a VRAM→DRAM slot drives.
+    pub src: u16,
+    /// Set by the VIC when this cycle's phi1 slot carried a transfer.
+    pub hit: bool,
+    /// The byte the slot moved.
+    pub data: u8,
+    /// The C64 address the slot reached (bank + 14 bits).
+    pub abs: u16,
+    /// Whether the PLA selects RAM at `abs` for a VIC access.
+    pub ram: bool,
+}
+
 /// VERBATIM per-cycle VIC-II state. Field names follow VICE's `vicii` struct
 /// (viciitypes.h). The public fields used by render.rs / vsf.rs / the daemon
 /// (`regs`, `raster_line`, `raster_cycle`, `raster_irq_line`, `allow_bad_lines`,
@@ -1276,7 +1324,8 @@ pub struct VicII {
     /// Start-of-frame latch (vicii.start_of_frame).
     pub start_of_frame: bool,
 
-    /// IRQ latch register (vicii.irq_status) — bits 0..3 + bit7 summary.
+    /// IRQ latch register (vicii.irq_status) — bits 0..3 + bit7 summary; bit 4 is
+    /// Kawari's IDMA (spec 927), never set on a stock VIC.
     pub irq_status: u8,
     /// Raster compare line (vicii.raster_irq_line) — 9-bit.
     pub raster_irq_line: u16,
@@ -1438,6 +1487,13 @@ pub struct VicII {
     /// The glue logic between CIA2 port A and the VIC bank (`c64gluelogic.c`); its type is
     /// the model row's (`glue.rs`). VICE keeps `vbank_phi1/2` here too.
     pub glue: crate::glue::GlueLogic,
+    /// Spec 927 — the Kawari DRAM↔VRAM slot hook. Disarmed on every stock machine.
+    pub kawari_dma: KawariDmaPort,
+    /// Spec 927 B2 — Kawari's picture state (hires counters, fetch latches, pixel pipe,
+    /// sprite planes, palette latch, the 1040-wide RGB frames). `None` on every stock
+    /// machine, and then every hook below is one untaken branch; `Kawari::attach` puts
+    /// it here.
+    pub kw: Option<Box<crate::kawari::video::KawariVideo>>,
 }
 
 impl Default for VicII {
@@ -1581,6 +1637,8 @@ impl VicII {
             frame: 0,
             irq_line: false,
             ba_low_flag: false,
+            kawari_dma: KawariDmaPort::default(),
+            kw: None,
             last_steal_on_bus: 0,
             // Per-cycle fetch results.
             gbuf: 0,
@@ -1869,7 +1927,7 @@ impl VicII {
     /// the output line level (irq_line) from irq_status & regs[0x1a]. The
     /// `maincpu_set_irq` host call is replaced by latching `irq_line`, which the
     /// full-machine run loop samples into the CPU's INT_SRC_VIC each boundary.
-    fn vicii_irq_set_line(&mut self) {
+    pub(crate) fn vicii_irq_set_line(&mut self) {
         if self.irq_status & self.regs[R_IRQ_MASK as usize] != 0 {
             self.irq_status |= 0x80;
             self.irq_line = true;
@@ -1910,9 +1968,16 @@ impl VicII {
     // =========================================================================
 
     /// PORT OF: vicii-cycle.c:51 check_badline.
+    ///
+    /// Spec 927 — with a Kawari the badline also needs `!hires_enabled ||
+    /// hires_allow_bad` (H/vicii.v:562), and the matrix leaves idle only on a badline
+    /// (H/matrix.v:80-83): with hires on and badlines not allowed the VIC steals nothing
+    /// and stays idle. The fork clears idle on the YSCROLL match alone [927 §6.1.9].
     #[inline]
-    fn check_badline(&mut self) {
-        if (self.raster_line & 7) == self.ysmooth as u16 {
+    fn check_badline(&mut self, mem: &VicMemView) {
+        if (self.raster_line & 7) == self.ysmooth as u16
+            && mem.kawari.is_none_or(|k| k.legacy_badline_allowed())
+        {
             self.bad_line = true;
             self.idle_state = false;
         } else {
@@ -2012,6 +2077,13 @@ impl VicII {
         // complete at its vsync line, not here (see `vicii_cycle_end_of_line`).
         if !self.window.wraps() {
             std::mem::swap(&mut self.dbuf, &mut self.displayed);
+            if let Some(kw) = self.kw.as_deref_mut() {
+                kw.swap_frames();
+            }
+        }
+        // Spec 927 B2 — Kawari's counters restart and its blink counter steps.
+        if let Some(kw) = self.kw.as_deref_mut() {
+            kw.start_of_frame();
         }
         // light_pen.triggered = 0 / retrigger — deferred (light pen not modeled).
     }
@@ -2026,6 +2098,9 @@ impl VicII {
         if let Some(vsync) = self.window.vsync_line() {
             if self.raster_line + 1 == vsync {
                 std::mem::swap(&mut self.dbuf, &mut self.displayed);
+                if let Some(kw) = self.kw.as_deref_mut() {
+                    kw.swap_frames();
+                }
             }
         }
         if self.raster_line == self.screen_height - 1 {
@@ -2127,6 +2202,19 @@ impl VicII {
         // vicii-cycle.c:402 cycle_phi1_fetch — the Phi1 fetch: graphics/idle-gfx
         // (→ gbuf), sprite pointer/data (→ sprite[].pointer/data), refresh, or idle.
         // Stores last_read_phi1 + advances the vc/vmli/mc counters.
+        // Spec 927 B2 — Kawari's phi1 hires fetch, cycles 15..=54 (F/vicii-cycle.c:151;
+        // H/hires_addressgen.v: cycle 14 phi2 … cycle 54 phi1), before the VIC's own.
+        if let Some(k) = mem.kawari {
+            if (15..=54).contains(&self.raster_cycle) {
+                let d018 = self.regs[R_MEM_PTR as usize];
+                if REC && self.line_rec.is_some() {
+                    self.line_rec_kw_fetch(k, 1, d018);
+                }
+                if let Some(kw) = self.kw.as_deref_mut() {
+                    kw.fetch(k, 1, d018);
+                }
+            }
+        }
         self.cycle_phi1_fetch(self.cycle_flags, mem);
 
         // vicii-cycle.c:405 check_hborder.
@@ -2140,7 +2228,7 @@ impl VicII {
         // vicii-cycle.c:411 vicii_draw_cycle — the per-cycle pixel + sprite draw.
         // Writes 8 pixels into `dbuf` and accumulates sprite collisions. Uses
         // `cycle_flags_pipe` (the PREVIOUS cycle's flags) — the draw lags one cycle.
-        crate::vic_draw::vicii_draw_cycle(self);
+        crate::vic_draw::vicii_draw_cycle(self, mem.kawari);
 
         // vicii-cycle.c:414-425 — collision-register clear initiated by $d01e/$d01f.
         match self.clear_collisions {
@@ -2223,7 +2311,7 @@ impl VicII {
         }
         // vicii-cycle.c:529-531 — badline check.
         if self.allow_bad_lines {
-            self.check_badline();
+            self.check_badline(mem);
         }
         // vicii-cycle.c:534-538 VSP bug — disabled (vsp_bug_enabled=0), no effect.
 
@@ -2244,6 +2332,14 @@ impl VicII {
             if !self.idle_state || self.bad_line {
                 self.rc = (self.rc + 1) & 0x7;
                 self.idle_state = false;
+            }
+        }
+        // Spec 927 B2 — Kawari's hires matrix counters (H/hires_matrix.v; F/vicii-cycle.c
+        // `vicii_cycle`): `hires_badline`, VC at cycle 13, RC/idle at cycle 57.
+        if mem.kawari.is_some() {
+            let (line, ys, cyc) = (self.raster_line, self.ysmooth, self.raster_cycle);
+            if let Some(kw) = self.kw.as_deref_mut() {
+                kw.line_logic(line, ys, cyc);
             }
         }
 
@@ -2271,6 +2367,18 @@ impl VicII {
         if self.bad_line && cycle_may_fetch_c(self.cycle_flags) {
             self.vicii_fetch_matrix(mem);
         }
+        // Spec 927 B2 — Kawari's phi2 hires fetch, cycles 14..=53 (F/vicii-cycle.c:191).
+        if let Some(k) = mem.kawari {
+            if (14..=53).contains(&self.raster_cycle) {
+                let d018 = self.regs[R_MEM_PTR as usize];
+                if REC && self.line_rec.is_some() {
+                    self.line_rec_kw_fetch(k, 0, d018);
+                }
+                if let Some(kw) = self.kw.as_deref_mut() {
+                    kw.fetch(k, 0, d018);
+                }
+            }
+        }
 
         // vicii-cycle.c:605 — clear internal Phi2 bus.
         self.last_bus_phi2 = 0xff;
@@ -2282,7 +2390,7 @@ impl VicII {
         // first via `&= ~MAINCPU_BA_LOW_VICII`, then OR's this).
         self.ba_low_flag = ba_low;
         if REC && self.line_rec.is_some() {
-            self.line_rec_cycle(ba_low, mem.vbank);
+            self.line_rec_cycle(ba_low, mem.vbank, mem.kawari);
         }
         ba_low
     }
@@ -2371,10 +2479,29 @@ impl VicII {
         Phi1Access { kind: Phi1Kind::Idle, sprite: 0, addr: 0x3fff, ..Default::default() }
     }
 
+    /// Spec 927 — before a Kawari hires fetch (`phase` 0 = phi2, 1 = phi1): the VRAM
+    /// addresses it is about to read, from the counters before it steps them, and the
+    /// bytes there (nothing writes VRAM inside the tick: the engines run after it).
+    #[cold]
+    #[inline(never)]
+    fn line_rec_kw_fetch(&mut self, k: &crate::kawari::Kawari, phase: usize, d018: u8) {
+        let Some(kw) = self.kw.as_deref() else { return };
+        let a = kw.fetch_addrs(k, d018);
+        let at = |x: u16| (x, k.vram[x as usize]);
+        let f = crate::vic_line_trace::KwFetch {
+            color: a.color.map(at),
+            matrix: (k.hires_mode == 0).then(|| at(a.char_ptr)),
+            pixel: a.pixel.map(at),
+        };
+        if let Some(rec) = self.line_rec.as_deref_mut() {
+            rec.pending_kw[phase] = Some(f);
+        }
+    }
+
     /// End of the tick: the whole cycle.
     #[cold]
     #[inline(never)]
-    fn line_rec_cycle(&mut self, ba_low: bool, vbank: u16) {
+    fn line_rec_cycle(&mut self, ba_low: bool, vbank: u16, kawari: Option<&crate::kawari::Kawari>) {
         use crate::vic_line_trace::{Phi2Kind, VicCycle};
         let Some(p1) = self.line_rec.as_deref().map(|r| r.pending_phi1) else { return };
         let abs = |a: u16| a.wrapping_add(vbank);
@@ -2386,15 +2513,23 @@ impl VicII {
             mc[i] = self.sprite[i].mc;
             mcbase[i] = self.sprite[i].mcbase;
         }
+        // Spec 927 — a Kawari DMA slot took this cycle's phi1 access: the bus carried the
+        // transfer's address, not the idle one `phi1_access` named.
+        let dma = self.kawari_dma;
+        let (p1_kind, p1_addr) = if kawari.is_some() && dma.hit {
+            (crate::vic_line_trace::Phi1Kind::KawariDma, dma.abs.wrapping_sub(vbank))
+        } else {
+            (p1.kind, p1.addr)
+        };
         let rec = VicCycle {
             clk: 0,
             line,
             raster: self.raster_line,
             cycle: self.raster_cycle as u8 + 1,
-            phi1: p1.kind,
+            phi1: p1_kind,
             phi1_sprite: p1.sprite,
-            phi1_addr: abs(p1.addr),
-            phi1_rom: (abs(p1.addr) & 0x7000) == 0x1000,
+            phi1_addr: abs(p1_addr),
+            phi1_rom: (abs(p1_addr) & 0x7000) == 0x1000,
             phi1_data: self.last_read_phi1,
             phi2: if c_access { Phi2Kind::Matrix } else { Phi2Kind::Cpu },
             phi2_sprite: 0,
@@ -2448,11 +2583,44 @@ impl VicII {
                 y_expand: self.regs[0x17],
             }
         });
+        // Spec 927 — Kawari's half of the cycle: the hires counters as the tick left them,
+        // the two hires fetches, the badline gate's inputs and the DMA slot.
+        let kw_rec = match (kawari, self.kw.as_deref()) {
+            (Some(k), Some(kw)) => Some(crate::vic_line_trace::KwCycle {
+                clk: 0,
+                fetch: [None, None],
+                unlocked: k.activated,
+                video_mode1: k.video_mode1(),
+                video_mode2: k.video_mode2(),
+                hires_badline: kw.hires_badline,
+                badline_hist: kw.badline_hist,
+                vc: kw.hires_vc,
+                vcbase: kw.hires_vcbase,
+                fvc: kw.hires_fvc,
+                rc: kw.hires_rc,
+                idle: kw.hires_idle,
+                dma: dma.hit.then(|| crate::vic_line_trace::KwDma {
+                    to_dram: dma.to_dram,
+                    c64: dma.abs,
+                    vram: if dma.to_dram { dma.src } else { k.copy_dst },
+                    data: dma.data,
+                    ram: dma.ram,
+                }),
+            }),
+            _ => None,
+        };
         if let Some(r) = self.line_rec.as_deref_mut() {
             r.push(rec);
             if let Some(mut ls) = sprites {
                 ls.clk = r.clk;
                 r.lines.push(ls);
+            }
+            if let Some(mut kc) = kw_rec {
+                kc.clk = r.clk;
+                kc.fetch = [r.pending_kw[0].take(), r.pending_kw[1].take()];
+                if r.kw_cycles.len() < crate::vic_line_trace::MAX_RECORDS {
+                    r.kw_cycles.push(kc);
+                }
             }
         }
     }
@@ -2539,6 +2707,7 @@ impl VicII {
     #[inline]
     fn sprite_dma_cycle_0(&mut self, i: usize, mem: &VicMemView) {
         let mut sprdata = self.last_bus_phi2 as u32;
+        let mc = self.sprite[i].mc;
         if self.sprite_dma & (1 << i) != 0 {
             if self.prefetch_cycles == 0 {
                 let addr =
@@ -2546,6 +2715,9 @@ impl VicII {
                 sprdata = mem.vic_phi2(addr) as u32;
             }
             self.sprite[i].mc = (self.sprite[i].mc + 1) & 0x3f;
+        }
+        if let Some(k) = mem.kawari {
+            sprdata = self.kawari_sprite_planes(k, i, 16, mc, sprdata as u8) as u32;
         }
         self.sprite[i].data &= 0x00ffff;
         self.sprite[i].data |= sprdata << 16;
@@ -2555,6 +2727,7 @@ impl VicII {
     #[inline]
     fn sprite_dma_cycle_2(&mut self, i: usize, mem: &VicMemView) {
         let mut sprdata = self.last_bus_phi2 as u32;
+        let mc = self.sprite[i].mc;
         if self.sprite_dma & (1 << i) != 0 {
             if self.prefetch_cycles == 0 {
                 let addr =
@@ -2562,6 +2735,9 @@ impl VicII {
                 sprdata = mem.vic_phi2(addr) as u32;
             }
             self.sprite[i].mc = (self.sprite[i].mc + 1) & 0x3f;
+        }
+        if let Some(k) = mem.kawari {
+            sprdata = self.kawari_sprite_planes(k, i, 0, mc, sprdata as u8) as u32;
         }
         self.sprite[i].data &= 0xffff00;
         self.sprite[i].data |= sprdata;
@@ -2574,6 +2750,12 @@ impl VicII {
         if cycle_is_fetch_g(cycle_flags) {
             self.last_read_phi1 = if !self.idle_state {
                 self.vicii_fetch_graphics(mem)
+            } else if self.kawari_dma.armed {
+                // Spec 927 — `VIC_LG && idle`: the idle g-access carries the transfer
+                // (H/addressgen.v:195-203), and the g-data latch takes its byte.
+                let data = self.kawari_dma_slot(mem);
+                self.gbuf = data;
+                data
             } else {
                 self.vicii_fetch_idle_gfx(mem)
             };
@@ -2593,7 +2775,33 @@ impl VicII {
             self.last_read_phi1 = self.vicii_fetch_refresh(mem);
             return;
         }
+        if self.kawari_dma.armed {
+            // Spec 927 — `VIC_LI`: the idle slot carries the transfer (H/addressgen.v:248-252).
+            self.last_read_phi1 = self.kawari_dma_slot(mem);
+            return;
+        }
         self.last_read_phi1 = mem.vic_phi1(0x3fff); // vicii_fetch_idle.
+    }
+
+    /// Spec 927 — one Kawari transfer slot. DRAM→VRAM: the VIC reads `addr` through its
+    /// own view (bank, character ROM, ultimax ROMH all apply, H/addressgen.v puts only
+    /// `dma_addr[13:0]` out). VRAM→DRAM: Kawari drives the VRAM byte onto the data bus
+    /// (`dbo <= video_ram_data_out_a`, `rw_ctl <= 1`) and the PLA decides whether DRAM
+    /// takes it — recorded here, written by Kawari after the tick.
+    #[cold]
+    fn kawari_dma_slot(&mut self, mem: &VicMemView) -> u8 {
+        let p = &mut self.kawari_dma;
+        let a14 = p.addr & 0x3fff;
+        let data = if p.to_dram {
+            mem.kawari.map(|k| k.vram[p.src as usize]).unwrap_or(0xff)
+        } else {
+            mem.vic_phi1(a14)
+        };
+        p.hit = true;
+        p.data = data;
+        p.abs = a14.wrapping_add(mem.vbank);
+        p.ram = mem.vic_phi1_is_ram(a14);
+        data
     }
 
     /// PORT OF: vicii-fetch.c:203 vicii_fetch_refresh.
@@ -2677,6 +2885,7 @@ impl VicII {
     #[inline]
     fn vicii_fetch_sprite_dma_1(&mut self, i: usize, mem: &VicMemView) -> u8 {
         let sprdata: u32;
+        let mc = self.sprite[i].mc;
         if self.sprite_dma & (1 << i) != 0 {
             let addr =
                 ((self.sprite[i].pointer as u16) << 6).wrapping_add(self.sprite[i].mc as u16);
@@ -2685,9 +2894,29 @@ impl VicII {
         } else {
             sprdata = mem.vic_phi1(0x3fff) as u32; // vicii_fetch_idle.
         }
+        // Spec 927 B2 — the bus carries the DRAM byte; the shift register the OR of the
+        // enhanced sprite's planes.
+        let shifted = match mem.kawari {
+            Some(k) => self.kawari_sprite_planes(k, i, 8, mc, sprdata as u8) as u32,
+            None => sprdata,
+        };
         self.sprite[i].data &= 0xff00ff;
-        self.sprite[i].data |= sprdata << 8;
+        self.sprite[i].data |= shifted << 8;
         sprdata as u8
+    }
+
+    /// Spec 927 B2 — an enhanced sprite's extra planes at one of its data accesses
+    /// (`kawari::video::KawariVideo::sprite_plane_fetch`). `mc` is the counter before
+    /// the access stepped it.
+    #[cold]
+    fn kawari_sprite_planes(&mut self, k: &crate::kawari::Kawari, i: usize, shift: u32, mc: u8, sprdata: u8) -> u8 {
+        let dma = self.sprite_dma & (1 << i) != 0;
+        let mc_bit = self.regs[0x1c] & (1 << i) != 0;
+        let pointer = self.sprite[i].pointer;
+        match self.kw.as_deref_mut() {
+            Some(kw) => kw.sprite_plane_fetch(k, i, shift, dma, mc_bit, pointer, mc, sprdata),
+            None => sprdata,
+        }
     }
 
     /// PORT OF: vicii-fetch.c:192 vicii_fetch_matrix — the Phi2 c-access. Stores
@@ -2749,6 +2978,14 @@ impl VicII {
 
     /// `steal_cycles` over `tick_g::<REC>` (Spec 859).
     pub fn steal_cycles_g<const REC: bool>(&mut self, mem: &VicMemView) -> u32 {
+        self.steal_loop(|v| v.tick_g::<REC>(mem))
+    }
+
+    /// The steal loop of [`steal_cycles_g`](Self::steal_cycles_g) over a caller's cycle:
+    /// `cycle` ticks the VIC one cycle and returns its BA. Spec 927: a machine with a
+    /// Kawari runs Kawari's cycle beside each VIC tick, which needs the RAM the view
+    /// borrows, so the bus supplies the whole cycle and this keeps the one loop.
+    pub fn steal_loop(&mut self, mut cycle: impl FnMut(&mut VicII) -> bool) -> u32 {
         if !self.ba_low_flag {
             return 0;
         }
@@ -2757,7 +2994,7 @@ impl VicII {
         loop {
             // VICE order: maincpu_clk++ (the caller folds `stolen` into clk) THEN
             // vicii_cycle(). Each tick() is one stolen cycle that re-samples BA.
-            let ba = self.tick_g::<REC>(mem);
+            let ba = cycle(self);
             stolen += 1;
             // Spec 850 — AEC follows BA down three cycles late (`prefetch_cycles`), and
             // comes back up with it. While it is high the CPU still drives the address.
@@ -3193,6 +3430,40 @@ impl VicII {
     }
 }
 
+impl VicII {
+    // =========================================================================
+    // SECTION — Spec 927: Kawari's IDMA/EDMA, bit 4 of $D019/$D01A.
+    //
+    // The bits live in the VIC's own latch and mask (`irq_status` / `regs[0x1a]`), so
+    // the IRQ line and the summary bit 7 come out of `vicii_irq_set_line` unchanged, as
+    // H/vicii.v:611-615 ORs `idma & edma` into `irq`. On a stock machine bit 4 is never
+    // set (`write_reg` masks both to the low nibble), so nothing here runs.
+    // =========================================================================
+
+    /// An engine finished: `idma <= TRUE` (H/registers_common.vi:2010-2073, 2300).
+    pub fn kawari_idma_set(&mut self) {
+        self.irq_status |= 0x10;
+        self.vicii_irq_set_line();
+    }
+
+    /// The bit-4 half of a `$D019` / `$D01A` store. Taken locked or not:
+    /// `idma_clr <= wd[4]` and `edma <= wd[4]` have no lock term (H/registers_common.vi:
+    /// 1743, 1752); the fork masks them while locked, the RTL does not (inventory §6.1.12).
+    pub fn kawari_irq_store(&mut self, reg: u8, value: u8) {
+        match reg & 0x3f {
+            0x19 if value & 0x10 != 0 => self.irq_status &= !0x10,
+            0x1a => self.regs[0x1a] = (self.regs[0x1a] & 0x0f) | (value & 0x10),
+            _ => return,
+        }
+        self.vicii_irq_set_line();
+    }
+
+    /// IDMA and EDMA as the latch and mask hold them.
+    pub fn kawari_irq_bits(&self) -> (bool, bool) {
+        (self.irq_status & 0x10 != 0, self.regs[0x1a] & 0x10 != 0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3229,6 +3500,7 @@ mod tests {
             color_ram: &ram[0xd800..0xdc00],
             vbank: 0,
             romh: Some(&romh),
+            kawari: None,
         };
         assert_eq!(v.vic_phi1(0x3000), 0xbb, "the window starts at the cart's $F000");
         assert_eq!(v.vic_phi1(0x3fff), 0xcc);
@@ -3250,6 +3522,7 @@ mod tests {
                 color_ram: &ram[0xd800..0xdc00],
                 vbank: bank * 0x4000,
                 romh: Some(&romh),
+                kawari: None,
             };
             assert_eq!(v.vic_phi1(0x3234), 0x77, "bank {bank} reaches the cart too");
         }
@@ -3272,6 +3545,7 @@ mod tests {
             color_ram: &ram[0xd800..0xdc00],
             vbank: 0,
             romh: None,
+            kawari: None,
         };
         assert_eq!(plain.vic_phi1(0x1000), 0x99, "an ordinary C64 sees CHARGEN here");
 
@@ -3291,6 +3565,7 @@ mod tests {
             color_ram: &ram[0xd800..0xdc00],
             vbank: 0,
             romh: None,
+            kawari: None,
         };
         assert_eq!(v.vic_phi1(0x1000), 0x99, "CHARGEN in banks 0 and 2");
         assert_eq!(v.vic_phi1(0x9000), 0x99);

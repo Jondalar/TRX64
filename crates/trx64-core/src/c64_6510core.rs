@@ -568,10 +568,11 @@ pub trait C64Core6510Bus {
     /// a PHI2 bus cycle), [`TURBO_ACCESS_IO12`] (IO1/IO2 — a bus cycle with a longer lead),
     /// [`TURBO_ACCESS_FAST`] (VIC, colour RAM — the turbo clock; a read needs two usable
     /// slots, see [`turbo_short_cycles`]) or [`TURBO_ACCESS_SID`] (as fast, its writes
-    /// too). Asked only while the divider is above one. Default: memory,
-    /// which is every bus but the full machine's.
+    /// too). `write` is the access's direction: a Kawari's registers are bus cycles for
+    /// some writes only (`full_sc.rs`). Asked only while the divider is above one.
+    /// Default: memory, which is every bus but the full machine's.
     #[inline]
-    fn turbo_access_kind(&self, _addr: u16) -> u8 {
+    fn turbo_access_kind(&self, _addr: u16, _write: bool) -> u8 {
         TURBO_ACCESS_MEMORY
     }
     /// PORT OF: mainc64cpu.c:372-380 STORE (raw write tab). reu_dma($ff00) hook
@@ -1118,7 +1119,7 @@ impl<'a, B: C64Core6510Bus> Exec<'a, B> {
     /// Hold the CPU until its access to `a` may happen, at turbo. See above.
     #[inline(never)]
     fn turbo_access_wait(&mut self, a: u16, write: bool) {
-        let kind = self.bus.turbo_access_kind(a);
+        let kind = self.bus.turbo_access_kind(a, write);
         let lead63 = match (kind, write) {
             (TURBO_ACCESS_BUS, false) => 1,
             (TURBO_ACCESS_BUS, true) => 12,

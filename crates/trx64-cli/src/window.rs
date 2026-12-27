@@ -16,11 +16,12 @@
 //! window lazily. No window exists until `window` is invoked (or `--window` requests
 //! one at launch). `UiToMain::Quit` → `UserEvent::Quit` exits the loop.
 //!
-//! VIDEO: per redraw, pull the palette+index frame (`pull_frame_buffer` — the model's
-//! canvas, 384×272 PAL, 384×247 NTSC),
-//! expand through the 16-colour LUT → RGBA(0RGB u32) → softbuffer blit, scaled to the
-//! window, once per frame at the model's rate (~50 Hz PAL, ~60 Hz NTSC) via
-//! `ControlFlow::WaitUntil`.
+//! VIDEO: per redraw, pull the frame (`pull_frame_buffer`): a palette+index frame at the
+//! model's canvas (384×272 PAL, 384×247 NTSC), expanded through the 16-colour LUT, or with
+//! a Kawari VIC-II on an RGB frame twice as wide (768×272 / 768×247, spec 927), taken as it
+//! is → 0RGB u32 → softbuffer blit, scaled to the window, once per frame at the model's
+//! rate (~50 Hz PAL, ~60 Hz NTSC) via `ControlFlow::WaitUntil`. The window holds the
+//! picture's shape in both formats and follows a switch at runtime ([`frame_geometry`]).
 //! INPUT: host keyboard → c64re matrix ids (`session/key_down`/`key_up`); arrows +
 //! space/lalt → joystick port 2 (`session/joystick_*`).
 
@@ -98,11 +99,42 @@ pub fn main_thread_loop(engine: &Engine, rx: Receiver<UiToMain>, open_at_launch:
     }
 }
 
-/// The displayed canvas of the machine's model (384×272 PAL, 384×247 NTSC); the window
-/// opens at 2× it and keeps its shape.
-fn model_canvas(engine: &Engine) -> (u32, u32) {
-    let w = &trx64_daemon::machine_model(engine.shared_state()).window;
-    (w.width() as u32, w.height() as u32)
+/// The canvas the machine's frames arrive at and how many canvas pixels make one lores pixel
+/// across: the model's canvas (384×272 PAL, 384×247 NTSC) and 1, or with a Kawari VIC-II on
+/// the 768-wide RGB canvas and 2 (spec 927). Read from the frame itself, so it is what
+/// `render` will blit.
+fn frame_canvas(engine: &Engine) -> ((u32, u32), u32) {
+    let fb = trx64_daemon::pull_frame_buffer(engine.shared_state());
+    ((fb.width.max(1), fb.height.max(1)), xscale_of(fb.fmt))
+}
+
+/// Canvas pixels per lores pixel across, from the frame's format: 2 for the Kawari's RGB
+/// frame (it draws 16 pixels per cycle), 1 for the indexed one.
+fn xscale_of(fmt: u8) -> u32 {
+    if fmt == trx64_daemon::streaming::VIC_FMT_RGB {
+        2
+    } else {
+        1
+    }
+}
+
+/// How a frame sits in the window. Both sizes hold the picture's shape: the lores aspect,
+/// `width / xscale` : `height`, the same for both formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrameGeometry {
+    /// The smallest window: every canvas pixel gets a window pixel. This is the canvas
+    /// `aspect_snap` holds (its ratio and its minimum): 384×272 indexed, 768×544 RGB.
+    min: (u32, u32),
+    /// The size the window opens at: twice the lores picture, 768×544 PAL in both formats,
+    /// so switching Kawari on does not change a window at its launch size.
+    born: (u32, u32),
+}
+
+/// [`FrameGeometry`] for a `canvas` with `xscale` canvas pixels to a lores pixel across.
+fn frame_geometry(canvas: (u32, u32), xscale: u32) -> FrameGeometry {
+    let (w, h) = canvas;
+    let xs = xscale.max(1);
+    FrameGeometry { min: (w, h * xs), born: (2 * w / xs, 2 * h) }
 }
 
 /// The size this window should snap back to after a resize, or `None` when it is
@@ -141,6 +173,20 @@ fn aspect_snap(w: u32, h: u32, prev: (u32, u32), canvas: (u32, u32)) -> Option<(
     Some((nw, nh))
 }
 
+/// The size a window of `win` should take after the frame's canvas changed (a model or
+/// Kawari switch), or `None` to keep it: below the new minimum it grows to that minimum (a
+/// small window on the ratio is still too small for the Kawari's 768-wide frame), else it
+/// snaps to the new shape like a resize.
+fn fit_after_switch(win: (u32, u32), min: (u32, u32)) -> Option<(u32, u32)> {
+    if win.0 == 0 || win.1 == 0 {
+        return None;
+    }
+    if win.0 < min.0 || win.1 < min.1 {
+        return Some(min);
+    }
+    aspect_snap(win.0, win.1, win, min)
+}
+
 struct App {
     engine: Engine,
     open_pending: bool,
@@ -155,9 +201,11 @@ struct App {
     /// Inner size before the last resize, so the aspect snap can tell WHICH edge
     /// the user dragged and keep that one. See `aspect_snap`.
     last_size: (u32, u32),
-    /// The canvas the frames arrive at (the model's) — followed when a model switch
-    /// changes it.
+    /// The canvas the frames arrive at — followed when a model switch or a Kawari switch
+    /// (spec 927) changes it.
     canvas: (u32, u32),
+    /// How that canvas sits in the window; `geometry.min` is what the aspect snap holds.
+    geometry: FrameGeometry,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -171,7 +219,8 @@ struct JoyState {
 
 impl App {
     fn new(engine: Engine, open_at_launch: bool) -> Self {
-        let canvas = model_canvas(&engine);
+        let (canvas, xscale) = frame_canvas(&engine);
+        let geometry = frame_geometry(canvas, xscale);
         Self {
             engine,
             open_pending: open_at_launch,
@@ -181,8 +230,9 @@ impl App {
             next_frame: Instant::now(),
             joy: JoyState::default(),
             shift_held: false,
-            last_size: (canvas.0 * 2, canvas.1 * 2),
+            last_size: geometry.born,
             canvas,
+            geometry,
         }
     }
 
@@ -194,12 +244,15 @@ impl App {
             }
             return;
         }
-        self.canvas = model_canvas(&self.engine);
-        let (cw, ch) = self.canvas;
+        let (canvas, xscale) = frame_canvas(&self.engine);
+        self.canvas = canvas;
+        self.geometry = frame_geometry(canvas, xscale);
+        let (bw, bh) = self.geometry.born;
+        let (mw, mh) = self.geometry.min;
         let attrs = Window::default_attributes()
             .with_title("TRX64 — C64")
-            .with_inner_size(LogicalSize::new((cw * 2) as f64, (ch * 2) as f64))
-            .with_min_inner_size(LogicalSize::new(cw as f64, ch as f64));
+            .with_inner_size(LogicalSize::new(bw as f64, bh as f64))
+            .with_min_inner_size(LogicalSize::new(mw as f64, mh as f64));
         let window = match el.create_window(attrs) {
             Ok(w) => Rc::new(w),
             Err(e) => {
@@ -255,15 +308,18 @@ impl App {
             return;
         }
 
-        // Pull the live frame (palette + indices) and expand to a 0RGB LUT.
+        // Pull the live frame: palette + indices, or RGB with a Kawari VIC-II on.
         let fb = trx64_daemon::pull_frame_buffer(self.engine.shared_state());
         let src_w = fb.width.max(1);
         let src_h = fb.height.max(1);
-        // A model switch changes the canvas: hold the new shape from here on.
-        if (src_w as u32, src_h as u32) != self.canvas {
-            self.canvas = (src_w as u32, src_h as u32);
-            window.set_min_inner_size(Some(LogicalSize::new(src_w as f64, src_h as f64)));
-            if let Some(want) = aspect_snap(win_w, win_h, (win_w, win_h), self.canvas) {
+        // A model switch or a Kawari switch changes the canvas: hold the new shape and
+        // the new minimum from here on.
+        if (src_w, src_h) != self.canvas {
+            self.canvas = (src_w, src_h);
+            self.geometry = frame_geometry(self.canvas, xscale_of(fb.fmt));
+            let (mw, mh) = self.geometry.min;
+            window.set_min_inner_size(Some(LogicalSize::new(mw as f64, mh as f64)));
+            if let Some(want) = fit_after_switch((win_w, win_h), self.geometry.min) {
                 let _ = window.request_inner_size(PhysicalSize::new(want.0, want.1));
             }
         }
@@ -278,6 +334,24 @@ impl App {
 
         let Ok(mut buffer) = surface.buffer_mut() else { return };
         // Nearest-neighbour scale src (src_w×src_h) → window (win_w×win_h).
+        if let Some(rgb) = fb.rgb.as_deref() {
+            // Spec 927 — the Kawari's RGB frame, one triplet per canvas pixel.
+            for y in 0..win_h {
+                let sy = (y as u64 * src_h as u64 / win_h as u64) as u32;
+                let row = (sy.min(src_h - 1) * src_w) as usize;
+                let dst_row = (y * win_w) as usize;
+                for x in 0..win_w {
+                    let sx = (x as u64 * src_w as u64 / win_w as u64) as u32;
+                    let p = (row + sx.min(src_w - 1) as usize) * 3;
+                    buffer[dst_row + x as usize] = match rgb.get(p..p + 3) {
+                        Some(c) => ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32,
+                        None => 0,
+                    };
+                }
+            }
+            let _ = buffer.present();
+            return;
+        }
         for y in 0..win_h {
             let sy = (y as u64 * src_h as u64 / win_h as u64) as u32;
             let row = (sy.min(src_h - 1) * src_w) as usize;
@@ -498,7 +572,8 @@ impl ApplicationHandler<UserEvent> for App {
                 // 384:272 stretches the C64 — a wider window gave wider sprites.
                 //
                 // Snapping the WINDOW is the fix rather than letterboxing inside
-                // it: the window is born on the ratio (768x544), the picture fills
+                // it: the window is born on the ratio (768x544; with a Kawari's
+                // 768-wide frame the same, spec 927), the picture fills
                 // it completely today, and it should keep doing both. No black
                 // bars, nothing to decide.
                 //
@@ -506,7 +581,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // instead of constraining it. The axis that moved more wins, so a
                 // horizontal drag keeps its width and a vertical drag its height.
                 if let Some(w) = &self.window {
-                    if let Some(want) = aspect_snap(size.width, size.height, self.last_size, self.canvas) {
+                    if let Some(want) = aspect_snap(size.width, size.height, self.last_size, self.geometry.min) {
                         let _ = w.request_inner_size(PhysicalSize::new(want.0, want.1));
                     }
                     self.last_size = (size.width, size.height);
@@ -541,7 +616,7 @@ impl ApplicationHandler<UserEvent> for App {
 
 #[cfg(test)]
 mod tests {
-    use super::{accepts, aspect_snap};
+    use super::{accepts, aspect_snap, fit_after_switch, frame_geometry, xscale_of, FrameGeometry};
 
     /// The PAL canvas these cases were written against.
     const CANVAS_W: u32 = 384;
@@ -593,5 +668,38 @@ mod tests {
 
         // A degenerate size (minimise) is not something to correct.
         assert_eq!(aspect_snap(0, 0, born, PAL), None);
+    }
+
+    /// Spec 927 — the window's sizes for both picture formats. The indexed frame keeps the
+    /// sizes the window always had; the Kawari's RGB frame (768 wide, a pixel half a lores
+    /// pixel wide) opens at the same 768×544 and holds the same shape, but its minimum is
+    /// the size that shows every one of its pixels.
+    #[test]
+    fn the_window_fits_both_picture_formats() {
+        use trx64_daemon::streaming::{VIC_FMT_INDEXED, VIC_FMT_RGB};
+        assert_eq!((xscale_of(VIC_FMT_INDEXED), xscale_of(VIC_FMT_RGB)), (1, 2));
+
+        let indexed = frame_geometry(PAL, 1);
+        assert_eq!(indexed, FrameGeometry { min: (384, 272), born: (768, 544) });
+        let rgb = frame_geometry((768, 272), 2);
+        assert_eq!(rgb, FrameGeometry { min: (768, 544), born: (768, 544) });
+        assert_eq!(frame_geometry((384, 247), 1), FrameGeometry { min: (384, 247), born: (768, 494) });
+        assert_eq!(frame_geometry((768, 247), 2), FrameGeometry { min: (768, 494), born: (768, 494) });
+
+        // The same shape: a window on the ratio for one format is on it for the other.
+        assert_eq!(aspect_snap(768, 544, rgb.born, rgb.min), None);
+        assert_eq!(aspect_snap(1536, 1088, rgb.born, rgb.min), None);
+        assert_eq!(aspect_snap(1000, 544, rgb.born, rgb.min), Some((1000, 708)));
+        // Kawari switched on while the window is small: on the shape, but below the RGB
+        // minimum, so it grows to it.
+        assert_eq!(aspect_snap(400, 283, (400, 283), rgb.min), None, "the shape alone is kept");
+        assert_eq!(fit_after_switch((400, 283), rgb.min), Some((768, 544)));
+        assert_eq!(fit_after_switch((768, 544), rgb.min), None, "a window at its launch size stays");
+        assert_eq!(fit_after_switch((1200, 800), rgb.min), Some((1200, 850)), "off the shape: snapped");
+        // ...and it may stay large when Kawari is switched off again.
+        assert_eq!(fit_after_switch((768, 544), indexed.min), None);
+        // A model switch to NTSC: the new shape.
+        assert_eq!(fit_after_switch((768, 544), (384, 247)), Some((768, 494)));
+        assert_eq!(fit_after_switch((0, 0), rgb.min), None);
     }
 }

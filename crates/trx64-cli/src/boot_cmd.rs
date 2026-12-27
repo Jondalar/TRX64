@@ -21,6 +21,7 @@ use serde_json::json;
 
 use crate::boot_engine_with_model;
 use crate::engine::Engine;
+use crate::{persist_kawari_on_exit, start_kawari, KawariStart};
 
 fn compact(v: &serde_json::Value) -> String {
     serde_json::to_string(v).unwrap_or_default()
@@ -54,10 +55,17 @@ pub fn run_boot(
     trace_domains: &str,
     turbo: &str,
     turbo_on: bool,
+    kawari: &KawariStart,
 ) -> Result<String, String> {
     let engine = boot_engine_with_model(rom_dir, model)?;
     let hz = model.timing.cpu_hz as u64;
     let mut log: Vec<String> = Vec::new();
+
+    // Spec 927 — the Kawari VIC-II before the mount: the switch is the session's setting and
+    // survives the mount's power-cycle, so the medium boots on it from its first frame.
+    if !kawari.is_empty() {
+        log.extend(start_kawari(&engine, kawari)?);
+    }
 
     // Spec 815 — BEFORE the mount. A cartridge probes for a turbo machine in its
     // boot stub, and `media/mount` power-cycles, and the machine starts running the moment
@@ -119,9 +127,10 @@ pub fn run_boot(
     log.push(format!("settle {cycles} cycles (~{}s {})", cycles / hz, model.name));
 
     // Optional screenshot (verify what actually booted) — decode the render_screen
-    // data-URL PNG and write it.
+    // data-URL PNG and write it. `display`: the picture at its shape, 768×544 PAL whether
+    // the stock VIC-II or a Kawari (768 canvas pixels wide, spec 927) drew it.
     if let Some(png_path) = render {
-        let r = engine.rpc("runtime/render_screen", json!({ "scale": 2 }))?;
+        let r = engine.rpc("runtime/render_screen", json!({ "scale": 2, "display": true }))?;
         let url = r.get("dataUrl").and_then(|v| v.as_str()).unwrap_or("");
         let b64 = url.strip_prefix("data:image/png;base64,").unwrap_or(url);
         let png = base64::engine::general_purpose::STANDARD
@@ -141,6 +150,8 @@ pub fn run_boot(
     // Dump the .c64re snapshot (write_native_snapshot on this process's machine).
     let d = engine.rpc("snapshot/dump", json!({ "path": dump }))?;
     log.push(format!("dump {dump}: {}", compact(&d)));
+    // The Kawari images to their files, as the cockpit does on exit.
+    persist_kawari_on_exit(&engine)?;
 
     Ok(log.join("\n"))
 }

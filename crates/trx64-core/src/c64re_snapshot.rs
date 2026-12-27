@@ -1064,8 +1064,9 @@ pub fn restore_vic(m: &mut Machine, s: &VicSnapshot) -> Result<(), String> {
             v.dbuf[line * FB_W + i] = b as u8;
         }
         // Re-assert the VIC IRQ line from the restored irq_status ∧ enable mask
-        // (vicii-snapshot.ts:215 vicii_irq_set_line()).
-        v.irq_line = (v.irq_status & v.regs[0x1a] & 0x0f) != 0;
+        // (vicii-snapshot.ts:215 vicii_irq_set_line()). Bit 4 is Kawari's IDMA/EDMA
+        // (spec 927); a stock VIC never sets it.
+        v.irq_line = (v.irq_status & v.regs[0x1a] & 0x1f) != 0;
     }
     m.vic.c64re_draw_cycle_restore(&s.draw_cycle);
     // `.c64re`/ring restore: the full 64K RAM blob already restored `mem[$D800]` (the
@@ -1718,6 +1719,9 @@ pub fn restore_ram_ta(m: &mut Machine, node: &serde_json::Value) -> bool {
 pub struct CaptureOpts {
     pub omit_framebuffer: bool,
     pub omit_expansion_ram: bool,
+    /// Spec 927 — leave `kawariFlash` null: the caller hands the 2 MiB image to the ring
+    /// raw (`capture_with_blobs`) instead of through base64.
+    pub kawari_flash_raw: bool,
 }
 
 pub fn capture_runtime_checkpoint(
@@ -1768,7 +1772,7 @@ pub fn capture_runtime_checkpoint_opts(
         drive_disk_image,
         cart_bytes,
         cart_flash,
-        CaptureOpts { omit_framebuffer, omit_expansion_ram: false },
+        CaptureOpts { omit_framebuffer, ..CaptureOpts::default() },
     )
 }
 
@@ -1870,6 +1874,18 @@ pub fn capture_runtime_checkpoint_with(
     // `u64` profile, so every checkpoint of any other machine is the one it was.
     if let Some(node) = turbo_node(m) {
         tree["turbo"] = node;
+    }
+    // Spec 927 — Kawari, only when it is on: its registers, engines and the 64 KiB VRAM
+    // (a raw slot of the checkpoint ring), and the 2 MiB flash image as `kawariFlash`, a
+    // pooled blob like `cartFlash` (the ring stores each distinct image once).
+    if let Some(k) = m.kawari.as_deref() {
+        let mut node = crate::kawari::capture_node(k);
+        // B2 — the picture state, and the RGB frames unless the capture leaves frames out.
+        crate::kawari::capture_video(&mut node, &m.vic, omit_framebuffer);
+        tree["kawari"] = node;
+        if !opts.kawari_flash_raw {
+            tree["kawariFlash"] = ta_u8(k.flash_image());
+        }
     }
     // Spec 871 — drive position B. Omitted while B is as a machine is built (off, no
     // disk, stock part), so every checkpoint of a one-drive machine is the one it was.
@@ -2428,6 +2444,23 @@ pub fn restore_runtime_checkpoint(
     restore_vic_provenance(m, cp.get("vicProvenance"));
     restore_turbo(m, cp.get("turbo"))?;
     restore_glue(m, cp.get("glue"));
+    // Spec 927 — a checkpoint without the node is a machine with Kawari off. The flash
+    // image rides beside the node (`kawariFlash`); a checkpoint written before it did
+    // keeps the machine's own (kawari/checkpoint.rs).
+    m.kawari = match cp.get("kawari") {
+        Some(n) if !n.is_null() => {
+            let mut k = crate::kawari::restore_node(n)?;
+            match cp.get("kawariFlash").and_then(ta_u8_decode).filter(|f| !f.is_empty()) {
+                Some(img) => crate::kawari::restore_flash(&mut k, &img, m.kawari.as_deref()),
+                None => crate::kawari::carry_flash(&mut k, m.kawari.as_deref()),
+            }
+            crate::kawari::restore_video(n, &mut m.vic)?;
+            crate::kawari::carry_debug(&mut k, m.kawari.as_deref_mut());
+            Some(Box::new(k))
+        }
+        _ => None,
+    };
+    m.kawari_attach();
 
     // Spec 868 §9 — the turbo divider is adopted at a PHI2 EDGE now, not at the next
     // instruction boundary, so a restored machine that only learns its speed from

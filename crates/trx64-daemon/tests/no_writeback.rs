@@ -81,6 +81,10 @@ const PATH_DOORS: &[(&str, &str, Class)] = &[
     ("dispatch_request::session/load_prg", "param:prg_path", ReadOnce),
     ("dispatch_request::session/load_prg", "resolve:resolve_fs_path_with_state", ReadOnce),
     ("dispatch_request::device/folder_attach", "param:path", Medium),
+    // Resolved against the cockpit cwd, then opened through `scratch::open_folder`.
+    ("dispatch_request::device/folder_attach", "resolve:resolve_fs_path_with_state", Medium),
+    ("dispatch_request::session/kawari_images", "param:eeprom_path", Medium),
+    ("dispatch_request::session/kawari_images", "param:flash_path", Medium),
     ("dispatch_request::fs/complete", "resolve:resolve_fs_path_with_state", Dir),
     ("dispatch_request::runtime/run_prg", "param:prg_path", ReadOnce),
     ("dispatch_request::runtime/run_prg", "resolve:resolve_fs_path_with_state", ReadOnce),
@@ -322,7 +326,13 @@ fn a_file_is_written_only_by_the_two_write_helpers() {
         }
     }
     // The persist functions use the medium helper.
-    for name in ["persist_cart_for_eject", "persist_outgoing_disk_at", "autopersist_disk_at"] {
+    for name in [
+        "persist_cart_for_eject",
+        "persist_outgoing_disk_at",
+        "autopersist_disk_at",
+        "kawari_persist_images",
+        "kawari_create_missing_files",
+    ] {
         let start = src.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("fn {name} is gone"));
         let end = src[start..].find("\n}\n").map_or(src.len(), |e| start + e);
         assert!(src[start..end].contains("write_medium("), "{name} does not write through write_medium");
@@ -409,12 +419,38 @@ fn root_dir(tag: &str) -> Root {
 }
 
 fn start(root: &Path, port: u16, args: &[&str]) -> Daemon {
+    start_env(root, port, args, &[])
+}
+
+fn start_env(root: &Path, port: u16, args: &[&str], envs: &[(&str, &Path)]) -> Daemon {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_trx64-daemon"));
     cmd.args(["--port", &port.to_string()]).args(args).current_dir(root).stdout(Stdio::null()).stderr(Stdio::null());
     if let Some(r) = rom_dir() {
         cmd.env("TRX64_ROM_DIR", r);
     }
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
     Daemon { child: cmd.spawn().expect("spawn trx64-daemon") }
+}
+
+/// A home of the test's own (`HOME`, `USERPROFILE`), so the Kawari images' default location
+/// `~/.trx64/kawari` is the test's. The daemon still has to find its ROMs, which may sit in
+/// the real `~/.trx64/roms`: they are copied into `<root>/roms`, which the daemon searches in
+/// its working directory.
+fn own_home(root: &Path) -> PathBuf {
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    if let Some(roms) = rom_dir() {
+        let to = root.join("roms");
+        std::fs::create_dir_all(&to).unwrap();
+        for e in std::fs::read_dir(&roms).unwrap().flatten() {
+            if e.path().is_file() {
+                std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+            }
+        }
+    }
+    home
 }
 
 async fn connect(port: u16) -> Ws {
@@ -997,6 +1033,135 @@ async fn s6_without_the_option_persist_writes_the_original() {
     assert_ne!(sha(&src), before, "the original holds the write");
     assert!(d64_files(&std::fs::read(&src).unwrap()).iter().any(|f| f == "T"));
     end(&mut d, &mut ws, End::Shutdown).await;
+}
+
+/// Spec 927 C1 — a sandbox never writes the owner's Kawari images: a bound EEPROM file is
+/// read from its scratch copy and written only there, a bound file that does not exist yet
+/// is created only in the scratch dir, and the original is the same after the daemon ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn s7_a_kawari_image_is_written_only_into_the_scratch_copy() {
+    let Some(_) = rom_dir() else { skip!("no ROMs") };
+    let root = root_dir("kawari");
+    let scratch = root.join("scratch");
+    let ee = root.join("kawari.eeprom");
+    std::fs::write(&ee, vec![0x11u8; 2048]).unwrap();
+    let missing = root.join("kawari.flash");
+    let before = sha(&ee);
+    let port = free_port();
+    let mut d = start(&root, port, &["--scratch", scratch.to_str().unwrap()]);
+    let mut ws = connect(port).await;
+    rpc(&mut ws, "debug/pause", json!({})).await;
+    rpc(
+        &mut ws,
+        "session/kawari_images",
+        json!({ "eeprom_path": ee.to_string_lossy(), "flash_path": missing.to_string_lossy() }),
+    )
+    .await;
+    let r = rpc(&mut ws, "session/kawari", json!({ "on": true })).await;
+    assert_eq!(r["enabled"], true, "{r}");
+    let img = rpc(&mut ws, "session/kawari_images", json!({ "read": "eeprom" })).await;
+    assert_eq!(img["data"].as_str().unwrap(), b64(&[0x11u8; 2048]), "loaded from the copy of the bound file");
+    rpc(&mut ws, "session/kawari_images", json!({ "eeprom_data": b64(&[0x22u8; 2048]) })).await;
+    let w = rpc(&mut ws, "session/kawari_images", json!({ "persist": true })).await;
+    let scratch_dir = std::fs::canonicalize(&scratch).unwrap();
+    for which in ["eeprom", "flash"] {
+        let p = PathBuf::from(w["written"][which]["path"].as_str().unwrap_or_else(|| panic!("{w}")));
+        assert!(p.starts_with(&scratch_dir), "{which} went to {}: {w}", p.display());
+    }
+    let wp = PathBuf::from(w["written"]["eeprom"]["path"].as_str().unwrap());
+    assert_eq!(std::fs::read(&wp).unwrap(), vec![0x22u8; 2048]);
+    assert_eq!(sha(&ee), before, "the original is untouched");
+    assert!(!missing.exists(), "a bound file that did not exist is created only in the scratch dir");
+    end(&mut d, &mut ws, End::Shutdown).await;
+    assert_eq!(sha(&ee), before, "and after the daemon ended");
+    assert!(!missing.exists());
+}
+
+/// Spec 927 C3 — the Kawari images' default location, `~/.trx64/kawari`, is never written
+/// by a sandbox: an existing default is read from its scratch copy, a missing one is created
+/// only in the scratch dir, and the user's directory is the same after the daemon ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn s8_a_sandbox_never_writes_the_default_kawari_images() {
+    let Some(_) = rom_dir() else { skip!("no ROMs") };
+    let root = root_dir("kawari_default");
+    let home = own_home(&root);
+    let kdir = home.join(".trx64").join("kawari");
+    std::fs::create_dir_all(&kdir).unwrap();
+    let ee = kdir.join("eeprom.bin");
+    std::fs::write(&ee, vec![0x33u8; 2048]).unwrap();
+    let before = sha(&ee);
+    let scratch = root.join("scratch");
+    let port = free_port();
+    let mut d = start_env(
+        &root,
+        port,
+        &["--scratch", scratch.to_str().unwrap()],
+        &[("HOME", home.as_path()), ("USERPROFILE", home.as_path())],
+    );
+    let mut ws = connect(port).await;
+    rpc(&mut ws, "debug/pause", json!({})).await;
+    let r = rpc(&mut ws, "session/kawari", json!({ "on": true })).await;
+    assert_eq!(r["enabled"], true, "{r}");
+    let scratch_dir = std::fs::canonicalize(&scratch).unwrap();
+    for which in ["eeprom", "flash"] {
+        assert_eq!(r["images"][which]["default"], true, "{r}");
+        let p = PathBuf::from(r["images"][which]["path"].as_str().unwrap_or_else(|| panic!("{r}")));
+        assert!(p.starts_with(&scratch_dir), "the {which} default is used from the scratch dir: {r}");
+    }
+    let img = rpc(&mut ws, "session/kawari_images", json!({ "read": "eeprom" })).await;
+    assert_eq!(img["data"].as_str().unwrap(), b64(&[0x33u8; 2048]), "loaded from the copy of the default");
+    rpc(&mut ws, "session/kawari_images", json!({ "eeprom_data": b64(&[0x44u8; 2048]) })).await;
+    let w = rpc(&mut ws, "session/kawari_images", json!({ "persist": true })).await;
+    for which in ["eeprom", "flash"] {
+        let p = PathBuf::from(w["written"][which]["path"].as_str().unwrap_or_else(|| panic!("{w}")));
+        assert!(p.starts_with(&scratch_dir), "{which} went to {}: {w}", p.display());
+    }
+    rpc(&mut ws, "session/kawari", json!({ "on": false })).await;
+    end(&mut d, &mut ws, End::Shutdown).await;
+    assert_eq!(sha(&ee), before, "the user's default EEPROM is untouched");
+    let left: Vec<_> = std::fs::read_dir(&kdir).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(left, vec![std::ffi::OsString::from("eeprom.bin")], "no flash.bin was created in the user's directory");
+}
+
+/// Spec 927 C3 — the VRAM forms of `bsave`/`bload` under `--scratch`: a save into a file the
+/// daemon was handed as a medium is refused and the file is the same; a save elsewhere is
+/// written and loads back into VRAM.
+#[tokio::test(flavor = "multi_thread")]
+async fn s9_vram_bsave_and_bload_keep_the_scratch_rule() {
+    let Some(_) = rom_dir() else { skip!("no ROMs") };
+    let root = root_dir("kawari_vram");
+    let home = own_home(&root);
+    let disk = root.join("work.d64");
+    std::fs::write(&disk, blank_d64(b"WORK")).unwrap();
+    let before = sha(&disk);
+    let scratch = root.join("scratch");
+    let port = free_port();
+    let mut d = start_env(
+        &root,
+        port,
+        &["--scratch", scratch.to_str().unwrap()],
+        &[("HOME", home.as_path()), ("USERPROFILE", home.as_path())],
+    );
+    let mut ws = connect(port).await;
+    rpc(&mut ws, "debug/pause", json!({})).await;
+    rpc(&mut ws, "media/open", json!({ "path": disk.to_string_lossy() })).await;
+    let refused = mon(&mut ws, &format!("bsave vram \"{}\" 0000 000f", disk.display())).await;
+    assert!(refused.contains("kawari on"), "without a Kawari the lens is refused: {refused}");
+    rpc(&mut ws, "session/kawari", json!({ "on": true })).await;
+    rpc(&mut ws, "session/kawari_vram", json!({ "addr": 0x1000, "bytes": [9, 8, 7, 6] })).await;
+    let refused = mon(&mut ws, &format!("bsave vram \"{}\" 1000 1003", disk.display())).await;
+    assert!(refused.contains("never writes into it"), "{refused}");
+    assert_eq!(sha(&disk), before, "the handed medium is untouched");
+    let out = root.join("vram.bin");
+    let saved = mon(&mut ws, &format!("bsave vram \"{}\" 1000 1003", out.display())).await;
+    assert!(saved.contains("from vram"), "{saved}");
+    assert_eq!(std::fs::read(&out).unwrap(), vec![9, 8, 7, 6]);
+    let loaded = mon(&mut ws, &format!("bload vram \"{}\" 2000", out.display())).await;
+    assert!(loaded.contains("-> vram $2000..$2003"), "{loaded}");
+    let r = rpc(&mut ws, "session/kawari_vram", json!({ "addr": 0x2000, "length": 4 })).await;
+    assert_eq!(r["bytes"], json!([9, 8, 7, 6]));
+    end(&mut d, &mut ws, End::Shutdown).await;
+    assert_eq!(sha(&disk), before);
 }
 
 /// The option cannot be given twice and a directory it cannot make is a clean exit 2.
