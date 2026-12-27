@@ -645,8 +645,8 @@ fn a_read_only_cartridge_is_the_file_exactly() {
 
 #[test]
 fn a_cartridge_the_firmware_has_no_byte_for_stays_in_the_trx64_section() {
-    // GMod4 (CRT 87): the board's table has nothing for it
-    let crt = build_crt(87, 1, 0, "GMOD4", &[(0, 0x8000, pattern(9, 0x2000))]);
+    // GMod4 (CRT 91): the board's table has nothing for it
+    let crt = build_crt(91, 1, 0, "GMOD4", &[(0, 0x8000, pattern(9, 0x2000))]);
     let mut m = Machine::new();
     m.attach_cart_from_bytes(&crt, "gmod4").expect("attach");
     assert_eq!(m.cartridge.as_ref().unwrap().mapper_type(), MapperType::Gmod4);

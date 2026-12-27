@@ -63,7 +63,7 @@ pub enum MapperType {
     /// Protovision TwoMegabyter (hw 89, shared id) — 2 MiB MX29F016 flash, 128 banks of
     /// 16 KiB (ROML + ROMH), a bank register at $DE00 and a mode register at $DE02.
     TwoMegabyter,
-    /// CARTRIDGE_GMOD4 (hw 87) — 8 MiB SPI flash, dual banking contexts, three
+    /// CARTRIDGE_GMOD4 (hw 91, shared id) — 8 MiB SPI flash, dual banking contexts, three
     /// independently disableable ROM windows. The first cartridge here that is a
     /// *serial*-flash family (`spi_flash`), not a parallel one (`flash040`).
     Gmod4,
@@ -755,11 +755,15 @@ fn infer_mapper_type(
         232 => Some(MapperType::EasyFlashXl),
         60 => Some(MapperType::Gmod2),      // CARTRIDGE_GMOD2 (flash + M93C86)
         86 => Some(MapperType::MegaByter),  // CARTRIDGE_MEGABYTER (MX29F800CB)
-        // CARTRIDGE_GMOD4 — the number moved twice upstream (an older summary says
-        // 83); the current patch defines 87, immediately after MegaByter.
-        87 => Some(MapperType::Gmod4),
-        // Shared with TRX64-Ultimate, TRX_CRT_cli and C64RE: 87 GMod4, 88 C64MegaCart,
-        // 89 TwoMegabyter, 90 EasyFlash3.
+        // CARTRIDGE_GMOD4 — unofficial: VICE has not merged a GMod4 (patch #368), and the
+        // number in that patch has been 83, 84, 85, 87 and 88. 83-87 are other
+        // cartridges in VICE 3.11 and 88 is the C64MegaCart below.
+        91 => Some(MapperType::Gmod4),
+        // The GMod4 number here before 91. VICE 3.11 gives 87 to Magic Desk Plus, which has
+        // EXROM 0 / GAME 1 in the header; only the GMod4 lines are read as a GMod4.
+        87 if exrom == 1 && game == 0 => Some(MapperType::Gmod4),
+        // Shared with TRX64-Ultimate, TRX_CRT_cli and C64RE: 88 C64MegaCart,
+        // 89 TwoMegabyter, 90 EasyFlash3, 91 GMod4.
         89 => Some(MapperType::TwoMegabyter),
         90 => Some(MapperType::EasyFlash3),
         // C64MegaCart: M29F160FT 2MB flash, GMOD2-derived. Not in mainline VICE; 88 is
@@ -825,7 +829,7 @@ impl std::fmt::Display for CrtError {
             CrtError::UnknownCartType(s) => {
                 write!(
                     f,
-                    "Unknown cart type '{s}'. Valid: a VICE numeric id (1, 5, 19, 32, 60, 85, 86, -2, -3, -6, 0), the shared ids 87 (GMod4), 88 (C64MegaCart), 89 (TwoMegabyter) and 90 (EasyFlash 3), the TRX64 id 232, \
+                    "Unknown cart type '{s}'. Valid: a VICE numeric id (1, 5, 19, 32, 60, 85, 86, -2, -3, -6, 0), the shared ids 88 (C64MegaCart), 89 (TwoMegabyter), 90 (EasyFlash 3) and 91 (GMod4), the TRX64 id 232, \
                      or a mnemonic (ar/action-replay, ef/easyflash, ef3/easyflash3, efxl, gmod2, megabyter/mb, twomegabyter/tmb, c64megacart/c64mc, magicdesk/md, md16, ocean, 8k, 16k, ultimax, crt/auto)."
                 )
             }
@@ -2564,7 +2568,7 @@ pub fn mapper_from_image(
     }
 }
 
-/// GMod4 (iComp / individual Computers; VICE patch #368 `c64/cart/gmod4.c`, CRT hw 87).
+/// GMod4 (iComp / individual Computers; VICE patch #368 `c64/cart/gmod4.c`, CRT hw 91).
 /// 8 MiB **SPI** flash — the first serial-flash family here, so it uses `spi_flash`
 /// rather than `flash040`. Register map (`$DE00-$DE0F`, mirrored 16× across `$DExx`):
 ///
@@ -3247,10 +3251,10 @@ pub fn resolve_cart_type(s: &str) -> Result<CartType, CrtError> {
             60 => MapperType::Gmod2,
             85 => MapperType::MagicDesk16,
             86 => MapperType::MegaByter,
-            87 => MapperType::Gmod4,
             88 => MapperType::C64MegaCart, // shared unofficial id
             89 => MapperType::TwoMegabyter, // shared unofficial id
             90 => MapperType::EasyFlash3,  // shared unofficial id
+            91 => MapperType::Gmod4,       // shared unofficial id
             _ => return Err(CrtError::UnknownCartType(s.to_string())),
         };
         return Ok(CartType::Forced(mt));
