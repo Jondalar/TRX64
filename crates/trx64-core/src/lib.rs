@@ -78,6 +78,7 @@ pub mod tables;
 /// Spec 852 — the Ultimate Command Interface, the U64 profile's own device on the port.
 pub mod georam;
 pub mod glue;
+pub mod kawari;
 pub mod reu;
 pub mod uci;
 pub mod vic;
@@ -418,6 +419,7 @@ impl<'a> Bus for VicBus<'a> {
             vbank: 0,
             // The chip-isolated bus has no expansion port, so no ultimax and no cart.
             romh: None,
+            vram: None,
         };
         self.vic.tick(&view);
     }
@@ -432,6 +434,7 @@ impl<'a> Bus for VicBus<'a> {
             vbank: 0,
             // The chip-isolated bus has no expansion port, so no ultimax and no cart.
             romh: None,
+            vram: None,
         };
         self.vic.steal_cycles(&view)
     }
@@ -599,6 +602,11 @@ pub struct Machine {
     /// What the last checkpoint restore had to convert rather than restore (an older
     /// record of a chip). Empty after a restore of a current checkpoint.
     pub restore_notes: Vec<String>,
+    /// Spec 927 — the Kawari VIC-II's own state, beside the VIC: `None` is a stock VIC-II
+    /// (today's machine, bit for bit). Owned here, not by `VicII`, because a C64 reset
+    /// rebuilds the VIC while Kawari's VRAM, unlock and co-processor registers survive.
+    /// Switched by [`Machine::set_kawari`].
+    pub kawari: Option<Box<kawari::Kawari>>,
     /// The directories searched for the 1581 DOS — the ROM directory the machine booted
     /// from, then whatever [`Machine::find_1581_dos`] was given. Named by
     /// [`Machine::no_1581_dos`] so a refusal says where it looked.
@@ -813,6 +821,7 @@ impl Clone for Machine {
             cia1: self.cia1.clone(),
             cia2: self.cia2.clone(),
             restore_notes: self.restore_notes.clone(),
+            kawari: self.kawari.clone(),
             rom_1581_searched: self.rom_1581_searched.clone(),
             drive8: self.drive8.clone(),
             drive_b: self.drive_b.clone(),
@@ -1005,6 +1014,7 @@ impl Machine {
             cia1: Self::power_on_cia(crate::c64cia::new_cia1, model),
             cia2: Self::power_on_cia(crate::c64cia::new_cia2, model),
             restore_notes: Vec::new(),
+            kawari: None,
             rom_1581_searched: Vec::new(),
             drive8,
             drive_b,
@@ -1466,6 +1476,10 @@ impl Machine {
     /// tells the two apart (a generated reset keeps its mode, slot and bank).
     fn cold_reset_by(&mut self, generated: bool) {
         self.arm_u64_reset_hold();
+        // Spec 927 — the C64's RESET reaches Kawari (`cpu_reset_i`): HIRES_RESET.
+        if let Some(k) = self.kawari.as_deref_mut() {
+            k.cpu_reset();
+        }
         // CPU-port power-on latches must be set BEFORE the memconfig/vector compute
         // so the banking is the boot config (set again below for clarity/order with
         // the rest of the reset, but needed here for the cart-aware memconfig).
@@ -1638,6 +1652,9 @@ impl Machine {
         self.vic.u64_regs_en = regs_en;
         self.vic.u64_speed_prefer = prefer;
         self.vic.u64_speed_table = table;
+        // Spec 927 — the fresh VIC gets Kawari's slot hook back (a transfer in flight
+        // carries on; IDMA/EDMA went with the old VIC's registers).
+        self.kawari_attach();
         self.reset_u64_turbo_state();
         // The fresh VIC has no hold; the reset this IS has to arm it (BUG-061).
         self.arm_u64_reset_hold();
@@ -1879,6 +1896,7 @@ impl Machine {
             host_lines: self.expansion_host_lines,
             port_active,
             io_touched: false,
+            kawari: self.kawari.as_deref_mut(),
         };
         let r = f(&mut fb);
         self.memconfig = fb.config;
@@ -2203,6 +2221,7 @@ impl Machine {
                 host_lines: self.expansion_host_lines,
                 port_active,
                 io_touched: false,
+                kawari: self.kawari.as_deref_mut(),
             };
             // Same reason as `port_find_mut`: with a second device on the port the box
             // taken here is the chain, and a bare downcast would arm a transfer that then
@@ -2390,8 +2409,12 @@ impl Machine {
                 color_ram: &self.io_shadow[0x0800..0x0c00],
                 vbank,
                 romh,
+                vram: self.kawari.as_deref().map(|k| &k.vram[..]),
             };
             self.vic.tick(&view);
+            if let Some(k) = self.kawari.as_deref_mut() {
+                k.cycle(&mut self.vic, &mut self.ram);
+            }
             if chips {
                 self.process_cia_alarms(clk);
             }
@@ -2514,7 +2537,7 @@ impl Machine {
         let steps = n.min(avail);
         let mut undone_writes: Vec<crate::delta_ring::WriteRec> = Vec::new();
         let mut landed = ReverseLanded::default();
-        let mut scratch: Vec<crate::delta_ring::WriteRec> = Vec::new();
+        let mut scratch: Vec<(u8, crate::delta_ring::WriteRec)> = Vec::new();
         for _ in 0..steps {
             // Pop the newest entry (also rewinds the write cursor past its writes).
             let e = match self.delta_ring.pop_newest() {
@@ -2524,12 +2547,23 @@ impl Machine {
             // The entry's writes were captured BEFORE pop rewound the cursor; re-read
             // them from the just-popped header. (pop_newest only moved the heads; the
             // slab bytes are intact until overwritten by a future forward write.)
-            self.delta_ring.writes_for(&e, &mut scratch);
+            self.delta_ring.all_writes_for(&e, &mut scratch);
             // Undo writes in REVERSE order (the last write is on top of the prior one
-            // at the same address — e.g. RMW dummy-then-real).
-            for w in scratch.iter().rev() {
-                self.restore_byte(w.addr, w.old_value);
-                undone_writes.push(*w);
+            // at the same address — e.g. RMW dummy-then-real). Spec 927: Kawari's VRAM
+            // bytes and its DMA's RAM bytes are in the same order, by space.
+            for &(space, w) in scratch.iter().rev() {
+                match space {
+                    crate::delta_ring::SPACE_VRAM => {
+                        if let Some(k) = self.kawari.as_deref_mut() {
+                            k.vram[w.addr as usize] = w.old_value;
+                        }
+                    }
+                    crate::delta_ring::SPACE_RAM => self.ram[w.addr as usize] = w.old_value,
+                    _ => {
+                        self.restore_byte(w.addr, w.old_value);
+                        undone_writes.push(w);
+                    }
+                }
             }
             // Restore the CPU PRE-state (the state before this instruction).
             self.c64_core.reg_pc = e.pc;
@@ -2845,9 +2879,7 @@ impl Machine {
             0xd000..=0xdfff => {
                 if self.memconfig.io {
                     match addr {
-                        0xd000..=0xd3ff => {
-                            self.vic.u64_extra_read(addr).unwrap_or_else(|| self.vic.read_reg(addr as u8))
-                        }
+                        0xd000..=0xd3ff => kawari::io_peek(&self.vic, self.kawari.as_deref(), addr),
                         // Spec 855: a peek shows the register shadow of whichever
                         // chip owns the address — and only the shadow, because a
                         // peek has no side effects and never runs a model. D5's
@@ -2918,9 +2950,7 @@ impl Machine {
             "io" => {
                 if (0xd000..=0xdfff).contains(&addr) {
                     match addr {
-                        0xd000..=0xd3ff => {
-                            self.vic.u64_extra_read(addr).unwrap_or_else(|| self.vic.read_reg(addr as u8))
-                        }
+                        0xd000..=0xd3ff => kawari::io_peek(&self.vic, self.kawari.as_deref(), addr),
                         // Spec 855: a peek shows the register shadow of whichever
                         // chip owns the address — and only the shadow, because a
                         // peek has no side effects and never runs a model. D5's
@@ -4249,6 +4279,7 @@ impl Machine {
                     host_lines: self.expansion_host_lines,
                     port_active,
                     io_touched: false,
+                    kawari: self.kawari.as_deref_mut(),
                 };
                 let mut bus = full_sc::FullScBus {
                     fb,

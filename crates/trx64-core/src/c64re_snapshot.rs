@@ -1064,8 +1064,9 @@ pub fn restore_vic(m: &mut Machine, s: &VicSnapshot) -> Result<(), String> {
             v.dbuf[line * FB_W + i] = b as u8;
         }
         // Re-assert the VIC IRQ line from the restored irq_status ∧ enable mask
-        // (vicii-snapshot.ts:215 vicii_irq_set_line()).
-        v.irq_line = (v.irq_status & v.regs[0x1a] & 0x0f) != 0;
+        // (vicii-snapshot.ts:215 vicii_irq_set_line()). Bit 4 is Kawari's IDMA/EDMA
+        // (spec 927); a stock VIC never sets it.
+        v.irq_line = (v.irq_status & v.regs[0x1a] & 0x1f) != 0;
     }
     m.vic.c64re_draw_cycle_restore(&s.draw_cycle);
     // `.c64re`/ring restore: the full 64K RAM blob already restored `mem[$D800]` (the
@@ -1760,6 +1761,11 @@ pub fn capture_runtime_checkpoint_with(
     if let Some(node) = turbo_node(m) {
         tree["turbo"] = node;
     }
+    // Spec 927 — Kawari, only when it is on: its registers, engines and the 64 KiB VRAM
+    // (a raw slot of the checkpoint ring).
+    if let Some(k) = m.kawari.as_deref() {
+        tree["kawari"] = crate::kawari::capture_node(k);
+    }
     // Spec 871 — drive position B. Omitted while B is as a machine is built (off, no
     // disk, stock part), so every checkpoint of a one-drive machine is the one it was.
     if let Some(node) = drive_b_node(m) {
@@ -2317,6 +2323,12 @@ pub fn restore_runtime_checkpoint(
     restore_vic_provenance(m, cp.get("vicProvenance"));
     restore_turbo(m, cp.get("turbo"))?;
     restore_glue(m, cp.get("glue"));
+    // Spec 927 — a checkpoint without the node is a machine with Kawari off.
+    m.kawari = match cp.get("kawari") {
+        Some(n) if !n.is_null() => Some(Box::new(crate::kawari::restore_node(n)?)),
+        _ => None,
+    };
+    m.kawari_attach();
 
     // Spec 868 §9 — the turbo divider is adopted at a PHI2 EDGE now, not at the next
     // instruction boundary, so a restored machine that only learns its speed from

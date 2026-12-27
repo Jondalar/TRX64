@@ -160,12 +160,18 @@ fn vic_iisc(m: &Machine) -> Vec<u8> {
     let v = &m.vic;
     let mut w = W::new();
     w.b(m.model().vicii_id); // model (VICE VICII_MODEL_*: 0 = 6569, 3 = 6567R8, 6 = 6572)
-    w.ba(&v.regs[0..64]); // 64 registers
+    // Spec 927 — Kawari stays out of the `.vsf`: VICE's VIC-II has no bit 4 in the IRQ
+    // latch or mask (IDMA/EDMA), and Kawari's own state has no module here.
+    let mut regs = [0u8; 64];
+    regs.copy_from_slice(&v.regs[0..64]);
+    regs[0x1a] &= 0x0f;
+    w.ba(&regs); // 64 registers
     w.dw(v.raster_cycle as u32);
     w.dw(v.cycle_flags);
     w.dw(v.raster_line as u32);
     w.b(v.start_of_frame as u8);
-    w.b(v.irq_status);
+    let latch = v.irq_status & 0x0f;
+    w.b(latch | if latch & regs[0x1a] != 0 { 0x80 } else { 0 });
     w.dw(v.raster_irq_line as u32);
     w.b(v.raster_irq_triggered as u8);
     w.ba(&v.vbuf[0..40]);

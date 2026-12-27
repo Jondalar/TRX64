@@ -443,12 +443,14 @@ impl<'a, 'o, 'w, 'h, O: Observer> C64Core6510Bus for FullScBus<'a, 'o, 'w, 'h, O
                 self.fb.config.ultimax,
                 self.fb.cartridge.as_deref(),
             ),
+            vram: self.fb.kawari.as_deref().map(|k| &k.vram[..]),
         };
         if O::RECORDS_VIC {
             self.fb.vic.tick_g::<true>(&view);
         } else {
             self.fb.vic.tick(&view);
         }
+        self.fb.kawari_cycle();
         self.fb.clk = clk;
         self.fb.cia1.clk = clk;
         self.fb.cia2.clk = clk;
@@ -563,6 +565,11 @@ pub fn execute_one<O: Observer>(
     let pre_clk = core.clk;
     if let Some(dr) = bus.delta_ring.as_deref_mut() {
         dr.begin(pre_pc, pre_a, pre_x, pre_y, pre_sp, pre_p, pre_clk);
+        // Spec 927 — Kawari logs its VRAM and DMA writes for this instruction only.
+        if let Some(k) = bus.fb.kawari.as_deref_mut() {
+            k.write_log.clear();
+            k.log_writes = dr.enabled();
+        }
     }
     let result = c64_6510core_execute(core, bus, int);
     if let Some((opcode_pc, opcode, _p1, _p2hi, _fetch_clk)) = bus.fetch.take() {
@@ -702,6 +709,12 @@ pub fn execute_one<O: Observer>(
             // The monitor's boundary check took no interrupt: no cycle ran, nothing to undo.
             dr.abort();
         } else {
+            // Spec 927 — Kawari's writes of this instruction join its entry.
+            if let Some(k) = bus.fb.kawari.as_deref_mut() {
+                for (space, addr, old, new) in k.write_log.drain(..) {
+                    dr.record_space_write(space, addr, old, new);
+                }
+            }
             dr.commit();
         }
     }

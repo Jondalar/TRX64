@@ -1,7 +1,9 @@
 # 927 — Kawari VIC-II
 
-**Status:** READY (2026-12-27) — assessed and refined with the owner, every decision in §5 taken;
-not built.
+**Status:** IN PROGRESS (2026-12-27) — every decision in §5 taken. Built: B1, the core (switch,
+state, dispatcher, register file, math, ports, overlay, IRQ bit 4, engines and DMA, reset,
+checkpoint/ring/delta ring) in `crates/trx64-core/src/kawari/`. Open: B2 picture, B3
+co-processor/EEPROM/SPI, C doors (monitor lens, `io`, daemon, FFI, CLI).
 **Source:** owner, 2026-12-27: "Ich möchte, dass wir Kawari in vollem Umfang supporten … Neuer
 Bildpfad dazu, I/O register, Coprozessor".
 **Kawari is a TRX64 feature:** a setting of the machine in TRX64 itself, not a separate build or

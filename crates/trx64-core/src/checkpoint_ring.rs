@@ -69,7 +69,16 @@ pub const ANCHOR_BYTES_ESTIMATE: u64 = 100 * 1024;
 /// room. The budget is a SAFETY CEILING, so it must never be the thing that decides the
 /// window — the entry cap is.
 pub fn checkpoint_ring_budget_for(max_entries: u64) -> u64 {
-    (max_entries.max(1) + 16) * ANCHOR_BYTES_ESTIMATE
+    checkpoint_ring_budget_for_anchor(max_entries, ANCHOR_BYTES_ESTIMATE)
+}
+
+/// Spec 927 — an anchor of a machine with Kawari on also carries the 64 KiB video RAM
+/// (`kawari.vram`, a second raw slot) and Kawari's register state.
+pub const ANCHOR_BYTES_ESTIMATE_KAWARI: u64 = ANCHOR_BYTES_ESTIMATE + RAM_BYTES + 4 * 1024;
+
+/// [`checkpoint_ring_budget_for`] for an anchor of `anchor_bytes`.
+pub fn checkpoint_ring_budget_for_anchor(max_entries: u64, anchor_bytes: u64) -> u64 {
+    (max_entries.max(1) + 16) * anchor_bytes
 }
 
 /// Spec 772 — max LIVE entries the ring retains = `ceil(seconds / (cadenceFrames/fps))`
@@ -181,6 +190,8 @@ struct RingEntry {
     /// capture and never hit. Media is the opposite (unchanged across a whole ring) and
     /// stays pooled.
     raw: Vec<(&'static str, Vec<u8>)>,
+    /// Spec 927 — slab slots this entry holds ([`slots_of`]).
+    slots: u64,
 }
 
 /// Spec 807 §4.3 — payload paths whose `{ $ta }` blob is moved out of the JSON tree
@@ -190,11 +201,20 @@ struct RingEntry {
 /// only on an explicit full `checkpoint/capture` (the per-frame producers omit them
 /// entirely since Spec 807 §4.1) — but when they are there they are 216 KiB each, so
 /// they are worth the same treatment.
-const RAW_SLOTS: [&str; 3] = [
+///
+/// `kawari.vram` (spec 927) is there only when the machine has Kawari on; it takes a
+/// second slot of the slab (see [`slots_of`]).
+const RAW_SLOTS: [&str; 4] = [
     "ram",
     "vicPresentation.literalPortFb",
     "vicPresentation.literalPortFbStable",
+    "kawari.vram",
 ];
+
+/// Spec 927 — the slots an entry holds: one for RAM, one more for Kawari's VRAM.
+fn slots_of(raw: &[(&'static str, Vec<u8>)]) -> u64 {
+    1 + raw.iter().any(|(p, _)| *p == "kawari.vram") as u64
+}
 
 /// Read a `RAW_SLOTS` path out of a payload tree (one level of nesting).
 fn raw_slot_get<'a>(payload: &'a Value, path: &str) -> Option<&'a Value> {
@@ -275,6 +295,9 @@ pub struct RuntimeCheckpointRing {
     /// runtime-checkpoint-ring.ts:161 — content-addressed disk-image pool.
     disk_pool: HashMap<String, PooledBlob>,
     disk_pool_bytes: u64,
+    /// Spec 927 — the anchor size the byte bound is sized for: the default, or the
+    /// bigger Kawari anchor once one was captured (it carries the VRAM).
+    anchor_bytes: u64,
 }
 
 impl RuntimeCheckpointRing {
@@ -304,6 +327,7 @@ impl RuntimeCheckpointRing {
             seq: 0,
             disk_pool: HashMap::new(),
             disk_pool_bytes: 0,
+            anchor_bytes: ANCHOR_BYTES_ESTIMATE,
         }
     }
 
@@ -325,7 +349,7 @@ impl RuntimeCheckpointRing {
         // Grow the byte bound with the entry cap. Eviction fires on whichever bound hits
         // first, so leaving the budget behind would mean asking for sixty seconds and
         // quietly getting ten — the cap says 3000, the slab says 512, and the slab wins.
-        let want_budget = checkpoint_ring_budget_for(self.max_entries);
+        let want_budget = checkpoint_ring_budget_for_anchor(self.max_entries, self.anchor_bytes);
         if want_budget > self.budget_bytes {
             let extra = (want_budget - self.budget_bytes) / SLOT_BYTES;
             let base = self.slot_count;
@@ -480,7 +504,13 @@ impl RuntimeCheckpointRing {
 
         // Acquire a slot (evict the oldest unpinned entry if full). This may fail
         // when every entry is pinned — error out before mutating the payload/pool.
-        let slot_idx = self.acquire_slot()?;
+        // Spec 927 — a Kawari anchor holds a second slot (its VRAM). The first one grows
+        // the byte bound to the bigger anchor, so the slab never decides the window.
+        let kawari_anchor = ta_len(raw_slot_get(&payload, "kawari.vram")).unwrap_or(0) > 0;
+        if kawari_anchor {
+            self.grow_for_anchor(ANCHOR_BYTES_ESTIMATE_KAWARI);
+        }
+        let slot_idx = self.acquire_slots(1 + kawari_anchor as u64)?;
 
         // Extract pooled media blobs (content-addressed dedup). For each pooled
         // slot holding a non-empty `{ $ta }` blob: hash it, refcount/insert into
@@ -547,11 +577,13 @@ impl RuntimeCheckpointRing {
         // accounting (free_slots) consistent with the TS for the stats contract.
         let _ = slot_idx;
         let _ = (fb_len, fb_stable_len); // validated above; no longer part of the size
+        let slots = slots_of(&raw);
         self.entries.push(RingEntry {
             r: r.clone(),
             payload: payload_bytes,
             blob_hashes,
             raw,
+            slots,
         });
         Ok(r)
     }
@@ -561,7 +593,7 @@ impl RuntimeCheckpointRing {
     /// count OR the max-entries cap. The cap keeps the LIVE entry count ≤ max_entries
     /// after this capture (the ring is the short UI-scrub buffer; deep history = the
     /// recorder). Pinned entries are exempt from both bounds.
-    fn acquire_slot(&mut self) -> Result<u64, String> {
+    fn acquire_slots(&mut self, n: u64) -> Result<u64, String> {
         // Spec 772 — entry-count cap: evict oldest-unpinned until adding one more keeps
         // the live count ≤ max_entries. (No-op when max_entries == u64::MAX.)
         while (self.entries.len() as u64) + 1 > self.max_entries {
@@ -571,7 +603,7 @@ impl RuntimeCheckpointRing {
             }
         }
         // Byte-budget bound: a full slab evicts the oldest unpinned entry to free a slot.
-        if self.free_slots.is_empty() {
+        while (self.free_slots.len() as u64) < n {
             let idx = self.entries.iter().position(|e| !e.r.pinned);
             match idx {
                 Some(i) => self.remove_entry_at(i),
@@ -583,7 +615,31 @@ impl RuntimeCheckpointRing {
                 }
             }
         }
-        Ok(self.free_slots.pop().unwrap())
+        let mut first = 0;
+        for _ in 0..n {
+            first = self.free_slots.pop().unwrap();
+        }
+        Ok(first)
+    }
+
+    /// Spec 927 — grow the byte bound (and the slab) to `anchor_bytes` per anchor of the
+    /// entry cap, as [`set_max_entries`](Self::set_max_entries) does for the default
+    /// anchor. An unbounded ring (`max_entries == u64::MAX`) keeps its budget.
+    fn grow_for_anchor(&mut self, anchor_bytes: u64) {
+        self.anchor_bytes = self.anchor_bytes.max(anchor_bytes);
+        if self.max_entries == u64::MAX {
+            return;
+        }
+        let want_budget = checkpoint_ring_budget_for_anchor(self.max_entries, anchor_bytes);
+        if want_budget > self.budget_bytes {
+            let extra = (want_budget - self.budget_bytes) / SLOT_BYTES;
+            let base = self.slot_count;
+            for i in 0..extra {
+                self.free_slots.push(base + i);
+            }
+            self.slot_count += extra;
+            self.budget_bytes = want_budget;
+        }
     }
 
     /// runtime-checkpoint-ring.ts:283-288 — remove entry `idx`, release its slot +
@@ -596,7 +652,9 @@ impl RuntimeCheckpointRing {
         // The freed slot returns to the pool (LIFO); we mint a fresh index by the
         // current free-list length to keep `free_slots.len()` == available slots.
         // (The exact slab index is irrelevant in TRX64 — only the count is observed.)
-        self.free_slots.push(self.free_slots.len() as u64);
+        for _ in 0..gone.slots {
+            self.free_slots.push(self.free_slots.len() as u64);
+        }
         for hash in gone.blob_hashes.values() {
             self.release_disk_image(Some(hash));
         }
@@ -805,6 +863,7 @@ impl RuntimeCheckpointRing {
                     byte_size: a.byte_size,
                     created_at_ms: a.created_at_ms,
                 },
+                slots: slots_of(&raw),
                 payload: serde_json::to_vec(&payload).unwrap_or_default(),
                 blob_hashes,
                 raw,
@@ -813,7 +872,10 @@ impl RuntimeCheckpointRing {
         // Restore the seq counter (must be ≥ the count to never collide), and rebuild
         // the free-slot accounting to keep the stats contract consistent.
         ring.seq = d.seq.max(ring.entries.len() as u64);
-        let used = ring.entries.len() as u64;
+        let used: u64 = ring.entries.iter().map(|e| e.slots).sum();
+        if ring.entries.iter().any(|e| e.slots > 1) {
+            ring.anchor_bytes = ANCHOR_BYTES_ESTIMATE_KAWARI;
+        }
         let free = ring.slot_count.saturating_sub(used);
         let mut i = free;
         while i > 0 {

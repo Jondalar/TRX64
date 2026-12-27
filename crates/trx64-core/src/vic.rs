@@ -145,9 +145,27 @@ pub struct VicMemView<'a> {
     /// the window (= VICE's non-NULL `ultimax_romh_phi1_ptr`). `None` on every ordinary
     /// machine, which is the condition the whole ultimax branch is gated on.
     pub romh: Option<&'a [u8]>,
+    /// Spec 927 — Kawari's 64 KiB video RAM, when the machine has a Kawari. `None` on
+    /// every stock machine. The VIC reads it only in a phi1 slot that carries a
+    /// VRAM→DRAM transfer (`KawariDmaPort`).
+    pub vram: Option<&'a [u8]>,
 }
 
 impl<'a> VicMemView<'a> {
+    /// Spec 927 — whether a VIC phi1 access at `addr` (14 bits, bank added) reaches RAM:
+    /// the same decode as [`vic_phi1`](Self::vic_phi1), asked for the write a Kawari
+    /// VRAM→DRAM transfer makes. Character ROM (banks 0/2, $1000-$1FFF) and an ultimax
+    /// cartridge's ROMH ($3000-$3FFF of each bank) take no write: the VIC drives R/W
+    /// low itself (`rw_ctl`, vicii.v:900-912), and the PLA selects a ROM there.
+    #[inline]
+    pub fn vic_phi1_is_ram(&self, addr: u16) -> bool {
+        let a = addr.wrapping_add(self.vbank);
+        if self.romh.is_some() {
+            return (a & 0x3fff) < 0x3000;
+        }
+        !((a & 0x7000) == 0x1000 && self.char_rom.is_some())
+    }
+
     /// PORT OF: vicii-fetch.c:50 fetch_phi1 (= fetch_phi2 — identical C64 wiring).
     /// `addr = ((addr + vbank) & $FFFF) | 0`; CHARGEN overlay when
     /// `(addr & $7000) == $1000` (banks 0 + 2). Else RAM.
@@ -201,7 +219,7 @@ impl VicMemView<'static> {
     /// A view returning 0 for every read (no char ROM, flat zero colour RAM).
     #[inline]
     pub fn null() -> Self {
-        VicMemView { ram: &ZERO_RAM, char_rom: None, color_ram: &ZERO_RAM[..0x400], vbank: 0, romh: None }
+        VicMemView { ram: &ZERO_RAM, char_rom: None, color_ram: &ZERO_RAM[..0x400], vbank: 0, romh: None, vram: None }
     }
 }
 
@@ -1186,6 +1204,35 @@ pub fn u64_menu_as_d031(prefer: u8) -> u8 {
 }
 
 
+/// Spec 927 — the VIC's side of a Kawari DRAM↔VRAM transfer (H/registers_common.vi:
+/// 2035-2073, H/addressgen.v:195-252). Kawari arms it; the VIC, in each phi1 slot the RTL
+/// gives the transfer — an idle slot (`VIC_LI`) or a g-access slot while the matrix is
+/// idle (`VIC_LG && idle`) — puts `addr` (14 bits) on its own bus instead of the idle
+/// address, and records what the slot moved. Kawari consumes the record after the tick.
+///
+/// Lives in the VIC because the slot IS the VIC's fetch: the byte a DRAM→VRAM slot
+/// reads is the byte the VIC's fetch latch sees, and the byte a VRAM→DRAM slot drives
+/// is what the idle g-access shows. Disarmed it costs one test in the two idle fetches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KawariDmaPort {
+    /// A transfer has bytes left. Set and cleared by Kawari.
+    pub armed: bool,
+    /// VRAM→DRAM (`video_ram_copy_dir` = 1); else DRAM→VRAM.
+    pub to_dram: bool,
+    /// `dma_addr`; only bits 13:0 reach the VIC's bus, CIA2 gives the bank.
+    pub addr: u16,
+    /// `video_ram_copy_src`, the VRAM byte a VRAM→DRAM slot drives.
+    pub src: u16,
+    /// Set by the VIC when this cycle's phi1 slot carried a transfer.
+    pub hit: bool,
+    /// The byte the slot moved.
+    pub data: u8,
+    /// The C64 address the slot reached (bank + 14 bits).
+    pub abs: u16,
+    /// Whether the PLA selects RAM at `abs` for a VIC access.
+    pub ram: bool,
+}
+
 /// VERBATIM per-cycle VIC-II state. Field names follow VICE's `vicii` struct
 /// (viciitypes.h). The public fields used by render.rs / vsf.rs / the daemon
 /// (`regs`, `raster_line`, `raster_cycle`, `raster_irq_line`, `allow_bad_lines`,
@@ -1276,7 +1323,8 @@ pub struct VicII {
     /// Start-of-frame latch (vicii.start_of_frame).
     pub start_of_frame: bool,
 
-    /// IRQ latch register (vicii.irq_status) — bits 0..3 + bit7 summary.
+    /// IRQ latch register (vicii.irq_status) — bits 0..3 + bit7 summary; bit 4 is
+    /// Kawari's IDMA (spec 927), never set on a stock VIC.
     pub irq_status: u8,
     /// Raster compare line (vicii.raster_irq_line) — 9-bit.
     pub raster_irq_line: u16,
@@ -1438,6 +1486,8 @@ pub struct VicII {
     /// The glue logic between CIA2 port A and the VIC bank (`c64gluelogic.c`); its type is
     /// the model row's (`glue.rs`). VICE keeps `vbank_phi1/2` here too.
     pub glue: crate::glue::GlueLogic,
+    /// Spec 927 — the Kawari DRAM↔VRAM slot hook. Disarmed on every stock machine.
+    pub kawari_dma: KawariDmaPort,
 }
 
 impl Default for VicII {
@@ -1581,6 +1631,7 @@ impl VicII {
             frame: 0,
             irq_line: false,
             ba_low_flag: false,
+            kawari_dma: KawariDmaPort::default(),
             last_steal_on_bus: 0,
             // Per-cycle fetch results.
             gbuf: 0,
@@ -1869,7 +1920,7 @@ impl VicII {
     /// the output line level (irq_line) from irq_status & regs[0x1a]. The
     /// `maincpu_set_irq` host call is replaced by latching `irq_line`, which the
     /// full-machine run loop samples into the CPU's INT_SRC_VIC each boundary.
-    fn vicii_irq_set_line(&mut self) {
+    pub(crate) fn vicii_irq_set_line(&mut self) {
         if self.irq_status & self.regs[R_IRQ_MASK as usize] != 0 {
             self.irq_status |= 0x80;
             self.irq_line = true;
@@ -2574,6 +2625,12 @@ impl VicII {
         if cycle_is_fetch_g(cycle_flags) {
             self.last_read_phi1 = if !self.idle_state {
                 self.vicii_fetch_graphics(mem)
+            } else if self.kawari_dma.armed {
+                // Spec 927 — `VIC_LG && idle`: the idle g-access carries the transfer
+                // (H/addressgen.v:195-203), and the g-data latch takes its byte.
+                let data = self.kawari_dma_slot(mem);
+                self.gbuf = data;
+                data
             } else {
                 self.vicii_fetch_idle_gfx(mem)
             };
@@ -2593,7 +2650,33 @@ impl VicII {
             self.last_read_phi1 = self.vicii_fetch_refresh(mem);
             return;
         }
+        if self.kawari_dma.armed {
+            // Spec 927 — `VIC_LI`: the idle slot carries the transfer (H/addressgen.v:248-252).
+            self.last_read_phi1 = self.kawari_dma_slot(mem);
+            return;
+        }
         self.last_read_phi1 = mem.vic_phi1(0x3fff); // vicii_fetch_idle.
+    }
+
+    /// Spec 927 — one Kawari transfer slot. DRAM→VRAM: the VIC reads `addr` through its
+    /// own view (bank, character ROM, ultimax ROMH all apply, H/addressgen.v puts only
+    /// `dma_addr[13:0]` out). VRAM→DRAM: Kawari drives the VRAM byte onto the data bus
+    /// (`dbo <= video_ram_data_out_a`, `rw_ctl <= 1`) and the PLA decides whether DRAM
+    /// takes it — recorded here, written by Kawari after the tick.
+    #[cold]
+    fn kawari_dma_slot(&mut self, mem: &VicMemView) -> u8 {
+        let p = &mut self.kawari_dma;
+        let a14 = p.addr & 0x3fff;
+        let data = if p.to_dram {
+            mem.vram.map(|v| v[p.src as usize]).unwrap_or(0xff)
+        } else {
+            mem.vic_phi1(a14)
+        };
+        p.hit = true;
+        p.data = data;
+        p.abs = a14.wrapping_add(mem.vbank);
+        p.ram = mem.vic_phi1_is_ram(a14);
+        data
     }
 
     /// PORT OF: vicii-fetch.c:203 vicii_fetch_refresh.
@@ -2749,6 +2832,14 @@ impl VicII {
 
     /// `steal_cycles` over `tick_g::<REC>` (Spec 859).
     pub fn steal_cycles_g<const REC: bool>(&mut self, mem: &VicMemView) -> u32 {
+        self.steal_loop(|v| v.tick_g::<REC>(mem))
+    }
+
+    /// The steal loop of [`steal_cycles_g`](Self::steal_cycles_g) over a caller's cycle:
+    /// `cycle` ticks the VIC one cycle and returns its BA. Spec 927: a machine with a
+    /// Kawari runs Kawari's cycle beside each VIC tick, which needs the RAM the view
+    /// borrows, so the bus supplies the whole cycle and this keeps the one loop.
+    pub fn steal_loop(&mut self, mut cycle: impl FnMut(&mut VicII) -> bool) -> u32 {
         if !self.ba_low_flag {
             return 0;
         }
@@ -2757,7 +2848,7 @@ impl VicII {
         loop {
             // VICE order: maincpu_clk++ (the caller folds `stolen` into clk) THEN
             // vicii_cycle(). Each tick() is one stolen cycle that re-samples BA.
-            let ba = self.tick_g::<REC>(mem);
+            let ba = cycle(self);
             stolen += 1;
             // Spec 850 — AEC follows BA down three cycles late (`prefetch_cycles`), and
             // comes back up with it. While it is high the CPU still drives the address.
@@ -3193,6 +3284,40 @@ impl VicII {
     }
 }
 
+impl VicII {
+    // =========================================================================
+    // SECTION — Spec 927: Kawari's IDMA/EDMA, bit 4 of $D019/$D01A.
+    //
+    // The bits live in the VIC's own latch and mask (`irq_status` / `regs[0x1a]`), so
+    // the IRQ line and the summary bit 7 come out of `vicii_irq_set_line` unchanged, as
+    // H/vicii.v:611-615 ORs `idma & edma` into `irq`. On a stock machine bit 4 is never
+    // set (`write_reg` masks both to the low nibble), so nothing here runs.
+    // =========================================================================
+
+    /// An engine finished: `idma <= TRUE` (H/registers_common.vi:2010-2073, 2300).
+    pub fn kawari_idma_set(&mut self) {
+        self.irq_status |= 0x10;
+        self.vicii_irq_set_line();
+    }
+
+    /// The bit-4 half of a `$D019` / `$D01A` store. Taken locked or not:
+    /// `idma_clr <= wd[4]` and `edma <= wd[4]` have no lock term (H/registers_common.vi:
+    /// 1743, 1752); the fork masks them while locked, the RTL does not (inventory §6.1.12).
+    pub fn kawari_irq_store(&mut self, reg: u8, value: u8) {
+        match reg & 0x3f {
+            0x19 if value & 0x10 != 0 => self.irq_status &= !0x10,
+            0x1a => self.regs[0x1a] = (self.regs[0x1a] & 0x0f) | (value & 0x10),
+            _ => return,
+        }
+        self.vicii_irq_set_line();
+    }
+
+    /// IDMA and EDMA as the latch and mask hold them.
+    pub fn kawari_irq_bits(&self) -> (bool, bool) {
+        (self.irq_status & 0x10 != 0, self.regs[0x1a] & 0x10 != 0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3229,6 +3354,7 @@ mod tests {
             color_ram: &ram[0xd800..0xdc00],
             vbank: 0,
             romh: Some(&romh),
+            vram: None,
         };
         assert_eq!(v.vic_phi1(0x3000), 0xbb, "the window starts at the cart's $F000");
         assert_eq!(v.vic_phi1(0x3fff), 0xcc);
@@ -3250,6 +3376,7 @@ mod tests {
                 color_ram: &ram[0xd800..0xdc00],
                 vbank: bank * 0x4000,
                 romh: Some(&romh),
+                vram: None,
             };
             assert_eq!(v.vic_phi1(0x3234), 0x77, "bank {bank} reaches the cart too");
         }
@@ -3272,6 +3399,7 @@ mod tests {
             color_ram: &ram[0xd800..0xdc00],
             vbank: 0,
             romh: None,
+            vram: None,
         };
         assert_eq!(plain.vic_phi1(0x1000), 0x99, "an ordinary C64 sees CHARGEN here");
 
@@ -3291,6 +3419,7 @@ mod tests {
             color_ram: &ram[0xd800..0xdc00],
             vbank: 0,
             romh: None,
+            vram: None,
         };
         assert_eq!(v.vic_phi1(0x1000), 0x99, "CHARGEN in banks 0 and 2");
         assert_eq!(v.vic_phi1(0x9000), 0x99);
