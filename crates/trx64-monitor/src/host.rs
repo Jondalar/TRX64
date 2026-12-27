@@ -24,6 +24,9 @@ pub enum Device {
     /// the real drive is swapped in and out of position A, so the device means the
     /// same thing on both hosts.
     Drive(u8),
+    /// Spec 927 — the Kawari VIC-II's co-processor, a 6502 whose whole 16-bit space is
+    /// the chip's 64 KiB video RAM (`coproc`). Present while the machine has a Kawari.
+    Coproc,
     /// Anything a host adds. The str is the name the user types after `device`.
     Host(&'static str),
 }
@@ -37,6 +40,7 @@ impl Device {
         match self {
             Device::C64 => "c64",
             Device::Drive(u) => DRIVE_NAMES.get((*u as usize).wrapping_sub(8)).copied().unwrap_or("drive?"),
+            Device::Coproc => "coproc",
             Device::Host(n) => n,
         }
     }
@@ -226,9 +230,10 @@ pub trait MonitorHost {
         None
     }
 
-    /// The devices `device` will accept, for the error message and for `help`: the C64
-    /// and a `drive<unit>` for every drive position that is powered (Spec 871) — the
-    /// drives the machine has on its bus.
+    /// The devices `device` will accept, for the error message and for `help`: the C64,
+    /// a `drive<unit>` for every drive position that is powered (Spec 871) — the drives
+    /// the machine has on its bus — and the Kawari co-processor while the machine has a
+    /// Kawari (Spec 927).
     fn devices(&mut self) -> Vec<Device> {
         let m = self.machine();
         let mut out = vec![Device::C64];
@@ -237,6 +242,9 @@ pub trait MonitorHost {
             if d.powered() {
                 out.push(Device::Drive(d.unit()));
             }
+        }
+        if m.kawari_enabled() {
+            out.push(Device::Coproc);
         }
         out
     }
@@ -265,6 +273,18 @@ pub trait MonitorHost {
         Err(self.unavailable("run control"))
     }
 
+    /// Spec 927 — advance the machine to the frame boundary (raster line 0), the one place
+    /// the Kawari switch happens, on the host's own run path (its traces, observers and
+    /// anchors see the cycles). The library calls it only when the machine is not on line
+    /// 0 already, and checks the line afterwards.
+    ///
+    /// The default REFUSES, for the reason `reset` does: the library cannot run the
+    /// machine itself without bypassing what the host's run loop does with every cycle.
+    /// Without it the switch still works where the machine already stands on line 0.
+    fn run_to_frame_boundary(&mut self) -> Result<(), String> {
+        Err(self.unavailable("running to the frame boundary"))
+    }
+
     /// Halt or release the machine. A host implements it with whatever stop it has; the
     /// second host routes it through the firmware so the firmware stays consistent with
     /// the machine it is hosting.
@@ -289,7 +309,7 @@ pub trait MonitorHost {
     fn on_effect(&mut self, _effect: MachineEffect) {}
 
     /// A write the monitor just performed, and the bank lens it went through ("ram",
-    /// "io", "cpu", "rom", "cart"). The WRITE itself is the library's — it is the
+    /// "io", "cpu", "rom", "cart", "vram"). The WRITE itself is the library's — it is the
     /// machine's own memory, and both hosts have the same `trx64_core::Machine`. What
     /// it MEANS is the host's.
     ///

@@ -289,7 +289,14 @@ pub fn text_screen(m: &Machine) -> TextScreen {
 /// inspecting a register does to the machine exactly what the CPU would. That toggle was
 /// stored and never consulted here, which made the monitor's own `sidefx = on (monitor
 /// reads are LIVE — I/O side effects)` reply untrue.
+///
+/// Spec 927 — `vram` is Kawari's 64 KiB video RAM, read through the door
+/// (`Machine::kawari_read_vram`), which has no side effect under either toggle. With
+/// Kawari off it reads `$ff`; the verbs refuse the lens first ([`need_vram`]).
 pub fn monitor_read(mon: &MonitorState, m: &mut Machine, addr: u16, lens: &str) -> u8 {
+    if lens == "vram" {
+        return m.kawari_read_vram(addr).unwrap_or(0xff);
+    }
     if mon.sidefx_on && matches!(lens, "cpu" | "io") {
         m.read_full_live(addr)
     } else {
@@ -308,6 +315,11 @@ pub fn monitor_write(host: &mut dyn MonitorHost, addr: u16, bytes: &[u8], lens: 
         "io" => {
             host.machine().poke_io(addr, bytes);
         }
+        // Spec 927 — Kawari's video RAM, through the door. It refuses with Kawari off,
+        // and so does every verb that takes the lens, before it gets here.
+        "vram" => {
+            let _ = host.machine().kawari_write_vram(addr, bytes);
+        }
         _ => {
             let m = host.machine();
             for (i, b) in bytes.iter().enumerate() {
@@ -316,6 +328,111 @@ pub fn monitor_write(host: &mut dyn MonitorHost, addr: u16, bytes: &[u8], lens: 
         }
     }
     host.on_machine_write(lens);
+}
+
+/// Spec 927 — the `vram` lens is Kawari's video RAM: refuse it, by name, on a machine
+/// without a Kawari, instead of dumping `$ff`s that look like memory.
+pub fn need_vram(m: &Machine, verb: &str, lens: &str) -> Result<(), String> {
+    if lens == "vram" && !m.kawari_enabled() {
+        return Err(format!("{verb}: the vram lens is Kawari's video RAM, and this machine has no Kawari — `kawari on` first"));
+    }
+    Ok(())
+}
+
+/// Spec 927 — a byte as the Kawari co-processor reads it: its whole 16-bit space is VRAM,
+/// except that a read of `$FFFC/$FFFD` answers CPU_START (`coproc.rs`, `a >> 1 == 0x7ffe`).
+/// `start` is the co-processor's start register.
+pub fn coproc_peek(m: &Machine, start: u16, addr: u16) -> u8 {
+    match addr {
+        0xfffc => start as u8,
+        0xfffd => (start >> 8) as u8,
+        _ => m.kawari_read_vram(addr).unwrap_or(0xff),
+    }
+}
+
+/// The co-processor core's microcode states by number (`kawari_cpu.rs`, `ABS0` = 0 …
+/// `ZPX1` = 49), for the `r` panel.
+const COPROC_STATES: [&str; 50] = [
+    "ABS0", "ABS1", "ABSX0", "ABSX1", "ABSX2", "BRA0", "BRA1", "BRA2", "BRK0", "BRK1", "BRK2", "BRK3",
+    "DECODE", "FETCH", "INDX0", "INDX1", "INDX2", "INDX3", "INDY0", "INDY1", "INDY2", "INDY3", "JMP0",
+    "JMP1", "JMPI0", "JMPI1", "JSR0", "JSR1", "JSR2", "JSR3", "PULL0", "PULL1", "PULL2", "PUSH0",
+    "PUSH1", "READ", "REG", "RTI0", "RTI1", "RTI2", "RTI3", "RTI4", "RTS0", "RTS1", "RTS2", "RTS3",
+    "WRITE", "ZP0", "ZPX0", "ZPX1",
+];
+
+/// The name of a co-processor microcode state.
+pub fn coproc_state_name(state: u8) -> &'static str {
+    COPROC_STATES.get(state as usize).copied().unwrap_or("?")
+}
+
+/// Kawari's chip model numbers (`$1F` / `chip`), as the board names them.
+fn kawari_chip_name(chip: u8) -> &'static str {
+    match chip {
+        0 => "6567R8",
+        1 => "6569R3",
+        2 => "6567R56A",
+        3 => "6569R1",
+        _ => "?",
+    }
+}
+
+/// Spec 927 — the `kawari` report: off, or the chip, its lock, ports, engines,
+/// co-processor and the two images.
+pub fn kawari_report(m: &Machine) -> String {
+    let Some(k) = m.kawari_status() else {
+        return "kawari: off — the VIC-II is the model's. `kawari on` puts a Kawari in at the next frame boundary".into();
+    };
+    let lock = if k.unlocked {
+        "unlocked — Kawari answers $d02f-$d03f".to_string()
+    } else {
+        format!("locked ({} of 4 unlock bytes seen) — $d02f-$d03f answer as without it", k.activation_ctr)
+    };
+    let busy = |b: bool| if b { "busy" } else { "idle" };
+    let mut out = vec![
+        format!(
+            "kawari: on, {lock}\n  chip {} ({})  version {}.{}  cap ${:02x}/${:02x}",
+            kawari_chip_name(k.chip),
+            k.chip,
+            trx64_core::kawari::VERSION_MAJOR,
+            trx64_core::kawari::VERSION_MINOR,
+            trx64_core::kawari::CAP_LO,
+            trx64_core::kawari::CAP_HI
+        ),
+        format!(
+            "  flags ${:02x}  video mode ${:02x}/${:02x}\n  port 1 ${:02x}{:02x} inc ${:02x}   port 2 ${:02x}{:02x} inc ${:02x}",
+            k.flags, k.video_mode1, k.video_mode2, k.port1[1], k.port1[0], k.port1[2], k.port2[1], k.port2[0], k.port2[2]
+        ),
+        format!(
+            "  engines: copy {}  fill {}  dma {}  blit {}",
+            busy(k.copy_busy), busy(k.fill_busy), busy(k.dma_busy), busy(k.blit_busy)
+        ),
+    ];
+    if let Some(c) = m.kawari_coproc_status() {
+        out.push(format!(
+            "  coproc: pc ${:04x}  {}{}{}{}  speed {}  start ${:04x}{}   (`device coproc` for r/m/d)",
+            c.pc,
+            if c.reset { "reset" } else { "running" },
+            if c.hold { " hold" } else { "" },
+            if c.irq { " irq" } else { "" },
+            if c.nmi { " nmi" } else { "" },
+            c.speed,
+            c.start,
+            if c.stalled { "  stalled" } else { "" }
+        ));
+    }
+    let (ed, fd) = m.kawari_images_dirty().unwrap_or((false, false));
+    let dirty = |d: bool| if d { "changed since loaded" } else { "clean" };
+    out.push(format!(
+        "  eeprom {} bytes, {}{}   flash {} bytes, {}{}{}",
+        m.kawari_eeprom_image().map_or(0, |i| i.len()),
+        dirty(ed),
+        if k.eeprom_busy { ", busy" } else { "" },
+        m.kawari_flash_image().map_or(0, |i| i.len()),
+        dirty(fd),
+        if k.flash_busy { ", busy" } else { "" },
+        if k.flash_verify_error { ", verify error" } else { "" }
+    ));
+    out.join("\n")
 }
 
 /// T2.8 — the `help`/`?` text. VERBATIM copy of the monitor-shell.ts help block
@@ -369,27 +486,27 @@ pub fn monitor_help_text() -> String {
         "    flow             interrupt/trap flow frame stack (panel)",
         "    bt               backtrace (stack scan + flow frames)",
         "    reset [cold]     warm reset (the RESET line, RAM kept); `reset cold` power-cycles",
-        "  MEMORY (bank lens: cpu|ram|rom|io|cart, default cpu = what CPU sees)",
+        "  MEMORY (bank lens: cpu|ram|rom|io|cart|vram, default cpu = what CPU sees; vram = the Kawari VIC-II's 64 KiB video RAM, with Kawari on)",
         "    m [lens] <a> [b] memory dump ($20/row + petscii; default len $800)",
         "    d [lens] [a] [end] disassemble: a..end range (VICE), or ~16 from a/PC",
         "    sd [n]           step+disasm: the REAL executed path, loops folded (dynamic)",
         "    df [-i] [a] [n]  follow-disasm: walk control flow (static); -i asks at branches (df t|f|b)",
         "    screen           decode the 40x25 text screen (real screen pointer)",
-        "    io [1|addr]      I/O area per device: register hex (peek) + state details (VICE io)",
+        "    io [1|addr]      I/O area per device: register hex (peek) + state details (VICE io); with Kawari on also its $d02f-$d03f, the lock and the 256-byte overlay, side-effect free",
         "    iec              the serial bus: ATN/CLK/DATA, their level, and WHICH side is pulling each one low, plus both ends as their CPUs see them ($DD00 and the 1541's $1800). A released line is high and any device may pull it low, so \"who is low\" is per-device, not a bus-wide state. Answers the only question an IEC stall ever asks.",
         "    folder [unit]    a folder device on the bus: its protocol state, open channels and last status",
         "    folder attach <unit> <path> [ultimate|vice|sd2iec] [ro] [boot=<file>] [open_us=<N>] [sector_us=<N>] · folder detach <unit>  put a folder (or, with sd2iec, a card of .d64/.d81 images) on the bus at unit 8-11, or take it off. A powered drive at that unit refuses: `drivepower <unit> off` first",
         "    pot [<1|2> <x> <y> | <1|2> off]  the POT lines ($D419/$D41A): the selection CIA1 drives, each port's value or open, what a read answers now, cycles to the next sample, reads. With a port: set its x/y bytes (final, $FF = open) or clear it",
         "    bitmap <a> [w h] [hires|charset|sprite]  render a RAM range to a PNG (scrub gfx)",
-        "    bank [lens]      show/set the sticky default lens for m/d",
+        "    bank [lens]      show/set the sticky default lens for m/d/wr",
         "    wr [lens] <a> <b..>  write exactly these bytes from a",
-        "    f <a> <b> <d..>  fill range a..b with repeating data",
+        "    f [lens] <a> <b> <d..>  fill range a..b with repeating data (lens default cpu, e.g. `f vram 0000 03ff 20`)",
         "    a <a> [instr]    assemble; `a c000` enters assemble mode (type lines, empty exits)",
         "    asm <a> [<<TAG]  assemble a BLOCK at a: lines are collected until `end` (or TAG), then assembled as one — labels (`loop:`), `name = value`, `*`, `<`/`>`, `+`/`-`, `.byte`, `.word`, one `*=`/`.org` before the first byte. Not a build system: no includes, no macros.",
         "    asm-file <path> [a]  the same, from a file (the file's `*=` gives the address if a is omitted)",
-        "    t <a> <b> <dst>  move/copy a..b to dst (overlap-safe)",
-        "    c <a> <b> <dst>  compare a..b vs dst (list diffs)",
-        "    h <a> <b> <d..>  hunt for a byte pattern (xx = wildcard)",
+        "    t [lens] <a> <b> <dst>  move/copy a..b to dst (overlap-safe), both in one lens (default cpu)",
+        "    c [lens] <a> <b> <dst>  compare a..b vs dst (list diffs), both in one lens (default cpu)",
+        "    h [lens] <a> <b> <d..>  hunt for a byte pattern (xx = wildcard; lens default cpu)",
         "  BREAKPOINTS / OBSERVERS",
         "    bk               list breakpoints (#num $addr)",
         "    bk <a> | bk -<a> set / remove breakpoint (by addr)",
@@ -407,7 +524,7 @@ pub fn monitor_help_text() -> String {
         "    r                registers (+ flow + IRQ/NMI vectors)",
         "    r a=$42 x=$10    set registers (a/x/y/sp/pc/fl)",
         "    sidefx [on|off]  monitor read side effects (default off = peek)",
-        "    device [c64|drive<unit>]  target the C64 or the drive CPU at a unit, 1541, 1570, 1571 or 1581 (drive8 … drive11 = read-inspect r/m/d)",
+        "    device [c64|drive<unit>|coproc]  target the C64, the drive CPU at a unit, 1541, 1570, 1571 or 1581 (drive8 … drive11), or the Kawari co-processor with Kawari on (coproc: its 6502 over the video RAM) — all but c64 are read-inspect r/m/d, no stepping or breakpoints",
         "  STATE / TRACE",
         "    dump|snapshot <p>  write a .c64re snapshot; undump|loadsnapshot <p>  restore it",
         "    savecrt [\"<p>\"]  write live flash state to the mounted .crt (or to <p> as a copy)",
@@ -450,6 +567,7 @@ pub fn monitor_help_text() -> String {
         "    turbo on|off              set/clear the speed bit the way the release would ($D030 bit 0, or $D031)",
         "    turbo speed $NN           the extended speed value (u64 profile): the CPU runs at the clock it selects from the speed table",
         "                              On 128 the speed bit is STORED, not acted on: the CPU stays at 1 MHz and the picture is unchanged.",
+        "    kawari [on|off]           the Kawari VIC-II: off, or on with its lock, chip, ports, engines, co-processor and EEPROM/flash images. on|off switches it at the next frame boundary (raster line 0), never a power cycle; it powers on locked, so a program that does not unlock it sees the model's VIC-II",
         "    reu                       the REU on the expansion port, read-only: size, status, command, addresses, length, IRQ line",
         "    georam                    the GeoRAM, read-only: size, bank, window (either verb reports whichever device is attached)",
         "    uci                       the Ultimate Command Interface on the u64 profile, read-only: enabled, window, state, pointers, lengths, the IRQ and freeze lines, events the firmware has not taken. Disabled without a firmware, so the window reads open bus.",
@@ -862,6 +980,11 @@ pub fn classify(command: &str) -> MachineEffect {
     if verb == "pot" && command.split_whitespace().nth(1).is_some() {
         return MachineEffect::Mutates;
     }
+    // Spec 927 — `kawari on|off` changes the chip the machine runs (and runs it to the
+    // frame boundary); bare `kawari` only reports.
+    if verb == "kawari" && command.split_whitespace().nth(1).is_some() {
+        return MachineEffect::Mutates;
+    }
     if MUTATORS.contains(&verb.as_str()) {
         // `r` with no argument only READS the registers; only `r <reg>=<v>` writes.
         // This one line is why the classification cannot live on the host side.
@@ -875,7 +998,7 @@ pub fn classify(command: &str) -> MachineEffect {
 /// The verbs this crate owns today. A line whose verb is not here falls through to the
 /// host's own dispatch — the honest shape while the move is half done, and the shape
 /// §6 keeps afterwards for a host's own verbs.
-const OWNED: [&str; 44] = [
+const OWNED: [&str; 45] = [
     "asm",
     "r",
     "registers",
@@ -918,6 +1041,7 @@ const OWNED: [&str; 44] = [
     "georam",
     "uci",
     "pot",
+    "kawari",
     "help",
     "?",
 ];
@@ -1022,6 +1146,12 @@ pub fn try_exec(
             "device {device}: no powered drive answers to that unit now. `device` lists what is there."
         )));
     }
+    if device == Device::Coproc.name() && Device::from_name(&device, &offered).is_none() {
+        // Kawari was switched off since `device coproc`: the C64 must not answer for it.
+        return Some(Err(format!(
+            "device {device}: the machine has no Kawari now, so no co-processor. `device c64` first."
+        )));
+    }
     let selected = Device::from_name(&device, &offered).unwrap_or(Device::C64);
     if selected.is_read_inspect() && !matches!(op.as_str(), "r" | "m" | "d" | "help" | "?") {
         return Some(Err(format!(
@@ -1052,7 +1182,7 @@ fn exec_owned(
     let parse_byte = |t: Option<&String>| -> Option<u8> {
         t.and_then(|t| parse_hex(t)).and_then(|v| if v <= 0xff { Some(v as u8) } else { None })
     };
-    const LENSES: [&str; 5] = ["cpu", "ram", "rom", "io", "cart"];
+    const LENSES: [&str; 6] = ["cpu", "ram", "rom", "io", "cart", "vram"];
     // lensOf: a bank word; `default` → the sticky default. None if absent/other.
     let bank_default = mon.state.bank_default.clone();
     let lens_of = |t: Option<&String>| -> Option<String> {
@@ -1082,6 +1212,45 @@ fn exec_owned(
             // (read-only). 1:1 with monitor-shell.ts:481-488 (drive_pc / a / x / y / sp
             // / flags / drive_clk + track/halftrack), so the panel is unambiguously the
             // DRIVE core (header "1541 (drive 8)"), distinct from the C64 panel.
+            // Spec 927 — device coproc: the Kawari co-processor's registers, read-only,
+            // with its microcode state and the control bits the 6510 set.
+            if device == Device::Coproc.name() {
+                if toks[1..].iter().any(|t| t.contains('=')) {
+                    return Err("r: the co-processor's registers are read-only here (its program sets them)".into());
+                }
+                let c = host.machine().kawari_coproc_status().ok_or("r: the machine has no Kawari")?;
+                let names = ['N', 'V', '-', 'B', 'D', 'I', 'Z', 'C'];
+                let flags_str: String = names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &f)| if (c.p >> (7 - i)) & 1 != 0 { f } else { f.to_ascii_lowercase() })
+                    .collect();
+                let mut ctrl: Vec<&str> = Vec::new();
+                for (on, name) in [(c.reset, "reset"), (c.irq, "irq"), (c.nmi, "nmi"), (c.hold, "hold")] {
+                    if on {
+                        ctrl.push(name);
+                    }
+                }
+                let ctrl = if ctrl.is_empty() { "running".to_string() } else { ctrl.join(" ") };
+                let next = format!("{} ${:04x}", if c.we_r { "write" } else { "read" }, c.addr_r);
+                return Ok(format!(
+                    "kawari co-processor\n  \
+                     ADDR AC XR YR SP NV-BDIZC  state\n\
+                     .;{} {:02x} {:02x} {:02x} {:02x} {}  {}{}\n  \
+                     ctrl {}  speed {} ({} clocks per access)  start {}{}\n  \
+                     next access: {}",
+                    addr_spans::mark(&format!("{:04x}", c.pc), c.pc, SpanSpace::Vram, SpanRole::Pc, None, 1),
+                    c.a, c.x, c.y, c.s, flags_str,
+                    coproc_state_name(c.state),
+                    if c.in_reset_sequence { " (reset sequence)" } else { "" },
+                    ctrl,
+                    c.speed,
+                    1 + (1u32 << c.speed),
+                    addr_spans::addr4(c.start, SpanSpace::Vram, SpanRole::Target),
+                    if c.stalled { "  stalled (the 6510 or an engine holds the port)" } else { "" },
+                    next
+                ));
+            }
             if let Some(unit) = Device::drive_unit(&device) {
                 let m = host.machine();
                 let drv = m.drive(m.position_at_unit(unit).ok_or("no drive at that unit")?);
@@ -1285,6 +1454,7 @@ fn exec_owned(
             if bytes.is_empty() {
                 return Err("wr: need >=1 byte value ($00-$FF)".into());
             }
+            need_vram(host.machine(), "wr", &lens)?;
             monitor_write(host, addr, &bytes, &lens);
             Ok(format!("wrote {} byte(s) @ ${addr:04x} ({lens})", bytes.len()))
         }
@@ -1307,6 +1477,14 @@ fn exec_owned(
             };
             let end = parse_addr(toks.get(i + 1))
                 .unwrap_or_else(|| std::cmp::min(0xffff, start as u32 + 0x7ff) as u16);
+            // Spec 927 — device coproc reads what the co-processor reads (VRAM, with its
+            // start vector at $FFFC/$FFFD); the vram lens reads VRAM as it is.
+            let coproc_start = if device == Device::Coproc.name() {
+                Some(host.machine().kawari_coproc_status().ok_or("m: the machine has no Kawari")?.start)
+            } else {
+                need_vram(host.machine(), "m", &lens)?;
+                None
+            };
             let mut lines: Vec<String> = Vec::new();
             // for (a = start & ~0x1f; a <= end; a += 32)
             let mut a: u32 = (start & !0x1f) as u32;
@@ -1325,6 +1503,8 @@ fn exec_owned(
                     let b = if let Some(unit) = Device::drive_unit(&device) {
                         let m = host.machine();
                         m.drive(m.position_at_unit(unit).ok_or("no drive at that unit")?).drive_peek((aj & 0xffff) as u16)
+                    } else if let Some(start) = coproc_start {
+                        coproc_peek(host.machine(), start, (aj & 0xffff) as u16)
                     } else {
                         monitor_read(&mon.state, host.machine(), (aj & 0xffff) as u16, &lens)
                     };
@@ -1342,6 +1522,8 @@ fn exec_owned(
                 let row_addr = (a & 0xffff) as u16;
                 let row_mark = if let Some(unit) = Device::drive_unit(&device) {
                     addr_spans::mark(&format!("{row_addr:04x}"), row_addr, SpanSpace::Drive(unit), SpanRole::Memory, None, row_len)
+                } else if coproc_start.is_some() || lens == "vram" {
+                    addr_spans::mark(&format!("{row_addr:04x}"), row_addr, SpanSpace::Vram, SpanRole::Memory, None, row_len)
                 } else {
                     addr_spans::mark(&format!("{row_addr:04x}"), row_addr, SpanSpace::C64, SpanRole::Memory, Some(&lens), row_len)
                 };
@@ -1366,9 +1548,18 @@ fn exec_owned(
             if lens_tok.is_some() {
                 i += 1;
             }
+            // Spec 927 — device coproc: the co-processor's own view and PC.
+            let coproc = if device == Device::Coproc.name() {
+                Some(host.machine().kawari_coproc_status().ok_or("d: the machine has no Kawari")?)
+            } else {
+                need_vram(host.machine(), "d", &lens)?;
+                None
+            };
             let default_pc = if let Some(unit) = Device::drive_unit(&mon.state.device) {
                 let m = host.machine();
                 m.drive(m.position_at_unit(unit).ok_or("no drive at that unit")?).cpu().reg_pc
+            } else if let Some(c) = &coproc {
+                c.pc
             } else {
                 host.machine().cpu6510.reg_pc
             };
@@ -1386,14 +1577,24 @@ fn exec_owned(
                     return Err(format!("d: end ${:04x} < start ${:04x}", e, start & 0xffff));
                 }
             }
-            let pc = host.machine().cpu6510.reg_pc;
+            // The `<-- PC` marker belongs to the CPU whose space this is: the 6510's PC
+            // means nothing in VRAM, so the vram lens marks none.
+            let pc: Option<u16> = match &coproc {
+                Some(c) => Some(c.pc),
+                None if lens == "vram" => None,
+                None => Some(host.machine().cpu6510.reg_pc),
+            };
             // device drive8: disassemble the 1541 CPU address space (read-inspect).
             let drive_unit = Device::drive_unit(&device);
             // Spec 804 — no names here: the addresses are marked with their space (and
             // the lens they were read through), and C64RE names them. That is also what
             // closes the old leak of C64 labels into the drive's listing.
-            let (space, span_lens) =
-                match drive_unit { Some(u) => (SpanSpace::Drive(u), None), None => (SpanSpace::C64, Some(lens.as_str())) };
+            let (space, span_lens) = match drive_unit {
+                Some(u) => (SpanSpace::Drive(u), None),
+                None if coproc.is_some() || lens == "vram" => (SpanSpace::Vram, None),
+                None => (SpanSpace::C64, Some(lens.as_str())),
+            };
+            let coproc_start = coproc.as_ref().map(|c| c.start);
             // Peek, deliberately, even under `sidefx on`: the renderer wants a plain
             // `Fn(u16) -> u8`, and a side-effecting read cannot be one — it needs &mut.
             // Reading a whole listing through live I/O would also mean a disassembly
@@ -1409,6 +1610,10 @@ fn exec_owned(
             let read = |x: u16| {
                 if let Some(drv) = drive {
                     drv.drive_peek(x)
+                } else if let Some(start) = coproc_start {
+                    coproc_peek(mach, start, x)
+                } else if lens == "vram" {
+                    mach.kawari_read_vram(x).unwrap_or(0xff)
                 } else {
                     mach.peek_lens(x, &lens)
                 }
@@ -1421,7 +1626,7 @@ fn exec_owned(
                 let e = e & 0xffff;
                 while a <= e && n < MAX {
                     let (size, line) = addr_spans::disasm_line_in(read, a, space, span_lens);
-                    lines.push(if a == pc { format!("{line} <-- PC") } else { line });
+                    lines.push(if Some(a) == pc { format!("{line} <-- PC") } else { line });
                     a = a.wrapping_add(size);
                     n += 1;
                     if a == 0 {
@@ -1437,7 +1642,7 @@ fn exec_owned(
             } else {
                 while n < 16 {
                     let (size, line) = addr_spans::disasm_line_in(read, a, space, span_lens);
-                    lines.push(if a == pc { format!("{line} <-- PC") } else { line });
+                    lines.push(if Some(a) == pc { format!("{line} <-- PC") } else { line });
                     a = a.wrapping_add(size);
                     n += 1;
                 }
@@ -1464,9 +1669,15 @@ fn exec_owned(
 
         // ---- f <start> <end> <data..> — fill the range, repeating the data. --
         "f" | "fill" => {
-            let start = parse_addr(toks.get(1)).ok_or("f: usage: f <start> <end> <byte..>")?;
-            let end = parse_addr(toks.get(2)).ok_or("f: usage: f <start> <end> <byte..>")?;
-            let data: Vec<Option<u8>> = toks[3..].iter().map(|t| parse_byte(Some(t))).collect();
+            // Spec 927 — an optional lens first (`vram` above all); without one the verb
+            // reads and writes through the cpu lens, as it always did.
+            let lens_tok = lens_of(toks.get(1));
+            let o = lens_tok.is_some() as usize;
+            let lens = lens_tok.unwrap_or_else(|| "cpu".to_string());
+            need_vram(host.machine(), "f", &lens)?;
+            let start = parse_addr(toks.get(1 + o)).ok_or("f: usage: f [lens] <start> <end> <byte..>")?;
+            let end = parse_addr(toks.get(2 + o)).ok_or("f: usage: f [lens] <start> <end> <byte..>")?;
+            let data: Vec<Option<u8>> = toks[(3 + o).min(toks.len())..].iter().map(|t| parse_byte(Some(t))).collect();
             if data.is_empty() || data.iter().any(|b| b.is_none()) {
                 return Err("f: need >=1 fill byte".into());
             }
@@ -1475,15 +1686,16 @@ fn exec_owned(
             let mut a = start as u32;
             while a <= end as u32 {
                 let b = data[n % data.len()];
-                // Banked, like the TS reference's `writeByte(..., "cpu")` — filling
-                // $D020 must reach the VIC, not the RAM under the I/O window.
-                monitor_write(host, (a & 0xffff) as u16, &[b], "cpu");
+                // Banked by default, like the TS reference's `writeByte(..., "cpu")` —
+                // filling $D020 must reach the VIC, not the RAM under the I/O window.
+                monitor_write(host, (a & 0xffff) as u16, &[b], &lens);
                 n += 1;
                 a += 1;
             }
             Ok(format!(
-                "filled ${:04x}..${:04x} ({} bytes, pattern {})",
-                start, end, n, data.len()
+                "filled ${:04x}..${:04x} ({} bytes, pattern {}){}",
+                start, end, n, data.len(),
+                if lens == "cpu" { String::new() } else { format!(" ({lens})") }
             ))
         }
 
@@ -1535,9 +1747,15 @@ fn exec_owned(
         }
         // ---- t <start> <end> <dest> — move/copy (overlap-safe). --------------
         "t" | "move" => {
-            let start = parse_addr(toks.get(1)).ok_or("t: usage: t <start> <end> <dest>")?;
-            let end = parse_addr(toks.get(2)).ok_or("t: usage: t <start> <end> <dest>")?;
-            let dest = parse_addr(toks.get(3)).ok_or("t: usage: t <start> <end> <dest>")?;
+            // Spec 927 — an optional lens first (`vram` above all); without one the verb
+            // reads and writes through the cpu lens, as it always did.
+            let lens_tok = lens_of(toks.get(1));
+            let o = lens_tok.is_some() as usize;
+            let lens = lens_tok.unwrap_or_else(|| "cpu".to_string());
+            need_vram(host.machine(), "t", &lens)?;
+            let start = parse_addr(toks.get(1 + o)).ok_or("t: usage: t [lens] <start> <end> <dest>")?;
+            let end = parse_addr(toks.get(2 + o)).ok_or("t: usage: t [lens] <start> <end> <dest>")?;
+            let dest = parse_addr(toks.get(3 + o)).ok_or("t: usage: t [lens] <start> <end> <dest>")?;
             // u32, NOT u16: a full-range move is 65536 bytes, and `65536 as u16` is 0 —
             // the loop then ran zero times and reported a successful move of nothing.
             let len = end as i32 - start as i32 + 1;
@@ -1547,20 +1765,29 @@ fn exec_owned(
             let len = len as u32;
             let mut buf: Vec<u8> = Vec::with_capacity(len as usize);
             for k in 0..len {
-                buf.push(monitor_read(&mon.state, host.machine(), start.wrapping_add(k as u16), "cpu"));
+                buf.push(monitor_read(&mon.state, host.machine(), start.wrapping_add(k as u16), &lens));
             }
             for (k, b) in buf.iter().enumerate() {
-                // Banked, matching the TS reference's hardcoded "cpu" lens for t/move.
-                monitor_write(host, dest.wrapping_add(k as u16), &[*b], "cpu");
+                // Banked by default, matching the TS reference's "cpu" lens for t/move.
+                monitor_write(host, dest.wrapping_add(k as u16), &[*b], &lens);
             }
-            Ok(format!("moved {len} byte(s) ${start:04x}..${end:04x} -> ${dest:04x}"))
+            Ok(format!(
+                "moved {len} byte(s) ${start:04x}..${end:04x} -> ${dest:04x}{}",
+                if lens == "cpu" { String::new() } else { format!(" ({lens})") }
+            ))
         }
 
         // ---- c <start> <end> <dest> — compare, list differences. -------------
         "c" | "compare" => {
-            let start = parse_addr(toks.get(1)).ok_or("c: usage: c <start> <end> <dest>")?;
-            let end = parse_addr(toks.get(2)).ok_or("c: usage: c <start> <end> <dest>")?;
-            let dest = parse_addr(toks.get(3)).ok_or("c: usage: c <start> <end> <dest>")?;
+            // Spec 927 — an optional lens first (`vram` above all); without one the verb
+            // reads and writes through the cpu lens, as it always did.
+            let lens_tok = lens_of(toks.get(1));
+            let o = lens_tok.is_some() as usize;
+            let lens = lens_tok.unwrap_or_else(|| "cpu".to_string());
+            need_vram(host.machine(), "c", &lens)?;
+            let start = parse_addr(toks.get(1 + o)).ok_or("c: usage: c [lens] <start> <end> <dest>")?;
+            let end = parse_addr(toks.get(2 + o)).ok_or("c: usage: c [lens] <start> <end> <dest>")?;
+            let dest = parse_addr(toks.get(3 + o)).ok_or("c: usage: c [lens] <start> <end> <dest>")?;
             let len = end as i32 - start as i32 + 1;
             if len <= 0 {
                 return Err("c: end < start".into());
@@ -1572,8 +1799,8 @@ fn exec_owned(
             let mut diffs: Vec<String> = Vec::new();
             for k in 0..len {
                 let k = k as u16;
-                let av = monitor_read(&mon.state, host.machine(), start.wrapping_add(k), "cpu");
-                let bv = monitor_read(&mon.state, host.machine(), dest.wrapping_add(k), "cpu");
+                let av = monitor_read(&mon.state, host.machine(), start.wrapping_add(k), &lens);
+                let bv = monitor_read(&mon.state, host.machine(), dest.wrapping_add(k), &lens);
                 if av != bv {
                     diffs.push(format!(
                         "  ${:04x}: {:02x} != {:02x} @${:04x}",
@@ -1594,11 +1821,17 @@ fn exec_owned(
 
         // ---- h <start> <end> <byte/xx..> — hunt/search (xx or * = wildcard). --
         "h" | "hunt" => {
-            let start = parse_addr(toks.get(1)).ok_or("h: usage: h <start> <end> <byte/xx..>")?;
-            let end = parse_addr(toks.get(2)).ok_or("h: usage: h <start> <end> <byte/xx..>")?;
+            // Spec 927 — an optional lens first (`vram` above all); without one the verb
+            // reads and writes through the cpu lens, as it always did.
+            let lens_tok = lens_of(toks.get(1));
+            let o = lens_tok.is_some() as usize;
+            let lens = lens_tok.unwrap_or_else(|| "cpu".to_string());
+            need_vram(host.machine(), "h", &lens)?;
+            let start = parse_addr(toks.get(1 + o)).ok_or("h: usage: h [lens] <start> <end> <byte/xx..>")?;
+            let end = parse_addr(toks.get(2 + o)).ok_or("h: usage: h [lens] <start> <end> <byte/xx..>")?;
             let mut pat: Vec<i32> = Vec::new();
-            let mut bad = toks.len() < 4;
-            for t in &toks[3..] {
+            let mut bad = toks.len() < 4 + o;
+            for t in &toks[(3 + o).min(toks.len())..] {
                 if t.eq_ignore_ascii_case("xx") || t == "*" {
                     pat.push(-1);
                 } else if let Some(b) = parse_byte(Some(t)) {
@@ -1616,7 +1849,7 @@ fn exec_owned(
                 let mut m = true;
                 for (k, pb) in pat.iter().enumerate() {
                     if *pb != -1
-                        && monitor_read(&mon.state, host.machine(), (a as u16).wrapping_add(k as u16), "cpu") as i32 != *pb
+                        && monitor_read(&mon.state, host.machine(), (a as u16).wrapping_add(k as u16), &lens) as i32 != *pb
                     {
                         m = false;
                         break;
@@ -1641,12 +1874,12 @@ fn exec_owned(
             })
         }
 
-        // ---- Bank lens default (§3.3b/§3.3d): bank [cpu|ram|rom|io|cart]. ----
+        // ---- Bank lens default (§3.3b/§3.3d): bank [cpu|ram|rom|io|cart|vram]. ----
         "bank" => {
             let arg = toks.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
             if arg.is_empty() {
                 return Ok(format!(
-                    "bank = {}  (lens for m/d; one of cpu|ram|rom|io|cart)",
+                    "bank = {}  (lens for m/d/wr; one of cpu|ram|rom|io|cart|vram)",
                     mon.state.bank_default
                 ));
             }
@@ -1654,7 +1887,7 @@ fn exec_owned(
                 mon.state.bank_default = arg.clone();
                 Ok(format!("bank = {arg}"))
             } else {
-                Err(format!("bank: expected cpu|ram|rom|io|cart, got '{arg}'"))
+                Err(format!("bank: expected cpu|ram|rom|io|cart|vram, got '{arg}'"))
             }
         }
 
@@ -2201,6 +2434,40 @@ fn exec_owned(
                 }
                 lines.push(String::new());
             }
+            // Spec 927 — the Kawari VIC-II, when the machine has one: its lock, its
+            // $D02F-$D03F as a CPU read would see them (`io_peek`: Kawari's registers
+            // while unlocked, else what answers without it), and the 256-byte overlay as
+            // the port would read it (`kawari_read_overlay`). Peeks only: no auto
+            // increment, no `dbo` change.
+            let kawari_page = filter.map_or(true, |f| (0xd000..=0xd0ff).contains(&f));
+            if kawari_page {
+                if let Some(k) = host.machine().kawari_status() {
+                    let m = &*host.machine();
+                    lines.push(format!(
+                        "KAWARI ({}):",
+                        if k.unlocked {
+                            "unlocked".to_string()
+                        } else {
+                            format!("locked, {} of 4 unlock bytes seen", k.activation_ctr)
+                        }
+                    ));
+                    let regs: Vec<String> = (0xd02fu16..=0xd03f).map(|a| format!("{:02x}", m.peek_lens(a, "io"))).collect();
+                    lines.push(format!("  d02f  {}", regs.join(" ")));
+                    lines.push("  overlay:".to_string());
+                    for row in (0u16..0x100).step_by(16) {
+                        let bytes: Vec<String> = (row..row + 16)
+                            .map(|i| format!("{:02x}", m.kawari_read_overlay(i as u8).unwrap_or(0xff)))
+                            .collect();
+                        lines.push(format!("  {row:02x}    {}", bytes.join(" ")));
+                    }
+                    if want_details {
+                        for l in kawari_report(m).lines().skip(1) {
+                            lines.push(l.to_string());
+                        }
+                    }
+                    lines.push(String::new());
+                }
+            }
             if lines.is_empty() {
                 return Err(format!("io: no device at ${:04x}", filter.unwrap_or(0)));
             }
@@ -2425,6 +2692,40 @@ fn exec_owned(
         }
 
         // ---- Help ------------------------------------------------------------
+        // ---- Spec 927 — kawari [on|off]: the Kawari VIC-II's state, and its switch. ----
+        // The switch happens at the frame boundary (raster line 0), never by a power
+        // cycle: the core refuses anywhere else (`Machine::set_kawari`), so the host runs
+        // the machine there first, on its own run path.
+        "kawari" => {
+            let arg = toks.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+            let on = match arg.as_str() {
+                "" | "status" => return Ok(kawari_report(host.machine())),
+                "on" => true,
+                "off" => false,
+                _ => return Err("kawari: usage: kawari [on|off]".into()),
+            };
+            if host.machine().kawari_enabled() == on {
+                return Ok(format!("kawari: already {arg}"));
+            }
+            if host.machine().vic.raster_line != 0 {
+                let line = host.machine().vic.raster_line;
+                host.run_to_frame_boundary().map_err(|e| {
+                    format!("kawari: the VIC stands at line {line} and Kawari switches at the frame boundary (line 0): {e}")
+                })?;
+            }
+            let m = host.machine();
+            m.set_kawari(on).map_err(|e| format!("kawari: {e}"))?;
+            let at = format!("line {}, cycle {}, c64 cycle {}", m.vic.raster_line, m.vic.raster_cycle + 1, m.clk);
+            Ok(if on {
+                format!(
+                    "kawari: on at {at} — locked until a program unlocks it ($d03f \"VIC2\"), chip {}",
+                    m.kawari_status().map_or("?", |k| kawari_chip_name(k.chip))
+                )
+            } else {
+                format!("kawari: off at {at} — the model's VIC-II")
+            })
+        }
+
         "help" | "?" => Ok(monitor_help_text()),
         // df [-i] [addr] [n] — STATIC control-flow walk (addr-first, like `d`;
         // default from the disasm cursor / PC). Follows JMP, descends JSR + returns

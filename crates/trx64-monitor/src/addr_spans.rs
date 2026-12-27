@@ -3,7 +3,7 @@
 //! TRX64 holds no symbols; C64RE names addresses. It must never find an address by
 //! parsing a formatted text column, so the runtime says where its addresses are: every
 //! `monitor/exec` reply carries `spans` — per line, the column range, the address, its
-//! space (`c64` | `drive8` … `drive11`) and its role (`pc` | `target` | `operand` | `memory`).
+//! space (`c64` | `drive8` … `drive11` | `vram`) and its role (`pc` | `target` | `operand` | `memory`).
 //!
 //! The runtime knows those positions because it formatted them. A formatter wraps an
 //! address it prints in an in-band MARK (private-use code points, never printable
@@ -29,6 +29,9 @@ pub enum Space {
     C64,
     /// A 1541, by the unit it answers to (Spec 871).
     Drive(u8),
+    /// Spec 927 — the Kawari VIC-II's 64 KiB video RAM: the `vram` lens, and the whole
+    /// address space of its co-processor.
+    Vram,
 }
 
 impl Space {
@@ -36,6 +39,7 @@ impl Space {
         match self {
             Space::C64 => "c64",
             Space::Drive(u) => crate::host::Device::Drive(u).name(),
+            Space::Vram => "vram",
         }
     }
 }
@@ -239,6 +243,7 @@ fn parse_meta(meta: &str, line: usize, start: usize, end: usize) -> Option<AddrS
     let role = Role::from_str(it.next()?)?;
     let space = match it.next()? {
         "c64" => Space::C64,
+        "vram" => Space::Vram,
         other => Space::Drive(crate::host::Device::drive_unit(other)?),
     };
     let lens = it.next().filter(|l| !l.is_empty()).map(String::from);

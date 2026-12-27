@@ -33,7 +33,10 @@ read the layer you mean:
 | `rom` | the KERNAL/BASIC/CHARGEN ROM |
 | `io` | the I/O area ($D000–$DFFF: VIC/SID/CIA/colour) |
 | `cart` | the cartridge's mapped ROM |
+| `vram` | the Kawari VIC-II's 64 KiB video RAM (only while the machine has a Kawari) |
 
+`m`, `d` and `wr` take the lens and default to the sticky one; `f`, `t`, `c` and `h` take an
+optional lens first (`f vram 0000 03ff 20`) and default to `cpu`.
 `bank [lens]` sets a sticky default so you don't repeat it. `sidefx on` makes monitor reads
 trigger I/O side effects; the default (`off`) is a clean **peek**.
 
@@ -41,7 +44,10 @@ trigger I/O side effects; the default (`off`) is a clean **peek**.
 `device c64` (default) targets the main CPU. `device drive8` (or `drive9` … `drive11`) points
 `r`/`m`/`d` at the **own 6502 of the drive at that unit**, 1541 or 1581, for read-inspection —
 each drive runs a separate core. Bare `device` lists what is there now: the C64 and every
-powered drive by its unit. A folder device has no CPU and is not a `device`.
+powered drive by its unit. A folder device has no CPU and is not a `device`. While the machine
+has a Kawari VIC-II, `device coproc` points `r`/`m`/`d` at its co-processor: a 6502 whose whole
+address space is the video RAM (with its start vector at `$FFFC/$FFFD`). Registers, memory and
+disassembly only — no stepping, no breakpoints, like the drives.
 
 ### The reverse-debug ring — always on, no pre-arming
 TRX64 continuously records the recent past into a **bounded in-memory ring**, so you can
@@ -107,18 +113,18 @@ you care about across interrupts.
 | `sd [n]` | step + disasm the **real executed path**, loops folded (dynamic) |
 | `df [-i] [a] [n]` | follow-disasm: walk control flow statically (`-i` asks at branches) |
 | `screen` | decode the 40×25 text screen (real screen pointer) |
-| `io [1\|addr]` | I/O per device: register hex (peek) + decoded state |
+| `io [1\|addr]` | I/O per device: register hex (peek) + decoded state. With a Kawari: its lock, its `$D02F-$D03F` and the 256-byte overlay, side-effect free |
 | `iec` | the serial bus: each line's level and which device pulls it — the C64, every drive on the bus by its unit, each folder or host device — plus each end's port as its CPU reads it (`$DD00`; `$1800` on a 1541, `$4001` on a 1581) |
 | `folder [unit]` | a folder device on the bus: its protocol state, open channels and last status. It has no CPU, so it is not a `device` to select |
 | `pot [<1\|2> <x> <y> \| <1\|2> off]` | the POT lines (`$D419`/`$D41A`): which port CIA 1 selects, each port's value or open, what a read answers now, cycles to the next sample. With a port: set its x/y bytes (final, `$FF` = open), or clear it |
 | `bitmap <a> [w h] [mode]` | render a RAM range to a PNG (`hires`/`charset`/`sprite`) |
-| `bank [lens]` | show / set the sticky default lens for `m`/`d` |
+| `bank [lens]` | show / set the sticky default lens for `m`/`d`/`wr` |
 | `wr [lens] <a> <b..>` | write exactly these bytes from a |
-| `f <a> <b> <d..>` | fill a..b with repeating data |
+| `f [lens] <a> <b> <d..>` | fill a..b with repeating data (default lens `cpu`) |
 | `a <a> [instr]` | assemble; `a c000` enters assemble mode (empty line exits) |
-| `t <a> <b> <dst>` | move/copy a..b to dst (overlap-safe) |
-| `c <a> <b> <dst>` | compare a..b vs dst (list diffs) |
-| `h <a> <b> <d..>` | hunt for a byte pattern (`xx` = wildcard) |
+| `t [lens] <a> <b> <dst>` | move/copy a..b to dst (overlap-safe), both in one lens |
+| `c [lens] <a> <b> <dst>` | compare a..b vs dst (list diffs), both in one lens |
+| `h [lens] <a> <b> <d..>` | hunt for a byte pattern (`xx` = wildcard) |
 
 ### Breakpoints & observers
 | command | what it does |
@@ -154,7 +160,7 @@ obs cap_off when exec $4100 do trace off              # stop at $4100
 | `r` | registers (+ flow + IRQ/NMI vectors) |
 | `r a=$42 x=$10` | set registers (`a/x/y/sp/pc/fl`) |
 | `sidefx [on\|off]` | monitor-read side effects (default `off` = peek) |
-| `device [c64\|drive<unit>]` | target the C64, or read-inspect the CPU of the drive at a unit (1541 or 1581) |
+| `device [c64\|drive<unit>\|coproc]` | target the C64, or read-inspect the CPU of the drive at a unit (1541, 1570, 1571 or 1581) or the Kawari co-processor |
 
 ### State & trace
 | command | what it does |
@@ -188,6 +194,7 @@ obs cap_off when exec $4100 do trace off              # stop at $4100
 | `warp on\|off` | 8× pacing / real time at the model's frame rate |
 | `power on\|off` | power the machine on (full init) or off |
 | `rawframe on\|off` | stepping onto an anchor redraws its picture; `on` keeps the first, seamed frame so a one-frame event stays visible |
+| `kawari [on\|off]` | the Kawari VIC-II: off, or on with its lock, chip, ports, engines, co-processor and the EEPROM/flash images. `on`/`off` switches it at the next frame boundary (raster line 0), never a power cycle. It powers on locked: a program that does not unlock it sees the model's VIC-II |
 | `turbo` | which machine this session claims to be (`c64`, `128`, `u64`) and the speed that is set — on `u64` the index, the menu's MHz, what it runs (× PHI2) and whether the badline stalls are on |
 | `turbo mode c64\|128\|u64` | `c64`: `$D02F-$D03F` open bus. `128`: the VIC-IIe `$D02F`/`$D030` pair. `u64`: the speed register at `$D031`. Survives a reset |
 | `turbo on\|off` | set / clear the speed bit (`$D030` bit 0, or on `u64` `$D031` = `$03` / `$00`: 4 MHz / 1 MHz, badline stalls on) |

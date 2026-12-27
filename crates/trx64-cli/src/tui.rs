@@ -2250,7 +2250,7 @@ monitor (VICE-superset):
     x                exit/resume (= g)
     until <addr>     run until PC=addr, then stop (synchronous)
     reset [cold]     warm reset (the RESET line, RAM kept); `reset cold` power-cycles
-  MEMORY (bank lens: cpu|ram|rom|io|cart, default cpu = what CPU sees)
+  MEMORY (bank lens: cpu|ram|rom|io|cart|vram, default cpu = what CPU sees; vram = the Kawari VIC-II's 64 KiB video RAM, with Kawari on)
     m [lens] <a> [b] memory dump ($20/row + petscii; default len $800)
     d [lens] [a] [end] disassemble: a..end range (VICE), or ~16 from a/PC
   BREAKPOINTS / OBSERVERS

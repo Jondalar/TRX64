@@ -87,7 +87,7 @@ pub struct TrapRule {
 }
 
 /// T2.8 — the monitor-shell.ts module-level per-session state, collapsed for the
-/// daemon's single session. `bank_default` = sticky lens for m/d (monitor-shell
+/// daemon's single session. `bank_default` = sticky lens for m/d/wr (monitor-shell
 /// `bankDefaults`, default "cpu"); `mem_cursor`/`disasm_cursor` = the shared
 /// per-session cursors so a bare `m`/`d` follows the latest dump/step
 /// (`memCursors`/`disasmCursors`); `sidefx_on` = side-effect read toggle
@@ -111,7 +111,8 @@ pub struct MonitorState {
     /// Sticky inspect target (= monitor-shell `deviceSel`, default "c64"). When
     /// "drive8" / "drive9" … the read-inspect verbs `r`/`m`/`d` target that 1541's CPU
     /// (read-inspect ONLY — Spec 754 §3.3i); other verbs are blocked with a clear
-    /// message. `device c64|drive<unit>` (or `dev`) flips it.
+    /// message. "coproc" (Spec 927) does the same for the Kawari co-processor.
+    /// `device c64|drive<unit>|coproc` (or `dev`) flips it.
     pub device: String,
     /// Spec 754 §3.3c — modal assemble cursor (= monitor-shell `asmCursors`). When
     /// `Some(addr)` the monitor is in VICE-style `a` assemble mode: EVERY line is an

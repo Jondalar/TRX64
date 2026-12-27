@@ -676,6 +676,7 @@ Tab completes verbs in all three namespaces + paths for path arguments.
   /eject | /umount     eject the cartridge or unmount drive8
   /load <prg>          load a .prg into RAM (no run)
   /warp on|off         8× / real-time pacing (the model's frame rate)
+  /kawari [on|off]     the Kawari VIC-II: its state, or switch it at the frame boundary
   /joystick off|port1|port2   route WASD+Space to the joystick (off = type)
   /window              spawn the native emulator window
   /dump | /snapshot <path>   write a .c64re snapshot
