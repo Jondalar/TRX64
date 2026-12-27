@@ -297,7 +297,8 @@ impl SpiFlash {
                 self.reset_input();
             }
             _ => match self.input_shiftreg {
-                CMD_REMS => self.command = CMD_REMS,
+                // JEDEC ID has no address phase: the first ID bit follows the opcode.
+                CMD_REMS => self.start_cmd_9f(),
                 CMD_READ_ID => self.command = CMD_READ_ID,
                 CMD_READ_STATUS => {
                     self.command = CMD_READ_STATUS;
@@ -317,13 +318,14 @@ impl SpiFlash {
         }
     }
 
-    /// Fourth byte: opcode + 24-bit address is complete.
+    /// Fourth byte: opcode + 24-bit address is complete — or, for the JEDEC ID, the
+    /// three ID bytes are out.
     fn on_byte_4(&mut self) {
         match self.command {
             CMD_REMS => {
-                self.start_cmd_9f();
                 if self.flash_type.repeats_id() {
-                    // ESMT: stay in REMS so the host can keep clocking ID bytes out.
+                    // ESMT: start over so the host can keep clocking ID bytes out.
+                    self.start_cmd_9f();
                     self.input_shiftreg = CMD_REMS;
                     self.input_count = 8;
                 } else {
@@ -947,10 +949,7 @@ mod tests {
         ] {
             let mut f = dev(t);
             f.write_select(0);
-            xfer(&mut f, 0x9f);
-            xfer(&mut f, 0); // 3 dummy address bytes complete the 32-bit frame
-            xfer(&mut f, 0);
-            xfer(&mut f, 0);
+            xfer(&mut f, 0x9f); // no address phase: the ID follows the opcode directly
             let got = [xfer(&mut f, 0), xfer(&mut f, 0), xfer(&mut f, 0)];
             assert_eq!(got, want, "JEDEC ID for {t:?}");
             f.write_select(1);
@@ -1025,21 +1024,17 @@ mod tests {
         let mut esmt = dev(SpiFlashType::En25qh64a);
         esmt.write_select(0);
         xfer(&mut esmt, 0x9f);
-        for _ in 0..3 {
-            xfer(&mut esmt, 0);
-        }
         let first = [xfer(&mut esmt, 0), xfer(&mut esmt, 0), xfer(&mut esmt, 0)];
         let second = [xfer(&mut esmt, 0), xfer(&mut esmt, 0), xfer(&mut esmt, 0)];
+        assert_eq!(first, [0x1c, 0x70, 0x17]);
         assert_eq!(first, second, "ESMT repeats");
 
         let mut wb = dev(SpiFlashType::W25q64cv);
         wb.write_select(0);
         xfer(&mut wb, 0x9f);
-        for _ in 0..3 {
-            xfer(&mut wb, 0);
-        }
         let first = [xfer(&mut wb, 0), xfer(&mut wb, 0), xfer(&mut wb, 0)];
         let second = [xfer(&mut wb, 0), xfer(&mut wb, 0), xfer(&mut wb, 0)];
+        assert_eq!(first, [0xef, 0x40, 0x17]);
         assert_ne!(first, second, "Winbond stops after one round");
     }
 

@@ -136,7 +136,7 @@ enum Command {
         #[arg(long)]
         cart: Option<String>,
         /// Cart type for a raw `.bin` `--cart`: a VICE id (1, 32, 86, …) or a shared id (88, 89, 90, 91)
-        /// or mnemonic (ar/action-replay, ef/easyflash, gmod2, megabyter/mb, twomegabyter/tmb, c64megacart/c64mc,
+        /// or mnemonic (ar/action-replay, ef/easyflash, gmod2, gmod4, gmod4-rev1, megabyter/mb, twomegabyter/tmb, c64megacart/c64mc,
         /// magicdesk/md, md16, ocean, 8k, 16k, ultimax). REQUIRED for a raw `.bin`
         /// unless its type auto-detects structurally; an OPTIONAL header override for
         /// a `.crt`. Omit (or `auto`/`crt`) to auto-detect.

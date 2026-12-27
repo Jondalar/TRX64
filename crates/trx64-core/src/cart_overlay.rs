@@ -339,7 +339,7 @@ mod tests {
     fn gmod4_banks_are_16k_with_roml_even_and_romh_odd() {
         // 16K bank 3 = 8K images 6 (ROML half) and 7 (ROMH half).
         let banks: Vec<Bank> = (0..8).map(|n| (n, Some(n as u8), None, None)).collect();
-        let mut m = mk(MapperType::Gmod4, &banks);
+        let mut m = mk(MapperType::Gmod4Rev1, &banks);
         let dirty = m.is_writable_dirty();
         m.overlay_bank_write("roml", 3, 0x8010, 0xaa).unwrap();
         m.overlay_bank_write("romh", 3, 0xa010, 0xbb).unwrap();

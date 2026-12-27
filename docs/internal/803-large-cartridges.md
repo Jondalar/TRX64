@@ -143,7 +143,7 @@ GMod4 moved to the next number no one uses. The number in VICE patch #368 has be
 84, 85, 87 and 88 and is not settled; 88 is the C64MegaCart here. An image with 87 and the GMod4
 header lines (EXROM 1 / GAME 0) still loads.
 
-8 MB as 512 × 8K banks. Registers, per the vendor header:
+8 MB as 512 × 16K banks. Registers of the 2026 hardware, per the vendor header:
 
 ```
 $DE00  context A select (write) / SPI data-in on read (bit 7) when bitbang is on
@@ -169,7 +169,20 @@ reset, and our reset path must reproduce that rather than helpfully zeroing them
 
 **Two hardware generations with different register addresses.** The vendor README warns the repo
 now describes the *2026 prototype*; the header keeps aliases — `$8000` bank was `$DE02` (now
-`$DE01`), common bank was `$DE00` (now `$DE03`). Decide whether we serve one generation or both.
+`$DE01`), common bank was `$DE00` (now `$DE03`).
+
+**Both are served (2026-12-27).** First-generation boards exist and have software. The CRT header's
+hardware revision tells them apart: type 91 revision 0 = first generation (`MapperType::Gmod4`), which
+is also what a file without a revision is; revision 1 = 2026 hardware (`MapperType::Gmod4Rev1`,
+`cartconv -s 1`). An old type 87 image keeps the 2026 layout, the only one there was when it was made.
+The first generation follows VICE patch #368 r45451:
+
+```
+$DE00  both banks       $DE01  $A000 bank       $DE02  $8000 bank       $DE04-$DE07  CONTROL
+```
+
+CONTROL bits 0-4 are the same; bit 5 is A23 while bitbang is off. No contexts, no intrusive mode, no
+banking-enable bit. 4, 8 or 16 MiB; the image size selects the flash chip.
 
 ### 5.3 Snapshots — ours to solve
 
@@ -260,6 +273,7 @@ decision, not something discovered mid-port.
 
 1. **Do we want AGR?** It is the feature that makes GMod4 interesting beyond "more banks", and it
    is the one with no reference and no oracle but hardware.
-2. **Which GMod4 generation** is authoritative — 2026 prototype only, or both register layouts?
+2. ~~**Which GMod4 generation** is authoritative — 2026 prototype only, or both register layouts?~~
+   Both, selected by the CRT revision (2026-12-27, §5.2).
 3. **Priority.** Nothing blocks on this today; it is capability ahead of demand. Weigh against
    the open items in Specs 801/802.
