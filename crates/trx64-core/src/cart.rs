@@ -3389,6 +3389,30 @@ pub fn resolve_cart_type(s: &str) -> Result<CartType, CrtError> {
     Ok(CartType::Forced(mt))
 }
 
+/// The name of a cartridge type that [`resolve_cart_type`] reads back. `None` for what has no
+/// name to attach by: a self-configuring cartridge that has not found its type yet.
+pub fn cart_type_name(ty: MapperType) -> Option<&'static str> {
+    Some(match ty {
+        MapperType::EasyFlash => "easyflash",
+        MapperType::EasyFlashXl => "easyflashxl",
+        MapperType::EasyFlash3 => "easyflash3",
+        MapperType::Gmod2 => "gmod2",
+        MapperType::Gmod4 => "gmod4",
+        MapperType::Gmod4Rev1 => "gmod4-rev1",
+        MapperType::MegaByter => "megabyter",
+        MapperType::TwoMegabyter => "twomegabyter",
+        MapperType::C64MegaCart => "c64megacart",
+        MapperType::MagicDesk => "magicdesk",
+        MapperType::MagicDesk16 => "magicdesk16",
+        MapperType::Ocean => "ocean",
+        MapperType::ActionReplay => "action-replay",
+        MapperType::Normal8k => "8k",
+        MapperType::Normal16k => "16k",
+        MapperType::Ultimax => "ultimax",
+        _ => return None,
+    })
+}
+
 /// §790.3 (S1) — STRUCTURAL-ONLY first-cut type detect for a raw `.bin` attached
 /// with `CartType::Auto`. This slice only settles the unambiguous structural cases;
 /// the genuinely ambiguous flash carts are left to the caller's explicit
