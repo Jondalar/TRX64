@@ -1,8 +1,12 @@
 # 927 — Kawari VIC-II
 
-**Status:** PROPOSED (2026-12-27) — assessed; §5.1–5.4 and 5.8 decided, §5.5–5.7 open; not built.
+**Status:** PROPOSED (2026-12-27) — assessed; §5.1–5.5 and 5.8 decided, §5.6–5.7 open; not built.
 **Source:** owner, 2026-12-27: "Ich möchte, dass wir Kawari in vollem Umfang supporten … Neuer
 Bildpfad dazu, I/O register, Coprozessor".
+**Kawari is a TRX64 feature:** a setting of the machine in TRX64 itself, not a separate build or
+branch. "The VICE fork" in this spec means only Randy Rossi's `vicii-kawari-vice`
+(github.com/randyrossi/vicii-kawari-vice), the template for structure and names (§5.1); "the RTL"
+means the Kawari Verilog (github.com/randyrossi/vicii-kawari).
 **Inventory:** [`inventory-927-kawari.md`](inventory-927-kawari.md) — every feature, register,
 mode, timing rule and deviation, with file:line references into the RTL, the VICE fork and
 TRX64. This spec decides; the inventory is the evidence.
@@ -111,9 +115,11 @@ the inventory's §11.1 (A–N) is built or decided against here.
    The colour is looked up per pixel, as the RTL does (follows from §5.1), so a palette write
    mid-line takes effect mid-line. Luma, phase, amplitude, black level and burst are stored, read
    back, masked and persisted exactly, but they do not change the picture: no composite model.
-5. **Co-processor core.** Port Arlet's state machine from `cpu6502.v`, for exact cycles, reset
-   pushes, opcode aliases and RDY stalls; that deviates from "port the fork". Or port the fork's
-   `vicii-coproc.c` approximation.
+5. **Co-processor — DECIDED (owner, 2026-12-27):** a port of Arlet Ottens' state machine from the
+   RTL's `cpu6502.v`, as its own 6502 instance beside the C64's CPU, as the drive CPUs are: exact
+   cycles, RDY stalls (on engines and on the 6510's VRAM port accesses), the reset sequence with
+   its three stack writes, the opcode aliases, and no reset by a C64 reset. The VICE fork supplies
+   only the registers ($20-$2B) and the wiring. Arlet's notice is permissive.
 6. **Bulk flash** (`$D034` SPI flash, the bitstream updater): in or out. The settings EEPROM is in.
 7. **Turbo registers.** Proposal: as in the FPGA core, the U64/C128 registers answer only while
    Kawari is locked, and the unlock write always reaches Kawari.
