@@ -70,6 +70,7 @@ pub mod snapshot_diff;
 pub mod streaming;
 /// Spec 808 — the rewind transport (play the machine backwards).
 pub mod transport;
+mod coproc_debug;
 
 // ── CLI ──────────────────────────────────────────────────────────────────────
 
@@ -1651,6 +1652,12 @@ fn capture_all_def_json(domains: &[String]) -> Value {
         triggers.push(json!({ "kind": "pc-range", "domain": "drive8-cpu", "from": 0, "to": 0xffff }));
         captures.push(json!({ "kind": "cpu-row", "domain": "drive8-cpu" }));
     }
+    if has("kawari-coproc") {
+        // Spec 927 §5.10 — Kawari's co-processor, one KAWARI_CPU_STEP (0x38) per
+        // instruction it completes, drained from the core after each run segment.
+        triggers.push(json!({ "kind": "pc-range", "domain": "kawari-coproc", "from": 0, "to": 0xffff }));
+        captures.push(json!({ "kind": "cpu-row", "domain": "kawari-coproc" }));
+    }
     if has("memory") {
         triggers.push(json!({ "kind": "mem-access", "access": "any", "from": 0, "to": 0xffff }));
         captures.push(json!({ "kind": "mem-row" }));
@@ -2130,6 +2137,9 @@ fn run_cycle_budget(session: &mut Session, budget: u64) {
 
     // Accumulate events from this run, then append to the persistent buffer.
     let mut obs = TracingObserver::with_channels(FrameSink::events_only(), channels);
+    // Spec 927 §5.10 — the `kawari-coproc` domain: the co-processor records its steps for
+    // the run, drained after each segment.
+    let kawari_armed = full_machine && coproc_debug::arm_trace(&mut session.machine, &channels);
 
     // TRACE_DRAIN chunking (= TS ws-server.ts session/run): when a trace is
     // active AND the budget exceeds 100k cycles, the golden runs the budget in
@@ -2158,6 +2168,9 @@ fn run_cycle_budget(session: &mut Session, budget: u64) {
                 for (pc, a, x, y, sp, p, drv_clk) in steps {
                     obs.emit_drive_step(pc, a, x, y, sp, p, drv_clk);
                 }
+            }
+            if kawari_armed {
+                coproc_debug::drain_trace_steps(&mut session.machine, &mut obs);
             }
             // Spec 784 — drain this segment's armed head samples → DRIVE_HEAD (0x34)
             // (every transition) + the read-set → BLOCK_READ2 (0x37) (one record per closed
@@ -2212,6 +2225,9 @@ fn run_cycle_budget(session: &mut Session, budget: u64) {
             session.machine.run_for_with(seg, &mut obs);
         }
     }
+    if kawari_armed {
+        let _ = session.machine.kawari_coproc_debug(None);
+    }
     if let Some(t) = session.trace.as_mut() {
         t.event_count += obs.event_count;
         t.buf.extend_from_slice(&obs.into_buf());
@@ -2248,7 +2264,10 @@ struct BreakRun {
     reason: &'static str,
     /// The observer name that fired (for breakpointId resolution).
     which: Option<String>,
+    /// The PC of the CPU that stopped: the C64's, or with `coproc` the Kawari
+    /// co-processor's (spec 927 §5.10).
     pc: u16,
+    coproc: bool,
 }
 
 /// The VICE-style register dump line used by the monitor + the breakpoint_hit
@@ -2410,8 +2429,11 @@ fn drain_and_broadcast_observer_log(st: &mut State) {
     drain_folder_events(st);
     let session_id = st.session.id.clone();
 
-    // 1. pending_log (runtime-controller.ts:697-698)
-    let log_lines = st.mon.observers.drain_pending_log();
+    // 1. pending_log (runtime-controller.ts:697-698). Spec 927 §5.10 — the
+    // co-processor's and the VRAM registries queue theirs too; each step drains all three.
+    let mut log_lines = st.mon.observers.drain_pending_log();
+    log_lines.extend(st.mon.coproc_observers.drain_pending_log());
+    log_lines.extend(st.mon.vram_observers.drain_pending_log());
     if !log_lines.is_empty() {
         st.notify.broadcast("debug/observer_log", json!({
             "session_id": session_id,
@@ -2420,7 +2442,9 @@ fn drain_and_broadcast_observer_log(st: &mut State) {
     }
 
     // 2. pending_marks (runtime-controller.ts:702-710)
-    let marks = st.mon.observers.drain_pending_marks();
+    let mut marks = st.mon.observers.drain_pending_marks();
+    marks.extend(st.mon.coproc_observers.drain_pending_marks());
+    marks.extend(st.mon.vram_observers.drain_pending_marks());
     let trace_active = st.session.trace.is_some();
     let cycles = st.session.machine.clk;
     for label in marks {
@@ -2445,7 +2469,9 @@ fn drain_and_broadcast_observer_log(st: &mut State) {
 
     // 3. pending_cmds (runtime-controller.ts:711-725) — run synchronously
     //    (TS uses async/await but the wire shape is identical).
-    let cmds = st.mon.observers.drain_pending_cmds();
+    let mut cmds = st.mon.observers.drain_pending_cmds();
+    cmds.extend(st.mon.coproc_observers.drain_pending_cmds());
+    cmds.extend(st.mon.vram_observers.drain_pending_cmds());
     for cmd in cmds {
         // Run the monitor command, then broadcast — collect the lines first so the
         // run_monitor `&mut State` borrow ends before the `notify` borrow.
@@ -2468,7 +2494,9 @@ fn drain_and_broadcast_observer_log(st: &mut State) {
     //    (explicit lifecycle). The engine queues each fire into `pending_trace`; here
     //    we act on it via the SAME trace machinery the monitor `trace on/off` verb
     //    drives (TraceState + finalize_trace), and broadcast the lifecycle line.
-    let traces = st.mon.observers.drain_pending_trace();
+    let mut traces = st.mon.observers.drain_pending_trace();
+    traces.extend(st.mon.coproc_observers.drain_pending_trace());
+    traces.extend(st.mon.vram_observers.drain_pending_trace());
     for (off, domains, name) in traces {
         let line = if off {
             if st.session.trace.is_some() {
@@ -2512,7 +2540,8 @@ fn run_debug_control(id: Value, mut st: std::sync::MutexGuard<'_, State>, frame:
             &mut st.mon;
         sync_observers(breakpoints, dsl_observers, dsl_disabled, reg);
     }
-    if observers_armed(&st.mon.observers) {
+    st.mon.sync_coproc_observers();
+    if observers_armed(&st.mon.observers) || (st.mon.coproc_armed() && st.session.machine.kawari_enabled()) {
         let target = st.session.machine.clk.saturating_add(DEBUG_RUN_BUDGET);
         let cv = Arc::clone(&st.loop_cv);
         while st.session.running && st.session.machine.clk < target {
@@ -2689,6 +2718,9 @@ pub(crate) fn stream_debug_gated_advance(st: &mut State, budget: u64) -> u32 {
             &mut st.mon;
         sync_observers(breakpoints, dsl_observers, dsl_disabled, reg);
     }
+    // Spec 927 §5.10 — and the co-processor's and the VRAM registries.
+    st.mon.sync_coproc_observers();
+    let coproc_armed = st.mon.coproc_armed() && st.session.machine.kawari_enabled();
 
     let clk_before = st.session.machine.c64_core.clk;
 
@@ -2699,7 +2731,7 @@ pub(crate) fn stream_debug_gated_advance(st: &mut State, budget: u64) -> u32 {
         if let Some(p) = access_probe.as_mut() {
             session.machine.run_for(budget, p);
         }
-    } else if !observers_armed(&st.mon.observers) && !probing {
+    } else if !observers_armed(&st.mon.observers) && !coproc_armed && !probing {
         // No debug gate. A trace in progress is fed every step through `run_cycle_budget`
         // (it attaches a TracingObserver with the trace's channels and appends the events to
         // `session.trace.buf`, which spills to the .c64retrace as it grows).
@@ -2718,10 +2750,15 @@ pub(crate) fn stream_debug_gated_advance(st: &mut State, budget: u64) -> u32 {
         // The bus choice is [`full_machine_gate`], as on every other advance path — and
         // arming a breakpoint or an observer must not change it.
         let run = {
+            let tables = if coproc_armed { st.mon.coproc_debug_tables() } else { None };
             let State { session, mon, access_probe, .. } = &mut *st;
-            let reg = &mut mon.observers;
+            let trace = session.trace.as_ref().is_some_and(|t| {
+                TraceChannels::from_domains(&t.domains).mask_by_captures(&t.captures).kawari_coproc
+            });
+            let MonitorSession { observers: reg, coproc_observers, vram_observers, .. } = mon;
+            let arm = coproc_debug::CoprocArm { coproc: coproc_observers, vram: vram_observers, tables, trace };
             let fm = full_machine_gate(session);
-            run_until_break(session, reg, budget, fm, access_probe)
+            run_until_break(session, reg, budget, fm, access_probe, Some(arm))
         };
         {
             let MonitorSession { breakpoints, observers: reg, .. } = &mut st.mon;
@@ -2739,12 +2776,10 @@ pub(crate) fn stream_debug_gated_advance(st: &mut State, budget: u64) -> u32 {
             st.halt_seq += 1;
             let cycles = st.session.machine.clk;
             st.ctrl_stop = Some(CtrlStop { reason: "breakpoint", pc: run.pc, cycles });
-            let bp_num = st
-                .mon.breakpoints
-                .entries
-                .iter()
-                .find(|e| e.pc == run.pc)
-                .map(|e| e.num);
+            // Spec 927 §5.10 — a co-processor stop numbers its own breakpoints, and says
+            // which CPU it was.
+            let bps = if run.coproc { &st.mon.coproc_breakpoints } else { &st.mon.breakpoints };
+            let bp_num = bps.entries.iter().find(|e| e.pc == run.pc).map(|e| e.num);
             let mut stop = json!({
                 "reason": run.reason,
                 "pc": run.pc as u64,
@@ -2756,18 +2791,30 @@ pub(crate) fn stream_debug_gated_advance(st: &mut State, budget: u64) -> u32 {
             if let Some(name) = &run.which {
                 stop["breakpoint"] = json!(name);
             }
+            if run.coproc {
+                stop["device"] = json!("coproc");
+                stop["coproc"] = json!(st.session.machine.kawari_coproc_status().map(|c| kawari_coproc_json(&c)));
+            }
             st.last_halt_stop = Some(stop.clone());
             let registers = register_dump(&st.session);
             // The specific hit (exec → breakpoint_hit, watchpoint → observer_hit),
             // payload 1:1 with runtime-controller.ts:760-781 + the one-shot above.
+            // The message of a co-processor or VRAM stop names its CPU or its source.
+            let message = [&st.mon.coproc_observers, &st.mon.vram_observers]
+                .into_iter()
+                .filter(|_| run.coproc)
+                .filter_map(|r| r.last_halt.as_ref())
+                .find(|h| run.which.as_ref() == Some(&h.name))
+                .map_or(Value::Null, |h| json!(h.message));
             if run.reason == "observer" {
                 st.notify.broadcast("debug/observer_hit", json!({
                     "session_id": st.session.id,
                     "pc": run.pc as u64,
                     "cycles": cycles,
                     "observer": run.which.clone(),
-                    "message": Value::Null,
+                    "message": message,
                     "registers": registers.clone(),
+                    "device": if run.coproc { json!("coproc") } else { Value::Null },
                 }));
             } else {
                 st.notify.broadcast("debug/breakpoint_hit", json!({
@@ -2777,10 +2824,14 @@ pub(crate) fn stream_debug_gated_advance(st: &mut State, budget: u64) -> u32 {
                     "num": bp_num.unwrap_or(0) as u64,
                     "cycles": cycles,
                     "registers": registers.clone(),
+                    "device": if run.coproc { json!("coproc") } else { Value::Null },
                 }));
                 // TRX64 feature-request #4 — auto-emit a project on-trap diagnostic if a
-                // rule covers this halt PC (per-frame stream-driver path).
-                maybe_emit_trap_rule(st, run.pc);
+                // rule covers this halt PC (per-frame stream-driver path). The rules
+                // name C64 PCs.
+                if !run.coproc {
+                    maybe_emit_trap_rule(st, run.pc);
+                }
             }
             // ALSO debug/stopped so a passive UI freezes the run-state on any halt
             // (runtime-controller.ts:768/782).
@@ -2877,6 +2928,8 @@ fn run_full_segment(
                 None => go!(&mut tee),
             }
         };
+        // Spec 927 §5.10 — the co-processor's instructions of this segment.
+        coproc_debug::drain_trace_steps(&mut session.machine, &mut tracing);
         if let Some(t) = session.trace.as_mut() {
             t.event_count += tracing.event_count;
             t.buf.extend_from_slice(&tracing.into_buf());
@@ -2914,6 +2967,32 @@ fn run_until_break(
     cycle_budget: u64,
     full_machine: bool,
     probe: &mut Option<MemoryAccessObserver>,
+    mut cp: Option<coproc_debug::CoprocArm<'_>>,
+) -> BreakRun {
+    // Spec 927 §5.10 — the co-processor's breakpoints, observers, VRAM watches and trace
+    // domain ride the same run: their state goes into the core for it and comes out after.
+    let installed = full_machine && cp.as_mut().is_some_and(|a| a.install(&mut session.machine));
+    let mut r = run_until_break_inner(session, reg, cycle_budget, full_machine, probe, cp.as_mut().filter(|_| installed));
+    if installed {
+        // A co-processor stop or hit in the instruction a C64 halt ended on: the C64's
+        // stop stands, and their actions still run.
+        if let Some(h) = cp.as_mut().and_then(|a| a.service(&mut session.machine)) {
+            if !r.halted {
+                r = h;
+            }
+        }
+        let _ = session.machine.kawari_coproc_debug(None);
+    }
+    r
+}
+
+fn run_until_break_inner(
+    session: &mut Session,
+    reg: &mut observers::ObserverRegistry,
+    cycle_budget: u64,
+    full_machine: bool,
+    probe: &mut Option<MemoryAccessObserver>,
+    mut cp: Option<&mut coproc_debug::CoprocArm<'_>>,
 ) -> BreakRun {
     let start_clk = session.machine.clk;
     reg.clear_halt();
@@ -2958,6 +3037,7 @@ fn run_until_break(
                 reason: "budget",
                 which: None,
                 pc: session.machine.c64_core.reg_pc,
+                coproc: false,
             };
         }
         let seg_budget = (cycle_budget - elapsed).min(if seg_cap == u64::MAX {
@@ -3008,6 +3088,7 @@ fn run_until_break(
                         reason: "breakpoint",
                         which,
                         pc,
+                        coproc: false,
                     };
                 }
                 // Cond false or ignored: step one instruction PAST the bp PC so the
@@ -3028,7 +3109,13 @@ fn run_until_break(
                             reason: "observer",
                             which,
                             pc: session.machine.c64_core.reg_pc,
+                            coproc: false,
                         };
+                    }
+                    if matches!(s, trx64_core::RunStop::Coproc) {
+                        if let Some(r) = cp.as_mut().and_then(|a| a.service(&mut session.machine)) {
+                            return r;
+                        }
                     }
                 } else {
                     step_one_instruction(session);
@@ -3043,7 +3130,15 @@ fn run_until_break(
                     reason: "observer",
                     which,
                     pc,
+                    coproc: false,
                 };
+            }
+            trx64_core::RunStop::Coproc => {
+                // Spec 927 §5.10 — the co-processor stopped at its boundary (or a VRAM
+                // watch saw an access): its conditions and actions decide.
+                if let Some(r) = cp.as_mut().and_then(|a| a.service(&mut session.machine)) {
+                    return r;
+                }
             }
             trx64_core::RunStop::Device => {
                 // Spec 850 — a device on the expansion port asked the run to end.
@@ -3053,6 +3148,7 @@ fn run_until_break(
                     reason: "device",
                     which: None,
                     pc,
+                    coproc: false,
                 };
             }
             trx64_core::RunStop::CycleBudget | trx64_core::RunStop::Completed => {
@@ -3064,6 +3160,7 @@ fn run_until_break(
                         reason: "budget",
                         which: None,
                         pc: session.machine.c64_core.reg_pc,
+                        coproc: false,
                     };
                 }
             }
@@ -3452,6 +3549,14 @@ fn run_monitor_marked(st: &mut State, command: &str) -> Result<String, String> {
     }
     let toks: Vec<String> = cmd.split_whitespace().map(|s| s.to_string()).collect();
     let op = toks[0].to_ascii_lowercase();
+
+    // Spec 927 §5.10 — on `device coproc` the verbs that run the machine act on Kawari's
+    // co-processor (the library's gate has refused every verb that is not one of its).
+    if st.mon.state.device == trx64_monitor::host::Device::Coproc.name() {
+        if let Some(r) = coproc_debug::monitor_verb(st, &op, &toks) {
+            return r;
+        }
+    }
 
     // --- TS-local helpers (closures over no state — pure parsers/formatters). ---
     // parseAddr: hex with optional `$`, masked to 16 bits; None on non-hex.
@@ -15790,6 +15895,15 @@ fn kawari_coproc_json(c: &trx64_core::kawari::CoprocStatus) -> Value {
         "stalled": c.stalled,
         "addr": c.addr_r,
         "write": c.we_r,
+        // Spec 927 §5.10 — where it stands for the monitor: the instruction (at a
+        // boundary the next one), whether it is between instructions, stopped by the
+        // monitor, a register set still to land, and the registers the next instruction
+        // sees.
+        "insnPc": c.insn_pc,
+        "atBoundary": c.at_boundary,
+        "frozen": c.frozen,
+        "setPending": c.set_pending,
+        "next": { "a": c.next[0], "x": c.next[1], "y": c.next[2], "s": c.next[3], "p": c.next[4] },
     })
 }
 

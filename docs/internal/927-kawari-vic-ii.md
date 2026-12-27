@@ -7,6 +7,8 @@ pixel, enhanced MC chars and sprites, collisions, the 1040/768 frame), the co-pr
 6502 in `kawari_cpu.rs` behind the `videoram_cpu.v` wrapper), the EEPROM with persistence and the
 chip model at Kawari power-on, `$D034` with the M95160 and the W25Q16 flash — all in
 `crates/trx64-core`. Open: the doors (daemon, FFI, CLI, monitor, stream format, image files).
+The monitor's co-processor program (§5.10, all but the VIC tools bullet) is built on branch
+`spec-927-mon`; `rstep` for the co-processor is still the owner's decision (it refuses by name).
 **Source:** owner, 2026-12-27: "Ich möchte, dass wir Kawari in vollem Umfang supporten … Neuer
 Bildpfad dazu, I/O register, Coprozessor".
 **Kawari is a TRX64 feature:** a setting of the machine in TRX64 itself, not a separate build or
@@ -187,6 +189,20 @@ the inventory's §11.1 (A–N) is built or decided against here.
     - The VIC tools see Kawari: `vic/inspect`, `vic/line_trace`, `vic/frame_map` and the origin
       join work in the 768-wide frame and the hires modes with their VRAM addresses; `screen`
       and `bitmap` read the hires text and bitmap modes.
+
+    **Built (branch `spec-927-mon`):** every bullet above but the VIC tools. The core freezes
+    the co-processor at its instruction boundary (`kawari/debug.rs`: a goal, an exec table,
+    bus and VRAM watch tables, a step record) and the run returns at the end of the C64
+    instruction (`RunStop::Coproc`); the clocks it did not take are replayed before it goes
+    on. Deviation of the replay: a VRAM byte another master changed in the frozen window is
+    read at its new value, and the bulk flash engine reads its own address there. Watch
+    conditions see the registers of whoever made the access (the co-processor's for its own,
+    the C64's for its port and the engines it started). Trace op `0x38` KAWARI_CPU_STEP
+    (CPU_STEP's layout, the C64 clock) carries the `kawari-coproc` domain; its rows have
+    their own channel (`kawari_pc`) and stay out of the `instructions` view. **Open:** `rstep`
+    for the co-processor (with the known gap that reverse-step does not restore Kawari's
+    register state) — the owner decides; until then it refuses on `device coproc`. C64RE's
+    `.c64retrace` reader does not know op `0x38` yet.
 
 ## 6. Build order, as proposed (each step complete, with its tests)
 
