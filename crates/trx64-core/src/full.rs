@@ -509,14 +509,10 @@ impl<'a> FullBus<'a> {
         self.io_touched = true;
         match addr {
             0xd000..=0xd3ff => {
-                // $D01E (sprite-sprite) / $D01F (sprite-background) collision
-                // registers (mirrored every $40): compute the live collision
-                // latches from the current frozen state, fire the collision IRQ on
-                // the 0→nonzero edge, then read-clear (read_reg_mut, in
-                // `kawari::io_read`'s legacy path).
-                if matches!((addr as u8) & 0x3f, 0x1e | 0x1f) {
-                    self.recompute_collisions();
-                }
+                // $D01E/$D01F return the latches the per-cycle draw has filled up to
+                // this beam position (`vic_draw::draw_sprites`), then read-clear
+                // (read_reg_mut, in `kawari::io_read`'s legacy path).
+                //
                 // Spec 927 — the one decode of the VIC window: Kawari while unlocked,
                 // else the VIC with the speed profile in front (Spec 851's SuperCPU
                 // detection at a full address among it).
@@ -646,35 +642,6 @@ impl<'a> FullBus<'a> {
             None => ((self.cia2.pa_out() & 0x03) ^ 0x03) as u16,
         };
         bank.wrapping_mul(0x4000)
-    }
-
-    /// Recompute the $D01E/$D01F collision latches from the current frozen state
-    /// and merge them into the VIC (firing the collision IRQ on the 0→nonzero
-    /// edge). Called when the CPU reads $D01E/$D01F so a polled collision register
-    /// reflects the rendered sprite/graphics overlap of the current frame.
-    ///
-    /// The masks are produced by the static pixel renderer (`render_collisions`),
-    /// the same source the screenshot pipeline uses, so the collision bits are
-    /// pixel-consistent with the displayed frame. `apply_collisions` ports the
-    /// VICE edge-trigger (vicii-cycle.c:407-433) verbatim.
-    fn recompute_collisions(&mut self) {
-        // Colour RAM low nibbles live in the I/O shadow at $D800-$DBFF.
-        let mut color_ram = [0u8; 0x0400];
-        for (i, c) in color_ram.iter_mut().enumerate() {
-            *c = self.io[0x0800 + i] & 0x0f;
-        }
-        let bank_base = self.vic_bank_base();
-
-        let inp = crate::render::RenderInput {
-            regs: &self.vic.regs,
-            ram: self.ram,
-            char_rom: self.char_rom,
-            color_ram: &color_ram,
-            bank_base,
-            model: self.vic.model(),
-        };
-        let (ss, sb) = crate::render::render_collisions(&inp);
-        self.vic.apply_collisions(ss, sb);
     }
 
     /// I/O write dispatch ($D000-$DFFF, IO config).
