@@ -7,23 +7,22 @@
 //!
 //! Source of truth (ported verbatim): c64re/vic/literal/vicii-draw-cycle.ts
 //! draw_sprites() (the gate authority) + VICE viciisc vicii-cycle.c collision
-//! IRQ edge-trigger. See render::render_collisions / vic::apply_collisions.
+//! IRQ edge-trigger. The latches fill as the beam draws (vic_draw::draw_sprites),
+//! so every probe here waits for the raster before it reads.
 
 use trx64_core::{Machine, NullSink};
 
 /// Lay sprite DMA data + a video-matrix/sprite-pointer setup into flat RAM, then
-/// run a CPU routine that reads $D01E + $D01F, disables the sprites, then re-reads
-/// $D01E to prove the read-CLEAR took (with the sprites off, the per-read
-/// re-render contributes no new collisions, so the cleared latch stays 0 — this
-/// is exactly the hardware semantic: clear-on-read, then re-accumulate as sprites
-/// are redrawn). Results land in $C000.. .
+/// run a CPU routine that lets the power-on frame pass (its VC starts one text row
+/// off, so the picture is only in place from the second frame), clears the latches,
+/// waits until the beam is below the sprites (line $82), reads $D01E + $D01F,
+/// disables the sprites, then re-reads $D01E to prove the read-CLEAR took. Results
+/// land in $C000.. .
 ///
-/// Routine (assembled below) at $0800. NOTE: every $D01E/$D01F read re-renders
-/// the frame and re-accumulates collisions (faithful — the raster continuously
-/// redraws sprites), so to prove read-CLEAR we DISABLE the sprites between the two
-/// reads of the SAME register; with the sprites off the post-clear re-render
-/// contributes nothing and the cleared latch stays 0.
+/// Routine (assembled below) at $0800:
 ///
+///   wait for $D012 = $C8, read $D01E + $D01F (clear)
+///   wait for $D012 = $82
 ///   $C000 ← $D01E         (sprite-sprite, latches + schedules clear + IRQ edge)
 ///   $C002 ← $D019         (IRQ latch — collision IRQ sources, bit 2)
 ///   $D015 ← 0             (disable all sprites)
@@ -36,6 +35,14 @@ fn run_collision_probe(setup: impl FnOnce(&mut Machine)) -> [u8; 4] {
 
     let prog = [
         0x78u8, // SEI
+        0xA9, 0xC8, // LDA #$C8
+        0xCD, 0x12, 0xD0, // CMP $D012        (wait: end of the power-on frame)
+        0xD0, 0xFB, // BNE *-3
+        0xAD, 0x1E, 0xD0, // LDA $D01E        (drop what that frame latched)
+        0xAD, 0x1F, 0xD0, // LDA $D01F
+        0xA9, 0x82, // LDA #$82
+        0xCD, 0x12, 0xD0, // CMP $D012        (wait: the beam has drawn the sprites)
+        0xD0, 0xFB, // BNE *-3
         0xAD, 0x1F, 0xD0, // LDA $D01F        (sample $D01F first, before disable)
         0x8D, 0x01, 0xC0, // STA $C001
         0xAD, 0x1E, 0xD0, // LDA $D01E        (sprite-sprite latch + clear + IRQ)
@@ -46,16 +53,16 @@ fn run_collision_probe(setup: impl FnOnce(&mut Machine)) -> [u8; 4] {
         0x8D, 0x15, 0xD0, // STA $D015        (disable all sprites)
         0xAD, 0x1E, 0xD0, // LDA $D01E        (re-read: read-cleared, no re-collide)
         0x8D, 0x03, 0xC0, // STA $C003
-        0x4C, 0x1E, 0x08, // JMP $081E (self)
+        0x4C, 0x32, 0x08, // JMP $0832 (self)
     ];
     m.poke(0x0800, &prog);
     m.set_pc(0x0800);
 
     let mut o = NullSink;
-    // A handful of instructions is enough to execute the linear probe; the run is
-    // instruction-stepped on the VIC-isolated bus (raster/sprites advance per
-    // master cycle). Budget generously then read back RAM.
-    m.run_for_vic(2000, &mut o);
+    // Two PAL frames from line 0 pass line $82 of the second one and the linear probe
+    // after it; the run is instruction-stepped on the VIC-isolated bus (raster/sprites
+    // advance per master cycle).
+    m.run_for_vic(2 * 19_656, &mut o);
 
     [
         m.read_full(0xc000), // $D01E sprite-sprite
@@ -151,4 +158,90 @@ fn d01f_sprite_background_collision_computed() {
         0x02,
         "$D019 bit1 = sprite-background collision IRQ source latched"
     );
+}
+
+/// Issue #51 — the reporter's `collision_pal.asm`: sprites 0 and 3 overlap at Y=83
+/// (drawn from line 84). $D01E is read twice on line 80, above them, and twice on
+/// line 110, below them. Results at $C000-$C003.
+fn beam_timing_probe() -> Vec<u8> {
+    fn lda(p: &mut Vec<u8>, v: u8) {
+        p.extend([0xa9, v]);
+    }
+    fn sta(p: &mut Vec<u8>, a: u16) {
+        p.extend([0x8d, a as u8, (a >> 8) as u8]);
+    }
+    fn wait_line(p: &mut Vec<u8>, line: u8) {
+        lda(p, line);
+        p.extend([0xcd, 0x12, 0xd0, 0xd0, 0xfb]); // CMP $D012 / BNE *-3
+    }
+    const LDA_D01E: [u8; 3] = [0xad, 0x1e, 0xd0];
+
+    let mut p = vec![0x78, 0xd8]; // SEI / CLD
+    for (reg, v) in [
+        (0x0001, 0x37), // I/O visible
+        (0x0000, 0x2f),
+        (0xdd02, 0x03),
+        (0xdd00, 0x03), // VIC bank 0
+        (0xd011, 0x1b),
+        (0xd016, 0x08),
+        (0xd018, 0x14),
+        (0xd015, 0x00),
+        (0xd010, 0x00),
+        (0xd017, 0x00),
+        (0xd01c, 0x00),
+        (0xd01d, 0x00),
+        (0x07f8, 0x80), // sprite data at $2000
+        (0x07fb, 0x80),
+        (0xd000, 248),
+        (0xd006, 240),
+        (0xd001, 83),
+        (0xd007, 83),
+    ] {
+        lda(&mut p, v);
+        sta(&mut p, reg);
+    }
+    wait_line(&mut p, 200);
+    p.extend(LDA_D01E); // clear
+    wait_line(&mut p, 60);
+    lda(&mut p, 0x09);
+    sta(&mut p, 0xd015);
+    for (line, out) in [(80, 0xc000), (110, 0xc002)] {
+        wait_line(&mut p, line);
+        for a in [out, out + 1] {
+            p.extend(LDA_D01E);
+            sta(&mut p, a);
+        }
+    }
+    let here = 0x0800 + p.len() as u16;
+    p.extend([0x4c, here as u8, (here >> 8) as u8]); // JMP self
+    p
+}
+
+fn run_beam_timing_probe(run: impl FnOnce(&mut Machine)) -> [u8; 4] {
+    let mut m = Machine::new();
+    m.poke(0x2000, &[0xff; 64]);
+    m.poke(0xc000, &[0xee; 4]); // not a possible result: proves each store ran
+    m.poke(0x0800, &beam_timing_probe());
+    m.set_pc(0x0800);
+    run(&mut m);
+    [0xc000, 0xc001, 0xc002, 0xc003].map(|a| m.read_full(a))
+}
+
+/// VICE x64sc 3.10 (as reported in #51): nothing before the beam reaches the sprites,
+/// the collision once after it, and nothing again right after the read cleared it.
+const BEAM_TIMING_VICE: [u8; 4] = [0x00, 0x00, 0x09, 0x00];
+
+#[test]
+fn d01e_follows_the_beam_on_the_full_machine() {
+    let r = run_beam_timing_probe(|m| {
+        m.c64_core.reg_pc = 0x0800;
+        m.run_for_full(3 * 19_656, &mut NullSink, |_, _, _, _, _, _, _| {})
+    });
+    assert_eq!(r, BEAM_TIMING_VICE);
+}
+
+#[test]
+fn d01e_follows_the_beam_on_the_vic_isolated_bus() {
+    let r = run_beam_timing_probe(|m| m.run_for_vic(3 * 19_656, &mut NullSink));
+    assert_eq!(r, BEAM_TIMING_VICE);
 }
