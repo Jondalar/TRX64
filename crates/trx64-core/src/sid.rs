@@ -168,12 +168,15 @@ impl Voice {
 #[derive(Clone, Debug)]
 pub struct Sid6581 {
     pub voices: [Voice; 3],
+    /// The chip is an 8580: triangle and sawtooth reach OSC3 one cycle late
+    /// (reSID wave.h, `tri_saw_pipeline`). Set from the machine's model row.
+    pub is_8580: bool,
 }
 
 impl Sid6581 {
     /// Create at power-on defaults (voices zeroed, LFSR seeded with NSEED).
     pub fn new() -> Self {
-        Self { voices: [Voice::new(), Voice::new(), Voice::new()] }
+        Self { voices: [Voice::new(), Voice::new(), Voice::new()], is_8580: false }
     }
 
     /// VICE: fastsid_reset() — clear all voice state to power-on defaults.
@@ -401,18 +404,23 @@ impl Sid6581 {
         }
         let mut out: u8 = 0xff;
         let mut any = false;
+        // reSID wave.h `set_waveform_output`: "Triangle/Sawtooth output is delayed half
+        // cycle on 8580. This will appear as a one cycle delay on OSC3". The phase of one
+        // cycle ago is one step back; with TEST set the step is 0. Pulse and noise are
+        // not delayed.
+        let tri_saw_f = if self.is_8580 { vc.f.wrapping_sub(vc.fs) & 0x00ff_ffff } else { vc.f };
         // Triangle (bit 4).
         if ctrl & 0x10 != 0 {
             // Spec 151 line 58: tri_out = (phase >> 11) ^ (if phase & 0x800000 { 0xfff } else { 0 })
             // take high 8 bits of 12-bit result.
-            let tri12 = ((vc.f >> 11) ^ (if vc.f & 0x800000 != 0 { 0xfff } else { 0 })) & 0xfff;
+            let tri12 = ((tri_saw_f >> 11) ^ (if tri_saw_f & 0x800000 != 0 { 0xfff } else { 0 })) & 0xfff;
             out &= ((tri12 >> 4) & 0xff) as u8;
             any = true;
         }
         // Sawtooth (bit 5).
         if ctrl & 0x20 != 0 {
             // Spec 151 line 59: (phase >> 16) & 0xff.
-            out &= ((vc.f >> 16) & 0xff) as u8;
+            out &= ((tri_saw_f >> 16) & 0xff) as u8;
             any = true;
         }
         // Pulse (bit 6).
