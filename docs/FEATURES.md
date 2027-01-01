@@ -50,7 +50,7 @@ One line per feature, as of 0.14.13. Details: [`README.md`](../README.md), monit
 - Written flash goes back into the file it came from (`savecrt`, eject, automatic save): a `.crt` keeps its CHIP packets and gets new ones for new banks, a raw `.bin` stays a raw `.bin` (an EasyFlash 3 one becomes a `.crt`). A GMod2 `.crt` holds the EEPROM in a CHIP packet at `$DE00`; a GMod2 `.bin` holds the flash only.
 - `savecrt` writes the flash back to the `.crt` (an EasyFlash or TwoMegabyter bank programmed at runtime that the file had no CHIP packet for is appended as a new packet); `swapcrt` swaps the image with no reset. Mounting power-cycles, ejecting cold-resets.
 - Raw `.bin` images in the sandbox (`sandbox --cart --cart-type`).
-- REU 1700/1764/1750 and oversized up to 16 MB (`--reu`), GeoRAM (`--georam`), preload with `--reu-image`.
+- REU 1700/1764/1750 and oversized up to 16 MB (`--reu`), GeoRAM (`--georam`), preload with `--reu-image`. On `--machine u64` the REU answers at `$DF00-$DF1F` only, as on the Ultimate; elsewhere its registers repeat up to `$DFFF` like a 17xx.
 - Ultimate Command Interface on the `u64` machine (`uci`).
 
 ## Drives and IEC

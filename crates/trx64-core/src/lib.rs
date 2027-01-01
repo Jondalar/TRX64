@@ -1918,7 +1918,19 @@ impl Machine {
     ) -> Option<Box<dyn crate::expansion::ExpansionDevice>> {
         let old = self.expansion.replace(dev);
         self.refresh_expansion_snoop();
+        self.sync_reu_decode();
         old
+    }
+
+    /// The REU answers where the machine's REU does: on the `u64` profile at
+    /// `$DF00-$DF1F` only (the Ultimate's decode), elsewhere mirrored across `$DF20-$DFFF`
+    /// like a 17xx. Runs on every attach and every profile change, so a device added
+    /// before the profile was set, or restored by an undump, follows it too.
+    fn sync_reu_decode(&mut self) {
+        let ultimate = self.vic.speed_profile == crate::vic::SpeedProfile::U64;
+        if let Some(reu) = self.reu_mut() {
+            reu.set_ultimate_decode(ultimate);
+        }
     }
 
     pub fn detach_expansion(&mut self) -> Option<Box<dyn crate::expansion::ExpansionDevice>> {
@@ -3042,6 +3054,7 @@ impl Machine {
         } else if self.uci().is_some() {
             self.set_port_profile_device(None);
         }
+        self.sync_reu_decode();
     }
 
     /// Spec 851 D1 — the machine this is: `c64`, `128`, or `u64` (U64, Elite II, C64

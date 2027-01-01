@@ -81,6 +81,7 @@ Nothing that worked stops working in a patch.
   With `profile: "sd2iec"` it behaves on the wire like an SD2IEC, and opens D64/D81 images.
 - **Expansion port** — REU (1700/1764/1750, oversized to 16 MB), GeoRAM, and the Ultimate
   Command Interface. Devices, not cartridges: several at once, and a host can lend its own RAM.
+  On the Ultimate the REU answers at `$DF00-$DF1F` only, leaving `$DF20-$DFFF` to the sampler.
 - **Machines** — `trx64-daemon --machine c64|u64|128`. `u64` is the Ultimate 64 / Elite II /
   C64 Ultimate: the turbo registers, and a CPU that really runs — at the speeds measured on a C64
   Ultimate (the menu's 48 and 64 MHz run 47× and 63× PHI2), with `$D031` bit 7 turning the badline

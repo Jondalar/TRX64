@@ -109,6 +109,38 @@ fn the_registers_answer_and_are_mirrored_up_to_dfff() {
     assert_eq!(m.read_full(0x0400), 0x34);
 }
 
+/// The Ultimate's REU answers at `$DF00-$DF1F` only; `$DF20-$DFFF` is its sampler. A
+/// program that drives the sampler beside the REU (PETSCII Fighter Ultimate: voice init
+/// writes `$DF2A=$C4`, a volume `$DF41`) must not reach the REU's address control or
+/// command — on a 17xx mirror the first fixes both addresses and every later fetch
+/// writes one byte.
+#[test]
+fn on_the_ultimate_the_sampler_window_does_not_reach_the_reu() {
+    use trx64_core::vic::SpeedProfile;
+    // Attached BEFORE the profile is set, as a host may do: the decode follows the profile.
+    let mut m = machine_with_reu(16384);
+    m.set_machine_profile(SpeedProfile::U64);
+    assert!(m.reu().unwrap().ultimate_decode());
+
+    let src: Vec<u8> = (0..64u16).map(|i| (i as u8) ^ 0xA5).collect();
+    m.reu_mut().unwrap().write_ram(0x1234, &src);
+    let mut p = setup(0x2000, 0x1234, 64);
+    lda_sta(&mut p, 0xC4, 0xDF2A); // sampler voice 1, register $0A
+    lda_sta(&mut p, 0x91, 0xDF41); // sampler voice 2 volume: a fetch on a 17xx
+    lda_sta(&mut p, TYPE_FETCH | EXECUTE | FF00_DISABLED, COMMAND);
+    jmp_self(&mut p);
+    let n = instrs(&p);
+    run_at(&mut m, &p, n);
+    for (i, want) in src.iter().enumerate() {
+        assert_eq!(m.read_full(0x2000 + i as u16), *want, "byte {i}");
+    }
+    assert_eq!(m.reu().unwrap().status().address_control & 0xC0, 0);
+
+    // Back to a plain C64: the 17xx mirror returns.
+    m.set_machine_profile(SpeedProfile::C64);
+    assert!(!m.reu().unwrap().ultimate_decode());
+}
+
 // ── the four transfers ────────────────────────────────────────────────────────────
 
 fn transfer(m: &mut Machine, host: u16, reu_addr: u32, len: u16, cmd: u8) {

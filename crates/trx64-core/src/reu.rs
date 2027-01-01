@@ -1,9 +1,17 @@
 //! Spec 853 — the 17xx RAM Expansion Unit.
 //!
 //! 1:1 PORT of `vice/src/c64/cart/reu.c`. Where VICE and the Ultimate's VHDL differ
-//! (mirroring below 512 KB, `$DF20-$DFFF`, the end state after a verify error), VICE
-//! wins — it is the implementation measured against real hardware for twenty years and
-//! the Ultimate's core is closed.
+//! (mirroring below 512 KB, the end state after a verify error), VICE wins — it is the
+//! implementation measured against real hardware for twenty years.
+//!
+//! One difference follows the machine instead: which addresses the registers answer at.
+//! A real 17xx decodes A0-A4 only, so `$DF20-$DFFF` mirror `$DF00-$DF1F` (VICE). The
+//! Ultimate's REU (1541ultimate `fpga/cart_slot/vhdl_source/reu.vhd`, the `io_write` /
+//! `reg_output` decode) answers at `$DF00-$DF1F` only and drives reads at `$DF00-$DF17`
+//! only: `$DF1C-$DF1F` are the Command Interface, `$DF20-$DFFF` the Ultimate Audio
+//! sampler. [`Reu::set_ultimate_decode`] selects it; `Machine` sets it from the `u64`
+//! profile. A program that drives the sampler beside an REU writes `$DF2A` and friends;
+//! on a mirror those writes land in the address-control and command registers.
 //!
 //! This is the first device on the port that DRIVES the bus instead of answering it.
 //! Spec 850 built the hold and gave the device no bus; [`DmaBus`] is that bus, and
@@ -186,6 +194,10 @@ pub struct Reu {
     /// before it steals, the read path steals at once.
     ba_delay: u32,
     ba_last_cycle: bool,
+    /// The Ultimate's decode: registers at `$DF00-$DF1F` only, no mirrors, reads driven
+    /// at `$DF00-$DF17` only. False = the 17xx's, mirrored across `$DF20-$DFFF`. Set by
+    /// the machine from its profile, so it is not part of the device's saved state.
+    ultimate_decode: bool,
 }
 
 impl Clone for Reu {
@@ -201,6 +213,7 @@ impl Clone for Reu {
             dma_active: self.dma_active,
             ba_delay: self.ba_delay,
             ba_last_cycle: self.ba_last_cycle,
+            ultimate_decode: self.ultimate_decode,
         }
     }
 }
@@ -222,9 +235,35 @@ impl Reu {
             dma_active: false,
             ba_delay: 0,
             ba_last_cycle: false,
+            ultimate_decode: false,
         };
         reu.reset();
         Some(reu)
+    }
+
+    /// The Ultimate's register decode (`true`) or the 17xx's (`false`, the default). See
+    /// the module header for the difference.
+    pub fn set_ultimate_decode(&mut self, on: bool) {
+        self.ultimate_decode = on;
+    }
+
+    pub fn ultimate_decode(&self) -> bool {
+        self.ultimate_decode
+    }
+
+    /// The register an I/O2 address reaches, or `None` when the REU does not answer
+    /// there. IO1 is never ours. On a 17xx `$DF20-$DFFF` mirror `$DF00-$DF1F`; on the
+    /// Ultimate they belong to the sampler, and a read at `$DF18-$DF1F` is left to the
+    /// Command Interface.
+    fn decode(&self, addr: u16, read: bool) -> Option<u16> {
+        if addr & 0xFF00 != 0xDF00 {
+            return None;
+        }
+        let off = addr & 0xFF;
+        if self.ultimate_decode && off >= if read { 0x18 } else { 0x20 } {
+            return None;
+        }
+        Some(off & 0x1F)
     }
 
     /// An REU whose RAM belongs to the caller (Spec 854), ready to be put on the port
@@ -773,18 +812,12 @@ pub struct ReuStatus {
 
 impl ExpansionDevice for Reu {
     fn read(&mut self, a: Access, _cart: Option<u8>) -> Option<u8> {
-        // `$DF00-$DF1F` are the registers, `$DF20-$DFFF` their mirrors. IO1 is not ours.
-        if a.addr & 0xFF00 != 0xDF00 {
-            return None;
-        }
-        self.io_read(a.addr & 0x1F)
+        let reg = self.decode(a.addr, true)?;
+        self.io_read(reg)
     }
 
     fn peek(&self, addr: u16, _cart: Option<u8>) -> Option<u8> {
-        if addr & 0xFF00 != 0xDF00 {
-            return None;
-        }
-        let reg = addr & 0x1F;
+        let reg = self.decode(addr, true)?;
         if reg >= REG_FIRST_UNUSED {
             return Some(0xFF);
         }
@@ -792,10 +825,9 @@ impl ExpansionDevice for Reu {
     }
 
     fn write(&mut self, a: Access, value: u8) {
-        if a.addr & 0xFF00 != 0xDF00 {
-            return;
+        if let Some(reg) = self.decode(a.addr, false) {
+            self.io_write(reg, value);
         }
-        self.io_write(a.addr & 0x1F, value);
     }
 
     fn snoop_addresses(&self) -> &[u16] {
@@ -1127,6 +1159,29 @@ mod tests {
         assert_eq!(reu.read(a(0xDF22), None), Some(0x34));
         // And IO1 is not ours at all.
         assert_eq!(reu.read(a(0xDE02), None), None);
+    }
+
+    #[test]
+    fn the_ultimate_answers_at_df00_to_df1f_only() {
+        let mut reu = Reu::new(16384).unwrap();
+        reu.set_ultimate_decode(true);
+        let a = |addr| Access { addr, clk: 0, kind: AccessKind::Cpu, stalled: 0, stalled_on_bus: 0 };
+        // The sampler's voice 1 register $0A: on a 17xx this is the address control.
+        reu.write(a(0xDF2A), 0xC4);
+        assert_eq!(reu.rec.address_control_reg, ADDR_CONTROL_UNUSED_MASK);
+        // Its volume register: on a 17xx this is the command, and $91 would start a fetch.
+        reu.write(a(0xDF41), 0x91);
+        assert!(!reu.dma_pending());
+        assert_eq!(reu.read(a(0xDF22), None), None);
+        assert_eq!(reu.peek(0xDF22, None), None);
+        // $DF18-$DF1F are not driven: the Command Interface answers there.
+        assert_eq!(reu.read(a(0xDF1C), None), None);
+        assert_eq!(reu.read(a(0xDF17), None), Some(0xFF));
+        // The registers themselves answer as before.
+        reu.write(a(0xDF02), 0x34);
+        assert_eq!(reu.read(a(0xDF02), None), Some(0x34));
+        reu.write(a(0xDF0A), 0xC0);
+        assert_eq!(reu.read(a(0xDF0A), None), Some(0xC0 | ADDR_CONTROL_UNUSED_MASK));
     }
 
     #[test]
