@@ -1004,7 +1004,7 @@ impl Machine {
             char_rom: Box::new([0u8; 0x1000]),
             io_shadow: Box::new([0u8; 0x1000]),
             sid_regs: [0u8; 32],
-            sid: Sid6581::new(),
+            sid: Sid6581 { is_8580: model.sid == "8580", ..Sid6581::new() },
             sid_extra: Vec::new(),
             sid_map: Vec::new(),
             sid_trace: crate::sid::SidTrace::default(),
@@ -1143,6 +1143,7 @@ impl Machine {
         let cia_model = crate::c64cia::model_of(&model.cia).unwrap_or(ciacore::CIA_MODEL_6526);
         self.cia1.set_model(cia_model);
         self.cia2.set_model(cia_model);
+        self.sid.is_8580 = model.sid == "8580";
         self.drive8.sync_factor = t.drive_sync_factor;
         self.drive_b.sync_factor = t.drive_sync_factor;
         // Spec 873 §6 / 874 §7 — the IEC devices' µs are cycles of this clock.
